@@ -37,6 +37,7 @@ except ImportError:
 
 class SFTTrainer:
     """
+
     SFT (Supervised Fine-Tuning) Trainer - Following trl-main and GRPO design
     
     Features:
@@ -87,6 +88,20 @@ class SFTTrainer:
         ```
     """
     
+    @classmethod
+    def for_vision(cls, base, tower, train_dataset, args=None, **vision_options):
+        """Build the frozen-tower recipe from image, question and answer rows or a Parquet file."""
+        from rwkvtune.vision.sft import build_vision_sft
+
+        if args is None:
+            device = "gpu" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+            args = SFTConfig(accelerator=device, micro_bsz=1, grad_cp=0, lr_init=1e-5, lr_final=1e-5,
+                             warmup_steps=0, weight_decay=0.01, grad_clip=0, save_optimizer_state=False)
+        if args.seed >= 0:
+            pl.seed_everything(args.seed)
+        model, tokenizer, dataset = build_vision_sft(base, tower, train_dataset, args, **vision_options)
+        return cls(model=model, args=args, train_dataset=dataset, processing_class=tokenizer)
+
     def __init__(
         self,
         model: Union[str, torch.nn.Module],
@@ -167,6 +182,11 @@ class SFTTrainer:
         print("Initializing model...")
         self.model = self._setup_model(model)
         self.model_path = model if isinstance(model, str) else None
+        from rwkvtune.models.multimodal import MultimodalRWKV7Model
+        self.vision_model = isinstance(self.model, MultimodalRWKV7Model)
+        self.vision_recipe = getattr(self.model, "vision_recipe", None)
+        if self.vision_model and self.config.train_type == "infctx":
+            raise ValueError("Vision SFT requires standard RWKV training")
         
         # Load model config into self.config (for Lightning module)
         self._load_model_config_for_lightning()
@@ -199,8 +219,7 @@ class SFTTrainer:
             )
         else:
             print(f"Using standard training mode (train_type={self.config.train_type})")
-            device_type = 'cpu' if self.config.accelerator == 'cpu' else (
-                'cuda' if torch.cuda.is_available() else 'cpu')
+            device_type = 'cuda' if self.config.accelerator == 'gpu' and torch.cuda.is_available() else 'cpu'
             print(f"Loading RWKV7 {device_type.upper()} standard training operator...")
             try:
                 load_wkv_operator(device=device_type, for_inference=False,
@@ -217,7 +236,7 @@ class SFTTrainer:
             # This preserves LoRA frozen state and model structure
             if model is not None:
                 print("Using passed model directly (preserving LoRA frozen state)...")
-                if type(model).__name__ == "MultimodalRWKV7Model":
+                if self.vision_model:
                     from rwkvtune.training.vision_lightning import RWKV7VisionLightningModule
                     self.lightning_module = RWKV7VisionLightningModule(self.config, model=self.model)
                     # peft 只解冻 LoRA 目标 —— 视觉投影器必须可训: 冻结随机投影器
@@ -225,10 +244,10 @@ class SFTTrainer:
                     _vcore = self.lightning_module.model
                     if hasattr(_vcore, "base_model"):
                         _vcore = _vcore.base_model.model
-                    for _p in _vcore.projector.parameters():
-                        _p.requires_grad_(True)
-                    print(f"[vision] projector 可训 "
-                          f"{sum(p.numel() for p in _vcore.projector.parameters()):,} 参数")
+                    if self.vision_recipe is None:
+                        _vcore.projector.requires_grad_(True)
+                    projector_params = sum(p.numel() for p in _vcore.projector.parameters() if p.requires_grad)
+                    print(f"[vision] Trainable projector parameters: {projector_params:,}")
                 else:
                     self.lightning_module = RWKV7LightningModule(self.config, model=self.model)
                 print("Model loaded to Lightning module")
@@ -364,15 +383,16 @@ class SFTTrainer:
         config = self.config
         
         # Set device type based on accelerator
-        device_type = 'cpu' if config.accelerator == 'cpu' else (
-            'cuda' if torch.cuda.is_available() else 'cpu')
+        device_type = 'cuda' if config.accelerator == 'gpu' and torch.cuda.is_available() else 'cpu'
         
-        if device_type == 'cpu':
+        if config.accelerator == 'cpu':
             print("\n" + "⚠️ " * 20)
             print("Using CPU training mode (not optimized, slow performance)")
             print(f"Recommended config: n_layer≤6, n_embd≤512, ctx_len≤512, micro_bsz≤2")
             print(f"Current config: n_layer={config.n_layer}, n_embd={config.n_embd}, ctx_len={config.ctx_len}")
             print("⚠️ " * 20 + "\n")
+        elif config.accelerator == 'mps':
+            print("Using MPS with the portable PyTorch RWKV7 operator")
         
         os.environ["RWKV_MY_TESTING"] = config.my_testing
         os.environ["RWKV_CTXLEN"] = str(config.ctx_len)
@@ -400,13 +420,13 @@ class SFTTrainer:
         config = self.config
         
         # Adjust config based on accelerator type
-        accelerator = config.accelerator if config.accelerator in ['cpu', 'gpu'] else 'gpu'
+        accelerator = config.accelerator if config.accelerator in ['cpu', 'gpu', 'mps'] else 'gpu'
         
         # Precision settings
         precision = config.precision
-        if accelerator == 'cpu':
+        if accelerator in ('cpu', 'mps'):
             if precision in ["bf16", "fp16"]:
-                print(f"⚠️  CPU training not recommended with{precision}, switched to fp32")
+                print(f"Using fp32 for {accelerator.upper()} training")
                 precision = 32
             elif precision == "fp32":
                 precision = 32
@@ -419,7 +439,7 @@ class SFTTrainer:
         
         # Strategy settings
         strategy = config.strategy
-        if accelerator == 'cpu':
+        if accelerator in ('cpu', 'mps'):
             strategy = 'auto'
             devices = 1
         else:
@@ -473,6 +493,7 @@ class SFTTrainer:
             num_nodes=1,
             precision=precision,
             max_epochs=config.epoch_count,
+            max_steps=getattr(config, "max_steps", -1),
             accumulate_grad_batches=config.accumulate_grad_batches,
             # infctx uses manual optimization and clips gradients itself inside
             # training_step; Lightning forbids Trainer-level clipping there.
@@ -530,10 +551,20 @@ class SFTTrainer:
         
         # Calculate max length: max ctx_len, multiple of 16
         max_len = (self.config.ctx_len // CHUNK_LEN) * CHUNK_LEN
+        completion_pairs = None
+        sft_rows = len(batch)
+        if self.vision_recipe and self.vision_recipe.get("counterpart_mode") == "completion":
+            from rwkvtune.vision.processing import append_counterpart_examples
+
+            batch, completion_pairs = append_counterpart_examples(batch)
         
         # Extract input_ids and labels, convert to tensor
-        input_ids = [torch.tensor(item['input_ids'], dtype=torch.long) for item in batch]
-        labels = [torch.tensor(item['labels'], dtype=torch.long) for item in batch]
+        input_ids = [torch.as_tensor(item['input_ids'], dtype=torch.long) for item in batch]
+        labels = [torch.as_tensor(item['labels'], dtype=torch.long) for item in batch]
+        if self.vision_model:
+            for i, (ids, lab) in enumerate(zip(input_ids, labels)):
+                if ids.ndim != 1 or ids.shape != lab.shape or len(ids) > max_len or not (lab != IGNORE_INDEX).any():
+                    raise ValueError(f"Vision batch row {i} must fit the context and contain shifted supervision")
         
         # First truncate to max_len (prevent oversized samples)
         input_ids = [ids[:max_len] for ids in input_ids]
@@ -572,6 +603,30 @@ class SFTTrainer:
         labels = torch.stack(labels)
 
         out_batch = {"input_ids": input_ids, "labels": labels}
+
+        if self.vision_model:
+            from rwkvtune.vision.processing import collate_vision_fields, counterpart_indices, first_answer_difference
+
+            encoder = self.model.vision_encoder
+            out_batch.update(collate_vision_fields(batch, input_ids, self.model.image_token_id,
+                                                   encoder.embed_dim, getattr(encoder, "spatial_merge_size", None)))
+            if completion_pairs is not None:
+                out_batch["completion_pairs"] = torch.tensor(completion_pairs, dtype=torch.long).reshape(-1, 4)
+                out_batch["sft_rows"] = sft_rows
+            elif self.vision_recipe and self.vision_recipe.get("counterpart_weight", 0):
+                pairs = counterpart_indices(batch)
+                targets = [row[row != IGNORE_INDEX].tolist() for row in labels]
+                out_batch["counterparts"] = torch.tensor(pairs, dtype=torch.long).reshape(-1, 2)
+                out_batch["counterpart_offsets"] = torch.tensor(
+                    [first_answer_difference(targets[a], targets[b]) for a, b in pairs], dtype=torch.long)
+            if self.vision_recipe and self.vision_recipe.get("reference_margin_weight", 0):
+                references = [(i, row["reference_alternative"], row["reference_margin"])
+                              for i, row in enumerate(batch[:sft_rows]) if row.get("reference_margin") is not None]
+                indices, alternatives, targets = zip(*references, strict=True) if references else ([], [], [])
+                out_batch["reference_rows"] = torch.tensor(indices, dtype=torch.long)
+                out_batch["reference_alternatives"] = torch.tensor(alternatives, dtype=torch.long)
+                out_batch["reference_targets"] = torch.tensor(targets, dtype=torch.float32)
+            return out_batch
 
         # 多模态透传: pixel_values(逐样本 [t_i,3,H,W] 沿帧维拼接) + grid_thw 逐行
         if any("pixel_values" in item for item in batch):
@@ -612,9 +667,16 @@ class SFTTrainer:
             num_workers=self.config.num_workers,  # RWKV-PEFT uses 1, avoids uneven memory
             persistent_workers=False,  # RWKV-PEFT config: False
             pin_memory=True if self.config.accelerator == 'gpu' else False,
-            drop_last=True,  # RWKV-PEFT config: drop incomplete batch
+            drop_last=self.vision_recipe is None,
             collate_fn=self._collate_fn,  # Add collate function
         )
+
+        if self.vision_recipe is not None:
+            checkpoint = self.config.resume_from_checkpoint
+            if checkpoint and Path(checkpoint).is_dir():
+                checkpoint = str(Path(checkpoint) / "trainer_state.ckpt")
+            self.trainer.fit(self.lightning_module, dataloader, ckpt_path=checkpoint)
+            return
         
         # Handle resume training (Dummy Forward strategy)
         if self.config.resume_from_checkpoint:
@@ -831,6 +893,11 @@ class SFTTrainer:
         
         if output_dir is None:
             output_dir = self.config.proj_dir
+
+        if self.vision_recipe is not None:
+            if self.trainer.is_global_zero:
+                return self.lightning_module.save_adapter(Path(output_dir) / "final")
+            return None
         
         use_lora = getattr(self.config, 'use_lora', False)
         lora_save_mode = getattr(self.config, 'lora_save_mode', 'lora_only')

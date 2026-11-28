@@ -5,20 +5,165 @@ batch 契约: {"input_ids", "labels", "pixel_values" [Σt,3,H,W], "grid_thw" [Σ
 模型契约: MultimodalRWKV7Model(input_ids, pixel_values, grid_thw) -> logits
 """
 import torch
+from torch.nn import functional as F
 
 from rwkvtune.training.lightning_module import RWKV7LightningModule
+from rwkvtune.vision.adapter import is_vision_adapter_parameter, save_vision_adapter
+
+
+def counterpart_loss(logits, labels, mask, pair_rows, offsets=None, *, per_image=False):
+    """Require the relative token score to move with the paired evidence."""
+    counts = mask.sum(dim=1)
+    first_positions = counts.cumsum(0) - counts
+    pair_positions = first_positions[pair_rows]
+    if offsets is not None:
+        pair_positions = pair_positions + offsets[:, None]
+    a, b = pair_positions.unbind(dim=1)
+    flat_labels = labels[mask]
+    gold_a, gold_b = flat_labels[a], flat_labels[b]
+    margin_a = logits[a, gold_a] - logits[a, gold_b]
+    margin_b = logits[b, gold_b] - logits[b, gold_a]
+    if per_image:
+        return F.softplus(1.0 - torch.stack((margin_a, margin_b))).mean()
+    return F.softplus(2.0 - (margin_a + margin_b)).mean()
+
+
+def completion_counterpart_loss(token_nll, mask, crossed_rows):
+    """Require each correct completion to beat the alternatives on both axes."""
+    lengths = mask.sum(dim=1)
+    ends = lengths.cumsum(0)
+    cumulative = F.pad(token_nll.cumsum(0), (1, 0))
+    scores = -(cumulative[ends] - cumulative[ends - lengths]) / lengths
+    correct = scores[crossed_rows[:, :2]]
+    crossed = scores[crossed_rows[:, 2:]]
+    margins = torch.cat((correct - crossed, correct - crossed.flip(dims=(1,))), dim=1)
+    return F.softplus(0.2 - margins).mean()
+
+
+def reference_answer_margins(logits, labels, mask, rows, alternatives):
+    counts = mask.sum(dim=1)
+    positions = (counts.cumsum(0) - counts)[rows]
+    gold = labels[mask][positions]
+    return logits[positions, gold] - logits[positions, alternatives]
 
 
 class RWKV7VisionLightningModule(RWKV7LightningModule):
     """RWKV7 多模态训练模块（复用基类的优化器分组/恢复/L2Wrap, 只改前向）。"""
 
-    def _forward_batch(self, batch) -> torch.Tensor:
+    def __init__(self, config, model):
+        super().__init__(config, model)
+        self.vision_recipe = getattr(model, "vision_recipe", None)
+        if self.vision_recipe is not None:
+            self.strict_loading = False
+
+    def _forward_batch(self, batch, logit_mask=None) -> torch.Tensor:
         return self.model(
             batch["input_ids"],
             pixel_values=batch.get("pixel_values"),
             grid_thw=batch.get("grid_thw"),
             image_feats=batch.get("image_feats"),
+            logit_mask=logit_mask,
         )
+
+    def _compute_loss(self, batch):
+        if self.vision_recipe is None:
+            return super()._compute_loss(batch)
+        labels = batch["labels"]
+        mask = labels != -100
+        logits = self._forward_batch(batch, logit_mask=mask).float()
+        loss = self._vision_loss(logits, labels, mask, batch)
+        if not torch.isfinite(loss):
+            raise RuntimeError("Non-finite vision SFT loss")
+        return loss
+
+    def _vision_loss(self, logits, labels, mask, batch):
+        weight = self.vision_recipe.get("counterpart_weight", 0)
+        mode = self.vision_recipe.get("counterpart_mode")
+        if mode == "completion" and batch["completion_pairs"].numel():
+            token_nll = F.cross_entropy(logits, labels[mask], reduction="none")
+            positive = mask[:batch["sft_rows"]].reshape(-1).sum()
+            positions = torch.arange(token_nll.numel(), device=logits.device)
+            positive_loss = token_nll.masked_fill(positions >= positive, 0).sum() / positive
+            loss = positive_loss + weight * completion_counterpart_loss(token_nll, mask, batch["completion_pairs"])
+        else:
+            loss = self.criterion(logits, labels[mask])
+            if weight and "counterparts" in batch and batch["counterparts"].numel():
+                loss = loss + weight * counterpart_loss(
+                    logits, labels, mask, batch["counterparts"], batch["counterpart_offsets"],
+                    per_image=mode == "per_image_token",
+                )
+        reference_weight = self.vision_recipe.get("reference_margin_weight", 0)
+        if reference_weight and batch["reference_rows"].numel():
+            margins = reference_answer_margins(logits, labels, mask, batch["reference_rows"], batch["reference_alternatives"])
+            loss = loss + reference_weight * F.smooth_l1_loss(margins, batch["reference_targets"])
+        return loss
+
+    def configure_optimizers(self):
+        if self.vision_recipe is None:
+            return super().configure_optimizers()
+        groups = []
+        projector = [p for p in self.model.projector.parameters() if p.requires_grad]
+        lora = [p for name, p in self.model.named_parameters() if p.requires_grad and ".lora_" in name]
+        if projector:
+            scale = self.vision_recipe.get("projector_lr_scale", 1.0)
+            groups.append({"params": projector, "my_lr_scale": scale, "lr": self.config.lr_init * scale})
+        if lora:
+            scale = self.vision_recipe.get("lora_lr_scale", 0.2)
+            groups.append({"params": lora, "my_lr_scale": scale, "lr": self.config.lr_init * scale})
+        return torch.optim.AdamW(groups, lr=self.config.lr_init, weight_decay=self.config.weight_decay,
+                                 betas=(self.config.beta1, self.config.beta2), eps=self.config.adam_eps)
+
+    def save_adapter(self, output_dir):
+        return save_vision_adapter(self.model, output_dir, {
+            **self.vision_recipe, "steps": self.global_step, "lr": self.config.lr_init,
+            "ctx_len": self.config.ctx_len, "micro_bsz": self.config.micro_bsz,
+            "lr_final": self.config.lr_final, "warmup_steps": self.config.warmup_steps,
+            "weight_decay": self.config.weight_decay, "precision": self.config.precision,
+        })
+
+    def on_save_checkpoint(self, checkpoint):
+        if self.vision_recipe is None:
+            return super().on_save_checkpoint(checkpoint)
+        checkpoint["state_dict"] = {name: value for name, value in checkpoint["state_dict"].items()
+                                    if is_vision_adapter_parameter(name[len("model."):])}
+        checkpoint["vision_recipe"] = self.vision_recipe
+        checkpoint.pop("hyper_parameters", None)
+
+    def on_load_checkpoint(self, checkpoint):
+        if self.vision_recipe is None:
+            return
+        recipe = checkpoint.get("vision_recipe", {})
+        required = ("base", "tower", "pool_grid", "pixel_tokens", "image_placement", "projector_kind",
+                    "lora_rank", "lora_alpha", "freeze_projector")
+        if any(recipe.get(key) != self.vision_recipe[key] for key in required):
+            raise ValueError("Vision trainer state does not match the current recipe")
+        if recipe.get("official_short_answer", False) != self.vision_recipe.get("official_short_answer", False):
+            raise ValueError("Vision trainer state uses a different short-answer mode")
+        if recipe.get("freeze_lora", False) != self.vision_recipe.get("freeze_lora", False):
+            raise ValueError("Vision trainer state uses a different LoRA freeze setting")
+        if recipe.get("counterpart_weight", 0) != self.vision_recipe.get("counterpart_weight", 0):
+            raise ValueError("Vision trainer state uses a different counterpart loss weight")
+        if (recipe.get("reference_margin_weight", 0) != self.vision_recipe.get("reference_margin_weight", 0)
+                or recipe.get("reference_margin_sha256") != self.vision_recipe.get("reference_margin_sha256")):
+            raise ValueError("Vision trainer state uses different reference margins")
+        if recipe.get("counterpart_mode", "token") != self.vision_recipe.get("counterpart_mode", "token"):
+            raise ValueError("Vision trainer state uses a different counterpart mode")
+        if recipe.get("uses_image_regions", False) != self.vision_recipe.get("uses_image_regions", False):
+            raise ValueError("Vision trainer state uses different image region handling")
+        if recipe.get("training_pool_grid_sha256") != self.vision_recipe.get("training_pool_grid_sha256"):
+            raise ValueError("Vision trainer state uses a different per-example visual pooling schedule")
+        legacy_groups = [2] if self.vision_recipe.get("counterpart_weight") else []
+        if recipe.get("counterpart_group_sizes", legacy_groups) != self.vision_recipe.get(
+                "counterpart_group_sizes", legacy_groups):
+            raise ValueError("Vision trainer state uses different counterpart group sizes")
+        if recipe.get("projector_lr_scale", 1.0) != self.vision_recipe.get("projector_lr_scale", 1.0):
+            raise ValueError("Vision trainer state uses a different projector learning rate scale")
+        if recipe.get("lora_lr_scale", 0.2) != self.vision_recipe.get("lora_lr_scale", 0.2):
+            raise ValueError("Vision trainer state uses a different LoRA learning rate scale")
+        expected = {f"model.{name}" for name, _ in self.model.named_parameters()
+                    if is_vision_adapter_parameter(name)}
+        if set(checkpoint["state_dict"]) != expected:
+            raise ValueError("Vision trainer state has missing or unexpected adapter weights")
 
     def training_step(self, batch, batch_idx):
         import os
@@ -77,15 +222,22 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
 
     @torch.no_grad()
     def generate_greedy(self, input_ids, pixel_values=None, grid_thw=None,
-                        max_new_tokens: int = 16):
+                        max_new_tokens: int = 16, *, image_feats=None):
         """训练后贪心生成（整序列重前向; MultimodalRWKV7Model 无 RNN-state API,
         且续写必须重注入像素, 否则占位 token 退化为均值 embedding）。"""
         self.model.eval()
         dev = next(self.model.parameters()).device
         seq = input_ids.to(dev)
+        if pixel_values is not None:
+            pixel_values = pixel_values.to(dev)
+        if grid_thw is not None:
+            grid_thw = grid_thw.to(dev)
+        if image_feats is not None:
+            image_feats = image_feats.to(dev)
         out = []
         for _ in range(max_new_tokens):
-            logits = self.model(seq, pixel_values=pixel_values, grid_thw=grid_thw)
+            logits = self.model(seq, pixel_values=pixel_values, grid_thw=grid_thw,
+                                image_feats=image_feats, logits_to_keep=1)
             t = int(logits[0, -1].float().argmax().item())
             out.append(t)
             seq = torch.cat([seq, torch.tensor([[t]], device=dev)], dim=1)

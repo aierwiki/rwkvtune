@@ -8,6 +8,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from typing import Any, cast, List
 
+from .operators.wkv_chunked import rwkv7_wkv_chunked
+
 try:
     import deepspeed
     DEEPSPEED_AVAILABLE = True
@@ -40,6 +42,7 @@ class RWKV7TimeMix(nn.Module):
         self.layer_id = layer_id
         self.head_size = config.head_size_a
         self.n_head = config.dim_att // self.head_size
+        self.mps_chunked_wkv = False
 
         C = config.n_embd
         H = self.n_head
@@ -166,10 +169,13 @@ class RWKV7TimeMix(nn.Module):
         kk = F.normalize(kk.view(B, T, H, -1), dim=-1, p=2.0).view(B, T, C)
         k = k * (1 + (a - 1) * self.k_a)
         
-        x_any = rwkv7_wkv(r, w, k, v, -kk, kk * a, self.head_size)
+        if self.mps_chunked_wkv and self.training and x.device.type == "mps":
+            x_any, _ = rwkv7_wkv_chunked(r, w, k, v, -kk, kk * a, self.head_size)
+        else:
+            x_any = rwkv7_wkv(r, w, k, v, -kk, kk * a, self.head_size)
         x = cast(torch.Tensor, x_any)
         
-        x = self.ln_x(x.view(B * T, C)).view(B, T, C)
+        x = self.ln_x(x.reshape(B * T, C)).view(B, T, C)
         
         x = x + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) * 
                  v.view(B, T, H, -1)).view(B, T, C)
@@ -261,7 +267,7 @@ class RWKV7TimeMix(nn.Module):
             y = cast(torch.Tensor, result_any[0])
             new_att_kv = result_any[1]
 
-        y_norm_in = y.view(B * T, C)
+        y_norm_in = y.reshape(B * T, C)
         weight = self.ln_x.weight if self.ln_x.weight is not None else None
         bias = self.ln_x.bias if self.ln_x.bias is not None else None
         if weight is not None and weight.dtype != y_norm_in.dtype:
@@ -463,7 +469,13 @@ class RWKV7Model(GenerationMixin, nn.Module):
             warnings.warn(f"Sequence length {T} exceeds trained context {ctx_len}; "
                           f"output quality may degrade.", RuntimeWarning, stacklevel=2)
 
-        x = self.emb(idx)
+        return self.forward_from_embeddings(self.emb(idx), logits_to_keep=logits_to_keep)
+
+    def forward_from_embeddings(self, x, logits_to_keep=None, logit_mask=None, logit_positions=None):
+        """Run the text stack on embeddings supplied by the caller."""
+        if logit_positions is not None and (logits_to_keep is not None or logit_mask is not None
+                or logit_positions.shape != (x.shape[0],) or logit_positions.dtype != torch.long):
+            raise ValueError("Logit positions require one integer index per batch row and no other selector")
         v_first = torch.empty_like(x)
 
         for block in self.blocks:
@@ -474,7 +486,12 @@ class RWKV7Model(GenerationMixin, nn.Module):
         
         x = self.ln_out(x)
         
-        if logits_to_keep is not None and logits_to_keep < T:
+        if logit_positions is not None:
+            indices = logit_positions.reshape(-1, 1, 1).expand(-1, 1, x.shape[2])
+            x = x.gather(1, indices).squeeze(1)
+        elif logit_mask is not None:
+            x = x[logit_mask]
+        elif logits_to_keep is not None and logits_to_keep < x.size(1):
             x = x[:, -logits_to_keep:, :]
         
         x = self.head(x)

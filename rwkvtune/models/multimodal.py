@@ -28,23 +28,28 @@ class MultimodalRWKV7Model(nn.Module):
         if self.image_token_id < old.num_embeddings:
             return  # 已存在（如复用罕见 token）
         new_vocab = self.image_token_id + 1
-        new_emb = nn.Embedding(new_vocab, old.embedding_dim)
+        new_emb = nn.Embedding(new_vocab, old.embedding_dim,
+                               device=old.weight.device, dtype=old.weight.dtype)
         with torch.no_grad():
             mean = old.weight.mean(dim=0, keepdim=True)
             new_emb.weight[: old.num_embeddings] = old.weight
             new_emb.weight[old.num_embeddings:] = mean
+        new_emb.weight.requires_grad_(old.weight.requires_grad)
         self.rwkv.emb = new_emb
 
     def embed_images(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        feats = self.vision_encoder(pixel_values, grid_thw)      # [n_merged, embed_dim]
-        return self.projector(feats)                              # [n_merged, n_embd]
+        tower_dtype = next(self.vision_encoder.parameters()).dtype
+        projector_dtype = next(self.projector.parameters()).dtype
+        feats = self.vision_encoder(pixel_values.to(dtype=tower_dtype), grid_thw)
+        return self.projector(feats.to(dtype=projector_dtype))
 
-    def forward(self, input_ids: torch.Tensor, pixel_values: torch.Tensor = None,
-                grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None,
-                **kw) -> torch.Tensor:
+    def embed_inputs(self, input_ids: torch.Tensor, pixel_values: torch.Tensor = None,
+                     grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None) -> torch.Tensor:
         """image_feats: 预计算的塔特征 [n_merged, embed_dim](塔冻结时可离线缓存,
         跳过塔前向与像素搬运 —— v54 提效路径); 与 pixel_values 二选一。"""
         x = self.rwkv.emb(input_ids)                              # [B, T, C]
+        if (pixel_values is None) != (grid_thw is None) or (pixel_values is not None and image_feats is not None):
+            raise ValueError("Supply pixels and their grid together, or supply cached image features")
         if image_feats is not None:
             # 先对齐投影器参数 dtype(LN/Linear 不能混精度), 再对齐 x 的 dtype
             # (Lightning bf16 = fp32 主权重 + autocast, x 是 fp32; v54 教训)
@@ -54,20 +59,19 @@ class MultimodalRWKV7Model(nn.Module):
             img = self.embed_images(pixel_values, grid_thw).to(x.dtype)  # 对齐 dtype(塔/投影器可能与 LLM 精度不同)
         else:
             img = None
+        mask = input_ids == self.image_token_id
+        feature_count = img.shape[0] if img is not None else 0
+        if int(mask.sum()) != feature_count:
+            raise ValueError("Image token count must match the number of projected visual features")
         if img is not None:
-            mask = (input_ids == self.image_token_id)
-            n_mask = int(mask.sum().item())
-            assert n_mask == img.shape[0], (
-                f"图像占位数 {n_mask} != 视觉 token 数 {img.shape[0]} "
-                f"(grid_thw 与 <image> 占位顺序必须一致)")
-            flat = x[mask]                                        # [n_mask, C]（行序=占位顺序）
             x = x.masked_scatter(mask.unsqueeze(-1), img)
-            assert torch.isfinite(x).all(), "图像 embedding 注入后出现非有限值"
-        v_first = torch.empty_like(x)
-        for block in self.rwkv.blocks:
-            if block.layer_id == 0:
-                x = block.ln0(x)
-            x = x + block.att(block.ln1(x), v_first)[0]
-            x = x + block.ffn(block.ln2(x))
-        x = self.rwkv.ln_out(x)
-        return self.rwkv.head(x)
+        return x
+
+    def forward(self, input_ids: torch.Tensor, pixel_values: torch.Tensor = None,
+                grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None,
+                logits_to_keep=None, logit_mask=None, logit_positions=None, **kw) -> torch.Tensor:
+        x = self.embed_inputs(input_ids, pixel_values, grid_thw, image_feats)
+        if logit_positions is not None:
+            return self.rwkv.forward_from_embeddings(x, logits_to_keep=logits_to_keep, logit_mask=logit_mask,
+                                                    logit_positions=logit_positions)
+        return self.rwkv.forward_from_embeddings(x, logits_to_keep=logits_to_keep, logit_mask=logit_mask)

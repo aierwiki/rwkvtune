@@ -140,6 +140,63 @@ trainer = SFTTrainer(model=model, args=config, train_dataset=dataset)
 trainer.train()
 ```
 
+### 多图视觉 SFT
+
+安装 `pip install -e '.[vision]'`。训练数据每行包含有序 `images`、`question` 和 `answer`，支持 Parquet 或 Python 数据集。`images` 中可用本地图片路径、图片字节或 Pillow 图片。视觉塔目录包含 Qwen3.5 处理器、模型配置和提取后的 `tower.safetensors`。
+
+```python
+from rwkvtune import SFTConfig, SFTTrainer
+
+config = SFTConfig(
+    proj_dir="output_vision", accelerator="mps", precision="fp32",
+    ctx_len=256, micro_bsz=1, epoch_count=3, max_steps=240,
+    grad_cp=0, grad_clip=0, warmup_steps=0, lr_init=1e-5, lr_final=1e-5,
+    weight_decay=0.01, save_optimizer_state=False,
+)
+trainer = SFTTrainer.for_vision(
+    base="models/RWKV7-G1k-1.5B",
+    tower="models/qwen3.5-0.8b",
+    train_dataset="vision_train.parquet",
+    args=config,
+    anchor_dataset="vision_labels.parquet",  # 每行一张图和一个概念标签
+    anchor_steps=300,
+    pixel_tokens=64,
+    pool_grid=1,
+)
+trainer.train()
+adapter = trainer.save_model()  # output_vision/final/adapter.pt
+```
+
+默认冻结 RWKV 和视觉塔，训练线性投影器。`anchor_dataset` 启用官方 RWKV 词向量对齐，`init_adapter` 从已有 `adapter.pt` 接着训练。`pool_grid=2` 每图最多保留四个空间特征，`pool_grid=None` 保留全部视觉 token。可加 `lora_rank` 训练 RWKV LoRA，或配合 `freeze_projector=True` 保留已对齐的投影器。启用 LoRA 时可以混入纯文本行。
+
+训练大量原生图位时，可以传入 `feature_cache_file="scratch/vision-features.arrow"`。入口按块写入一个新的 Arrow 文件，再以内存映射读取。`scratch` 目录须已存在。文件会在训练期间使用，训练结束后可删除。
+
+`feature_cache_dtype="float16"` 可用半精度写入已经以半精度保存的塔特征，压缩视觉载荷。默认存储格式为 `float32`。`clear_image_cache_after_arrow_batch=True` 在每 32 行写入 Arrow 后释放内存里的整图、区域及完整网格缓存。跨写块重复出现的图像会再次编码，使用该选项前可先统计重复率。两个选项都用于显式指定 `feature_cache_file` 的训练。
+
+从带 LoRA 的适配器只续训投影器时，传入 `init_adapter` 和 `freeze_lora=True`。每条训练数据都需要图像。导出权重包含更新后的投影器和逐值保留的 LoRA。
+
+将 `counterpart_weight` 设为正数即可加入成对证据损失。两条记录使用相同的 `counterpart_id` 和问题、相同的图片数量及不同的有序图片证据。训练在两个答案首次出现不同 token 的共同位置比较分差，允许映射、列表等生成回复以同一段文字开始。使用单设备并设置 `dataloader_shuffle=False`，保证每对始终放在同一个微批，未配对行保留 `counterpart_id=None`。
+
+`counterpart_mode="per_image_token"` 在首个分歧 token 上分别计算每张图的正确答案对另一答案的分差。每项用 `softplus(1 − 分差)` 惩罚，单张图答错时仍得到独立监督。结构化判定可把判词放在证据前，使正反判词成为首个分歧。这个模式复用原前向和生成交叉熵。
+
+视觉回放可设置 `reference_margin_weight` 加入平滑 L1 损失，保留旧检查点的答案分差。若回放行的答案是 `" A"`，旧检查点在同一问题和图片上对 `" A"` 减去 `" B"` 的分数为 `0.75`，则在该行写入 `reference_margin={"alternative": " B", "value": 0.75}`。两个答案都必须是不同的单 token，目标分差可以为负。它复用当前前向，可与成对损失同时使用。其余行省略 `reference_margin`。
+
+同一个 `counterpart_id` 也可在同一微批中包含四行。先将问题 1 分别搭配图像输入 A、B，再将问题 2 按原顺序搭配相同的 A、B。第一与第四行答案相同，第二与第三行答案相同，两组答案不同。损失复用同一前向结果，在换图和换问题的两个方向都比较答案分差。
+
+设置 `counterpart_mode="completion"` 可比较整个答案和结束标记的平均 token 对数概率。训练器在同一题面下交换图像证据并复用缓存特征。原行继续计算交叉熵，两个答案与两份图像证据之间加入排序损失。每条配对记录会多一条前向评分输入。适配器元数据和训练状态会记录所用模式。
+
+样本可以用正整数 `vision_pool_grid` 覆盖本行所有图片的池化边长。省略该字段时沿用全局 `pool_grid`。成对监督的各行需要相同的视觉预算。适配器会记录逐样本池化计划，续训时核对计划。部署默认值仍由全局 `pool_grid` 决定。
+
+图片字典可包含 `region`，例如 `[0.25, 0.5, 0.5, 0.75]`。四个数依次是相对原始像素的左、上、右、下归一化坐标。视觉塔编码整图，保留与指定范围有重叠的合并 token，再按 `pool_grid` 池化。同一张图的不同区域可以组成配对证据。
+
+`projector_lr_scale` 和 `lora_lr_scale` 分别乘在投影器与 LoRA 参数组的 SFT 学习率上，默认值分别为 1.0 和 0.2。训练配方保存两个倍率，恢复优化器状态时校验一致。
+
+在 `accelerator="mps"` 的视觉 SFT 中可传入 `mps_chunked_wkv=True`，启用实验性的分块训练算子。适配器记录实际训练配置，可在其它设备上按原格式加载。
+
+推理调用方已提供固定答案前缀时，可将它写入数据行的 `answer_prefix`。训练器把该字段放在助手提示之后作为上下文，监督从 `answer` 开始。同一配对的两行使用相同前缀。
+
+导出目录同时保存 `adapter.pt` 和 `adapter.json`。开启 `save_optimizer_state=True` 后，可用 `resume_from_checkpoint` 指向阶段目录或其中的 `trainer_state.ckpt`，在原数据和配方上续训优化器。仅需沿用权重时使用 `init_adapter`。训练设备可选 `cpu`、`mps` 或 `gpu`。视觉配方使用标准上下文训练。
+
 ### GRPO 训练
 
 ```python

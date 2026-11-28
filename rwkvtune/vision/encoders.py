@@ -46,10 +46,14 @@ class Qwen35Tower(nn.Module):
             assert len(missing) == 0, f"tower 缺键: {missing[:4]}"
             assert len(unexpected) == 0, f"tower 多余键: {unexpected[:4]}"
         self.embed_dim = vision_config.out_hidden_size
+        self.spatial_merge_size = vision_config.spatial_merge_size
         if freeze:
             for p in self.tower.parameters():
                 p.requires_grad_(False)
         self.freeze = freeze
+
+    def train(self, mode: bool = True):
+        return super().train(mode and not self.freeze)
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
         with torch.set_grad_enabled(not self.freeze and torch.is_grad_enabled()):
@@ -58,10 +62,9 @@ class Qwen35Tower(nn.Module):
 
 
 def _build_qwen35(tower_dir: str = None, freeze: bool = True, **kwargs):
-    import json
     from transformers import AutoConfig
     tower_dir = Path(tower_dir)
-    cfg = AutoConfig.from_pretrained(str(tower_dir))
+    cfg = AutoConfig.from_pretrained(str(tower_dir), local_files_only=True)
     weights = tower_dir / "tower" / "tower.safetensors"
     if not weights.exists():
         weights = tower_dir / "tower.safetensors"

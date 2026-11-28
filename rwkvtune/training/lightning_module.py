@@ -190,6 +190,9 @@ class RWKV7LightningModule(pl.LightningModule):
                 self.resume_model_weights_path = None
             self._reload_optimizer_state()
 
+        return self._compute_loss(batch)
+
+    def _compute_loss(self, batch):
         logits = self._forward_batch(batch)
 
         # Calculate loss directly (dataset already handles shifting)
@@ -241,9 +244,14 @@ class RWKV7LightningModule(pl.LightningModule):
         lr_1x = set()
         lr_2x = set()
         lr_3x = set()
+        lr_tower = set()   # 视觉塔组(ModRWKV 惯例: 塔解冻时 0.1x lr)
+        tower_scale = float(getattr(config, "tower_lr_scale", 1.0) or 1.0)
 
         for n, p in self.model.named_parameters():
             if not p.requires_grad:
+                continue
+            if tower_scale != 1.0 and "vision_encoder" in n:
+                lr_tower.add(n)
                 continue
 
             # RWKV-PEFT logic:
@@ -278,6 +286,12 @@ class RWKV7LightningModule(pl.LightningModule):
             {"params": [param_dict[n] for n in lr_2x], "weight_decay": 0.0, "my_lr_scale": 2.0},
             {"params": [param_dict[n] for n in lr_3x], "weight_decay": 0.0, "my_lr_scale": 3.0},
         ]
+        if lr_tower:
+            optim_groups += [{"params": [param_dict[n] for n in sorted(lr_tower)],
+                              "weight_decay": 0.0, "my_lr_scale": tower_scale}]
+            # my_lr_scale 仅对 RWKV 内部 lr 分层生效 —— 通用 Adam 走 group["lr"];
+            # 为让 0.1x 真正生效, 给该组显式 lr(在 optimizer 构造后按组覆盖)
+            optim_groups[-1]["lr"] = config.lr_init * tower_scale
 
         # Separate group for weight_decay params
         if config.weight_decay > 0:

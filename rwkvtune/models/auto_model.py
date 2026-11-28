@@ -3,7 +3,10 @@ AutoModel - Automatic RWKV model loading
 Inspired by Transformers AutoModel design
 """
 
+import json
 import os
+from inspect import signature
+from pathlib import Path
 import torch
 from typing import Optional, Union
 from .configuration import RWKVConfig
@@ -90,6 +93,7 @@ class AutoModel:
             **kwargs: Additional arguments
                 - strict: Whether to strictly match weights (default False)
                 - load_weights: Whether to load weights (default True)
+                - low_cpu_mem_usage: Materialize official RWKV7 weights without initializing a second copy (default False)
                 
         Returns:
             Model instance with loaded weights
@@ -124,8 +128,27 @@ class AutoModel:
                 f"model_path should be a model directory or weight file (.pth)"
             )
         
-        config = RWKVConfig.from_pretrained(config_dir)
-        model = cls.from_config(config)
+        metadata = json.loads(Path(config_dir, "config.json").read_text(encoding="utf-8"))
+        official_hf = metadata.get("model_type") == "rwkv7" and "num_hidden_layers" in metadata
+        if official_hf:
+            config = RWKVConfig(
+                n_layer=metadata["num_hidden_layers"], n_embd=metadata["hidden_size"],
+                vocab_size=metadata["vocab_size"], head_size_a=metadata["head_dim"],
+                ctx_len=metadata.get("max_position_embeddings", 4096),
+                dim_ffn=metadata.get("intermediate_size"),
+                dim_att_lora=metadata["decay_low_rank_dim"],
+                dim_gate_lora=metadata["gate_low_rank_dim"], dim_mv_lora=metadata["v_low_rank_dim"],
+            )
+        else:
+            config = RWKVConfig.from_dict(metadata)
+        load_weights = kwargs.pop("load_weights", True)
+        low_cpu_mem_usage = (bool(kwargs.pop("low_cpu_mem_usage", False)) and official_hf and load_weights
+                             and "assign" in signature(torch.nn.Module.load_state_dict).parameters)
+        if low_cpu_mem_usage:
+            with torch.device("meta"):
+                model = cls.from_config(config)
+        else:
+            model = cls.from_config(config)
         
         if dtype is not None:
             if isinstance(dtype, str):
@@ -141,8 +164,10 @@ class AutoModel:
             
             model = model.to(dtype=dtype)
         
-        load_weights = kwargs.pop("load_weights", True)
         if load_weights:
+            if official_hf:
+                cls._load_official_hf_weights(model, Path(model_path), weight_file, assign=low_cpu_mem_usage)
+                return model.to(device) if device is not None else model
             if weight_file is None:
                 raise FileNotFoundError(
                     f"Weight file not found. Supported filenames:\n"
@@ -181,6 +206,35 @@ class AutoModel:
             model = model.to(device)
         
         return model
+
+    @staticmethod
+    def _load_official_hf_weights(model, path, weight_file, *, assign=False):
+        from safetensors.torch import load_file
+
+        index = path / "model.safetensors.index.json"
+        if path.is_dir() and index.is_file():
+            mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            shards = sorted({path / filename for filename in mapping.values()})
+        elif weight_file is not None and Path(weight_file).suffix == ".safetensors":
+            shards = [Path(weight_file)]
+        else:
+            raise FileNotFoundError(f"Missing official RWKV safetensors weights in {path}")
+
+        weights = {}
+        expected = model.state_dict() if assign else {}
+        for shard in shards:
+            for name, tensor in load_file(str(shard)).items():
+                for prefix in ("model.", "rwkv7."):
+                    if name.startswith(prefix):
+                        name = name[len(prefix):]
+                if name in weights:
+                    raise ValueError(f"Duplicate RWKV tensor {name!r} in {shard}")
+                if name in expected:
+                    tensor = tensor.to(dtype=expected[name].dtype)
+                weights[name] = tensor
+        missing, unexpected = model.load_state_dict(weights, assign=True) if assign else model.load_state_dict(weights)
+        if missing or unexpected:
+            raise ValueError(f"Incompatible official RWKV weights. Missing={missing}, unexpected={unexpected}")
     
     @classmethod
     def save_pretrained(

@@ -82,6 +82,7 @@ class SFTConfig:
     dataloader_shuffle: bool = True  # DataLoader shuffle (disable if data is pre-shuffled)
     epoch_count: int = 10  # Training epochs
     epoch_steps: Optional[int] = None  # Steps per epoch (None=auto, train full dataset; int=limit steps)
+    max_steps: int = -1  # Optional cap on optimizer steps across epochs
     epoch_save: int = 1  # Save interval (by epoch)
     save_every_n_batches: int = 0  # Save interval by batch (0=disabled)
     save_total_limit: int = 2  # Max checkpoints to keep (0=no limit)
@@ -107,7 +108,7 @@ class SFTConfig:
     grad_clip: float = 1.0  # Gradient clipping
     
     # ========== Hardware Parameters ==========
-    accelerator: str = "gpu"  # Accelerator type: gpu, cpu
+    accelerator: str = "gpu"  # Accelerator type: gpu, cpu, mps
     devices: int = 1  # GPU/CPU count
     strategy: str = "auto"  # Training strategy: auto, ddp, deepspeed_stage_2, deepspeed_stage_3
     precision: str = "bf16"  # Training precision: fp32, fp16, bf16

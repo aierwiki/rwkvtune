@@ -149,6 +149,34 @@ trainer = SFTTrainer(
 trainer.train()
 ```
 
+### Vision SFT
+
+Install `pip install -e '.[vision]'`. `SFTTrainer.for_vision()` accepts rows with ordered `images`, a `question`, and an `answer`, or a Parquet file with those columns. It trains a projector over frozen RWKV7 and Qwen3.5 components, with optional word-embedding alignment and LoRA. `save_model()` exports a portable `adapter.pt` with its `adapter.json` recipe. See the [vision training example](README_zh.md#多图视觉-sft).
+
+Pass `feature_cache_file` to write precomputed image features in Arrow batches and memory-map them during training. The file must be new and its parent directory must exist. Set `feature_cache_dtype="float16"` to store the existing half-precision feature values in half precision on disk. The default storage type is `float32`. Set `clear_image_cache_after_arrow_batch=True` to bound the in-memory image cache during the write. Images reused across write batches will be encoded again. Both options require `feature_cache_file`.
+
+Pass `init_adapter` and `freeze_lora=True` to train the projector while preserving the loaded LoRA tensors. Each training row must include images, and the export retains both the new projector and the original LoRA tensors.
+
+Set `counterpart_weight` above zero to add a loss for paired evidence. Give both rows the same `counterpart_id` and question, and supply different ordered evidence with the same number of images. The loss compares the two answers at the first differing target token, allowing a shared beginning in structured replies. Keep each pair in the same micro-batch on one device with `dataloader_shuffle=False`. Leave the ID empty as `None` for unpaired examples.
+
+Use `counterpart_mode="per_image_token"` to apply `softplus(1 − margin)` to each image's gold-versus-alternative logit margin at the first differing token. For structured judgments, put the verdict before the observations to target the verdict token. This mode uses the existing forward pass and keeps the generation cross-entropy.
+
+A `counterpart_id` can also contain four rows in one micro-batch. Order them as question 1 with inputs A and B, then question 2 with the same inputs A and B. The first and fourth answers must match, as must the second and third, with distinct answers for the two diagonals. The loss compares answers along both axes using the same forward pass.
+
+Use `counterpart_mode="completion"` to compare the mean token log probability of each full answer, including its end marker. The trainer scores each answer with the other image evidence for its own question, using cached features. It applies cross-entropy to the original rows and a ranking loss across the two answers and two sets of evidence. This mode adds one scored row per paired example to the forward pass. Adapter metadata and trainer state record the mode.
+
+For replay, `reference_margin_weight` can add a smooth L1 loss to retain an earlier checkpoint's answer margin. On a replay row, set `reference_margin` to `{"alternative": " B", "value": 0.75}` when the row's answer is `" A"` and the earlier model's logit for `" A"` minus its logit for `" B"` was `0.75`. Use the exact same prompt and image evidence for the earlier score. Both answers must be distinct single tokens. Negative target margins are valid. This uses the existing forward pass and can be combined with counterpart loss. Leave `reference_margin` off rows without a replay target.
+
+A row may set a positive integer `vision_pool_grid` for all its images. Rows without an override use the global `pool_grid`. Counterpart rows share a pooling budget. The adapter records the training schedule for optimizer resume and retains the global inference default.
+
+An image dictionary can include a `region` list such as `[0.25, 0.5, 0.5, 0.75]`. Coordinates are normalized left, top, right, bottom bounds over the original pixels. The encoder sees the whole image. The selected region retains the merged tokens that overlap the box, and `pool_grid` applies to those tokens. Different regions of the same image can be paired evidence.
+
+`projector_lr_scale` and `lora_lr_scale` multiply the SFT learning rate for the projector and LoRA parameter groups. Their defaults are 1.0 and 0.2. The training recipe saves both values and checks them when resuming optimizer state.
+
+Pass `mps_chunked_wkv=True` to opt into the experimental chunked training operator with `accelerator="mps"`. Adapter metadata records the training choice, and adapters load in the standard format on other devices.
+
+Set a row's optional `answer_prefix` to a fixed string already supplied by the inference caller. The trainer encodes it after the assistant prompt as context and starts supervision at `answer`. Paired rows share the same prefix.
+
 ### SFT with LoRA
 
 ```python

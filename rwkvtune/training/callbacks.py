@@ -316,6 +316,19 @@ class TrainingCallback(Callback):
             checkpoint_name = f"rwkv7-epoch{epoch + 1}"
         else:
             checkpoint_name = "rwkv7-final"
+
+        if getattr(pl_module, "vision_recipe", None) is not None:
+            model_dir = os.path.join(config.proj_dir, checkpoint_name)
+            if config.save_optimizer_state:
+                os.makedirs(model_dir, exist_ok=True)
+                target = os.path.join(model_dir, "trainer_state.ckpt")
+                trainer.save_checkpoint(f"{target}.tmp")
+                if trainer.is_global_zero:
+                    os.replace(f"{target}.tmp", target)
+            if trainer.is_global_zero:
+                pl_module.save_adapter(model_dir)
+                self._rotate_checkpoints(model_dir)
+            return
         
         if trainer.is_global_zero:
             print(f"\nSaving checkpoint: {checkpoint_name}")
