@@ -185,6 +185,8 @@ class SFTTrainer:
         from rwkvtune.models.multimodal import MultimodalRWKV7Model
         self.vision_model = isinstance(self.model, MultimodalRWKV7Model)
         self.vision_recipe = getattr(self.model, "vision_recipe", None)
+        if getattr(self.config, "npu_host_loss_mean", False) and (not self.vision_model or self.vision_recipe is None):
+            raise ValueError("npu_host_loss_mean requires a frozen-tower vision SFT recipe")
         if self.vision_model and self.config.train_type == "infctx":
             raise ValueError("Vision SFT requires standard RWKV training")
         
@@ -197,6 +199,11 @@ class SFTTrainer:
         
         # Setup environment variables
         self._setup_environment()
+        if self.config.accelerator == "npu" and (
+            self.config.train_type != "normal" or self.config.devices != 1
+            or self.config.strategy != "auto" or self.config.precision != "fp32"
+        ):
+            raise ValueError("Ascend SFT requires standard single-device training with strategy='auto' and precision='fp32'")
         
         # Create Lightning module
         print("Creating Lightning module...")
@@ -219,7 +226,7 @@ class SFTTrainer:
             )
         else:
             print(f"Using standard training mode (train_type={self.config.train_type})")
-            device_type = 'cuda' if self.config.accelerator == 'gpu' and torch.cuda.is_available() else 'cpu'
+            device_type = os.environ["RWKV_DEVICE"]
             print(f"Loading RWKV7 {device_type.upper()} standard training operator...")
             try:
                 load_wkv_operator(device=device_type, for_inference=False,
@@ -393,6 +400,11 @@ class SFTTrainer:
             print("⚠️ " * 20 + "\n")
         elif config.accelerator == 'mps':
             print("Using MPS with the portable PyTorch RWKV7 operator")
+        elif config.accelerator == "npu":
+            from rwkvtune.training.ascend import ascend_device
+
+            ascend_device()
+            device_type = "npu"
         
         os.environ["RWKV_MY_TESTING"] = config.my_testing
         os.environ["RWKV_CTXLEN"] = str(config.ctx_len)
@@ -405,7 +417,7 @@ class SFTTrainer:
         os.environ["RWKV_TRAIN_TYPE"] = "none"
         
         # CUDA optimizations (GPU mode only)
-        if device_type == 'cuda':
+        if device_type == 'cuda' and not getattr(torch.version, "hip", None):
             torch.backends.cudnn.benchmark = True
             torch.backends.cudnn.enabled = True
             if config.precision in ["bf16", "fp16"]:
@@ -420,7 +432,7 @@ class SFTTrainer:
         config = self.config
         
         # Adjust config based on accelerator type
-        accelerator = config.accelerator if config.accelerator in ['cpu', 'gpu', 'mps'] else 'gpu'
+        accelerator = config.accelerator if config.accelerator in ['cpu', 'gpu', 'mps', 'npu'] else 'gpu'
         
         # Precision settings
         precision = config.precision
@@ -486,6 +498,12 @@ class SFTTrainer:
                 print(f"SwanLab initialization failed: {e}")
         
         # Create trainer kwargs（following RWKV-PEFT best practices）
+        if accelerator == "npu":
+            from lightning.pytorch.strategies import SingleDeviceStrategy
+            from rwkvtune.training.ascend import AscendAccelerator, ascend_device
+
+            accelerator = AscendAccelerator()
+            strategy = SingleDeviceStrategy(device=ascend_device())
         trainer_kwargs = dict(
             accelerator=accelerator,
             strategy=strategy,
@@ -652,6 +670,14 @@ class SFTTrainer:
 
     def train(self):
         """Start training"""
+        if getattr(self.config, "npu_chunked_wkv", False):
+            from rwkvtune.training.ascend import chunked_wkv_fit
+
+            with chunked_wkv_fit(self.model):
+                return self._train()
+        return self._train()
+
+    def _train(self):
         print("\n" + "="*80)
         print("Starting SFT training")
         print("="*80 + "\n")
@@ -660,8 +686,14 @@ class SFTTrainer:
         # 
         if not getattr(self.config, 'dataloader_shuffle', True):
             print("✓ DataLoader shuffle: False (using pre-shuffled/sorted data order)")
+        data = self.dataset
+        if getattr(self.config, "read_arrow_features_directly", False):
+            from rwkvtune.vision.processing import ArrowVisionRows
+
+            data = ArrowVisionRows(data)
+            print("Reading cached vision features directly from Arrow")
         dataloader = DataLoader(
-            self.dataset,
+            data,
             batch_size=self.config.micro_bsz,
             shuffle=getattr(self.config, 'dataloader_shuffle', True),
             num_workers=self.config.num_workers,  # RWKV-PEFT uses 1, avoids uneven memory

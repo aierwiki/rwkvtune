@@ -309,7 +309,7 @@ class RWKV7LightningModule(pl.LightningModule):
                 adamw_mode=True, # Force adamw_mode
                 amsgrad=False
             )
-        elif DEEPSPEED_AVAILABLE and self.device.type != 'cpu':
+        elif DEEPSPEED_AVAILABLE and self.device.type == 'cuda':
             # FusedAdam (GPU only)
             optimizer = FusedAdam(
                 optim_groups,

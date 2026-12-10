@@ -6,6 +6,7 @@ import io
 from itertools import accumulate, islice
 import math
 from pathlib import Path
+import re
 
 import torch
 
@@ -140,6 +141,10 @@ class VisionProcessor:
             image = image.get("bytes") or image.get("path")
         if isinstance(image, bytes) and image:
             return image
+        if isinstance(image, str) and image.startswith("zip://"):
+            from rwkvtune.vision.image_archive import read_archive_image
+
+            return read_archive_image(image)
         if isinstance(image, (str, Path)) and image:
             return Path(image).read_bytes()
         raise ValueError("Images must be nonempty bytes, local paths, or Pillow images")
@@ -196,13 +201,24 @@ class VisionProcessor:
 
     def prepare(self, rows, ctx_len, *, allow_text_only=True, include_counterparts=False,
                 counterpart_mode="token", include_reference_margins=False, feature_cache_file=None,
-                feature_cache_dtype="float32", clear_image_cache_after_arrow_batch=False):
+                feature_cache_dtype="float32", clear_image_cache_after_arrow_batch=False, feature_cache_sha256=None):
         from datasets import Dataset
 
         if feature_cache_dtype not in ("float32", "float16"):
             raise ValueError("Feature cache dtype must be float32 or float16")
         if (feature_cache_dtype != "float32" or clear_image_cache_after_arrow_batch) and feature_cache_file is None:
             raise ValueError("Arrow cache options require a cache file")
+        if feature_cache_sha256 is not None:
+            if (feature_cache_file is None or allow_text_only or include_counterparts or include_reference_margins
+                    or not clear_image_cache_after_arrow_batch or any(row.get("vision_pool_grid") is not None for row in rows)):
+                raise ValueError("Verified Arrow reuse requires the same projector-only preparation recipe")
+            dataset = self._read_feature_dataset(feature_cache_file, feature_cache_sha256, len(rows), feature_cache_dtype)
+            self.cache.clear()
+            self.region_cache.clear()
+            self.region_features.clear()
+            self.example_grids = [self.pool_grid] * len(dataset)
+            self.has_pool_overrides = False
+            return dataset
         samples = self._samples(rows, ctx_len, allow_text_only=allow_text_only,
                                 include_counterparts=include_counterparts, counterpart_mode=counterpart_mode,
                                 include_reference_margins=include_reference_margins)
@@ -218,6 +234,27 @@ class VisionProcessor:
         if not buffered:
             raise ValueError("Vision SFT requires at least one example")
         return Dataset.from_list(buffered)
+
+    def _read_feature_dataset(self, filename, expected_sha256, rows, dtype):
+        """Reopen the exact frozen features bound to the optimizer checkpoint."""
+        import pyarrow as pa
+        from datasets import Dataset
+
+        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+            raise ValueError("Expected the verified Arrow SHA-256 from the previous training pass")
+        checksum = hashlib.sha256()
+        with Path(filename).open("rb") as stream:
+            while block := stream.read(1 << 20):
+                checksum.update(block)
+        if checksum.hexdigest() != expected_sha256:
+            raise ValueError("The prepared Arrow features differ from the optimizer checkpoint")
+        values = pa.float16() if dtype == "float16" else pa.float32()
+        features = pa.list_(pa.list_(values, list_size=self.encoder.embed_dim))
+        schema = pa.schema([("input_ids", pa.list_(pa.int64())), ("labels", pa.list_(pa.int64())), ("image_feats", features)])
+        dataset = Dataset.from_file(str(filename), in_memory=False)
+        if not dataset.data.schema.equals(schema) or len(dataset) != rows or dataset.data.column("image_feats").null_count:
+            raise ValueError("The verified Arrow file does not match the training shape or visual storage dtype")
+        return dataset
 
     def _samples(self, rows, ctx_len, *, allow_text_only, include_counterparts, counterpart_mode, include_reference_margins):
         self.example_grids = []
@@ -433,6 +470,52 @@ def validate_counterpart_rows(rows, tokenizer, batch_size, *, pool_grid=None, of
     if not seen:
         raise ValueError("Counterpart loss requires at least one paired example")
     return sorted(sizes)
+
+
+class ArrowVisionRows:
+    """Read cached image features without materializing a Python float for every value."""
+
+    def __init__(self, dataset):
+        from pyarrow import types
+
+        if "image_feats" not in dataset.column_names:
+            raise ValueError("Direct Arrow feature reads require a native vision feature cache")
+        if dataset.format["type"] is not None:
+            raise ValueError("Direct Arrow feature reads require the original native cache formatting")
+        column = dataset.data.schema.field("image_feats").type
+        if (not types.is_list(column) or not types.is_fixed_size_list(column.value_type)
+                or not types.is_floating(column.value_type.value_type)):
+            raise ValueError("Unexpected Arrow layout for cached image features")
+        self.dataset = dataset.with_format("arrow")
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        row, = self._rows(self.dataset[index])
+        return row
+
+    def __getitems__(self, indices):
+        return self._rows(self.dataset[indices])
+
+    @staticmethod
+    def _rows(table):
+        rows = table.drop(["image_feats"]).to_pylist()
+        for row, features in zip(rows, table["image_feats"], strict=True):
+            matrix = None
+            if features.is_valid:
+                vectors = features.values
+                # The list scalar can start inside a larger Arrow value buffer.
+                width = vectors.type.list_size
+                if len(vectors):
+                    flat = vectors.values.slice(vectors.offset * width, len(vectors) * width)
+                    array = flat.to_numpy(zero_copy_only=True).reshape(-1, width)
+                    # Match Python-list conversion for both cache precisions.
+                    matrix = torch.tensor(array, dtype=torch.get_default_dtype())
+                else:
+                    matrix = []
+            row["image_feats"] = matrix
+        return rows
 
 
 def collate_vision_fields(batch, tokens, image_token_id, feature_width, merge):

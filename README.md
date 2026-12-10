@@ -73,6 +73,12 @@ pip install rwkvtune[deepspeed]
 pip install rwkvtune[dev]
 ```
 
+### Ascend NPU
+
+Install the [matching PyTorch, TorchNPU, and CANN releases](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md) for your host. Select Ascend with `SFTConfig(accelerator="npu", devices=1, precision="fp32", strategy="auto")`. This config runs standard SFT on `npu:0` with the PyTorch RWKV-7 recurrence and optimizer.
+
+Set `npu_chunked_wkv=True` in the same config to use the 16-token chunked WKV recurrence during training. In an OpenI 910B2 comparison with 192 visual tokens and a 256-token context, 160 projector updates took 304 seconds. The trainer restores the model's previous operator setting when the fit exits.
+
 ## Model Preparation
 
 Before training, convert RWKV model weights into the RWKVTune standard hub-style directory.

@@ -249,6 +249,22 @@ def test_arrow_tensor_writer_preserves_nullable_rows_and_exact_feature_values(tm
         writer.write_table(pa.Table.from_pylist(expected[:32], schema=schema))
         writer.write_table(pa.Table.from_pylist(expected[32:], schema=schema))
     assert path.read_bytes() == original.getvalue().to_pybytes()
+    order = [34, 0, 32, 33, 34]
+    direct = vision_processing.ArrowVisionRows(mapped.select(order))
+    assert len(direct) == len(order)
+    batch = direct.__getitems__(list(range(len(order))))
+    for index, (row, original_index) in enumerate(zip(batch, order, strict=True)):
+        features = row.pop("image_feats")
+        old = expected[original_index].copy()
+        old_features = old.pop("image_feats")
+        assert row == old
+        assert direct[index]["input_ids"] == row["input_ids"]
+        if old_features is None:
+            assert features is None
+        else:
+            legacy = torch.as_tensor(old_features)
+            assert features.dtype == legacy.dtype
+            assert torch.equal(features, legacy)
 
 
 def test_official_short_answer_round_trips_the_native_training_prompt(tmp_path, vision_fixture):

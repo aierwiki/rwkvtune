@@ -17,7 +17,7 @@ except Exception:
     DEEPSPEED_AVAILABLE = False
     deepspeed = None
 
-if torch.cuda.is_available():
+if torch.cuda.is_available() and not getattr(torch.version, "hip", None):
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -35,6 +35,7 @@ except ImportError:
 
 class RWKV7TimeMix(nn.Module):
     """RWKV7 Time Mix layer (attention mechanism)."""
+    npu_chunked_wkv = False
     
     def __init__(self, config, layer_id):
         super().__init__()
@@ -169,7 +170,8 @@ class RWKV7TimeMix(nn.Module):
         kk = F.normalize(kk.view(B, T, H, -1), dim=-1, p=2.0).view(B, T, C)
         k = k * (1 + (a - 1) * self.k_a)
         
-        if self.mps_chunked_wkv and self.training and x.device.type == "mps":
+        if self.training and ((self.mps_chunked_wkv and x.device.type == "mps")
+                              or (self.npu_chunked_wkv and x.device.type == "npu")):
             x_any, _ = rwkv7_wkv_chunked(r, w, k, v, -kk, kk * a, self.head_size)
         else:
             x_any = rwkv7_wkv(r, w, k, v, -kk, kk * a, self.head_size)
@@ -238,8 +240,7 @@ class RWKV7TimeMix(nn.Module):
 
         w = -F.softplus(-(self.w0 + w_lin)) - 0.5
 
-        is_cuda = r.is_cuda
-        if is_cuda:
+        if r.device.type == "cuda":
             wkv7s_op = load_wkv7_operator(head_size=self.head_size, device='cuda', for_inference=True)
             
             dtype = r.dtype

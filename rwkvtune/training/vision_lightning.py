@@ -55,6 +55,13 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
         self.vision_recipe = getattr(model, "vision_recipe", None)
         if self.vision_recipe is not None:
             self.strict_loading = False
+            if getattr(config, "npu_host_loss_mean", False):
+                if (self.vision_recipe.get("counterpart_weight") or self.vision_recipe.get("reference_margin_weight")
+                        or self.vision_recipe.get("counterpart_mode") == "completion"):
+                    raise ValueError("npu_host_loss_mean requires unweighted vision cross-entropy")
+                from rwkvtune.training.ascend import AscendVisionCrossEntropy
+
+                self.criterion = AscendVisionCrossEntropy()
 
     def _forward_batch(self, batch, logit_mask=None) -> torch.Tensor:
         return self.model(
@@ -127,11 +134,15 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
         checkpoint["state_dict"] = {name: value for name, value in checkpoint["state_dict"].items()
                                     if is_vision_adapter_parameter(name[len("model."):])}
         checkpoint["vision_recipe"] = self.vision_recipe
+        if getattr(self.config, "npu_host_loss_mean", False):
+            checkpoint["npu_host_loss_mean"] = True
         checkpoint.pop("hyper_parameters", None)
 
     def on_load_checkpoint(self, checkpoint):
         if self.vision_recipe is None:
             return
+        if checkpoint.get("npu_host_loss_mean", False) != getattr(self.config, "npu_host_loss_mean", False):
+            raise ValueError("Vision trainer state uses a different Ascend loss reduction")
         recipe = checkpoint.get("vision_recipe", {})
         required = ("base", "tower", "pool_grid", "pixel_tokens", "image_placement", "projector_kind",
                     "lora_rank", "lora_alpha", "freeze_projector")

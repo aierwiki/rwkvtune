@@ -84,7 +84,7 @@ def build_vision_sft(base, tower, rows, args, *, tokenizer=None, encoder_name="q
                      anchor_lr=0.001, anchor_ridge=0.1, idf_anchors=False, counterpart_weight=0.0,
                      projector_lr_scale=1.0, lora_lr_scale=0.2, counterpart_mode="token", mps_chunked_wkv=False,
                      reference_margin_weight=0.0, official_short_answer=None, feature_cache_file=None,
-                     feature_cache_dtype="float32", clear_image_cache_after_arrow_batch=False):
+                     feature_cache_dtype="float32", clear_image_cache_after_arrow_batch=False, feature_cache_sha256=None):
     from transformers import AutoProcessor
 
     if args.train_type != "normal" or args.strategy == "deepspeed_stage_3":
@@ -156,7 +156,12 @@ def build_vision_sft(base, tower, rows, args, *, tokenizer=None, encoder_name="q
     if mps_chunked_wkv:
         for block in rwkv.blocks:
             block.att.mps_chunked_wkv = True
-    device = {"gpu": "cuda", "cpu": "cpu", "mps": "mps"}[args.accelerator]
+    if args.accelerator == "npu":
+        from rwkvtune.training.ascend import ascend_device
+
+        device = ascend_device()
+    else:
+        device = {"gpu": "cuda", "cpu": "cpu", "mps": "mps"}[args.accelerator]
     encoder = VisionEncoderRegistry.build(encoder_name, tower_dir=str(tower), freeze=True).eval().to(device)
     projector_type = LinearProjector if kind == "linear" else VisionProjector
     model = MultimodalRWKV7Model(rwkv, encoder, projector_type(encoder.embed_dim, rwkv.config.n_embd),
@@ -174,7 +179,8 @@ def build_vision_sft(base, tower, rows, args, *, tokenizer=None, encoder_name="q
                                 include_counterparts=bool(counterpart_weight), counterpart_mode=counterpart_mode,
                                 include_reference_margins=bool(reference_margin_weight), feature_cache_file=feature_cache_file,
                                 feature_cache_dtype=feature_cache_dtype,
-                                clear_image_cache_after_arrow_batch=clear_image_cache_after_arrow_batch)
+                                clear_image_cache_after_arrow_batch=clear_image_cache_after_arrow_batch,
+                                feature_cache_sha256=feature_cache_sha256)
     reference_recipe = {}
     pooling_recipe = {}
     if processor.has_pool_overrides:
