@@ -129,6 +129,12 @@ class AutoModel:
             )
         
         metadata = json.loads(Path(config_dir, "config.json").read_text(encoding="utf-8"))
+        if metadata.get("model_type") == "rwkv7_vision" and os.path.isdir(model_path):
+            from rwkvtune.vision.checkpoint import VisionCheckpoint
+
+            if not kwargs.pop("load_weights", True):
+                raise ValueError("A complete vision checkpoint requires its pretrained weights")
+            return VisionCheckpoint.from_pretrained(model_path, config=metadata).load_model(device=device, dtype=dtype)
         official_hf = metadata.get("model_type") == "rwkv7" and "num_hidden_layers" in metadata
         if official_hf:
             config = RWKVConfig(

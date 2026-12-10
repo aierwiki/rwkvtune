@@ -68,6 +68,7 @@ vision = [
     "Pillow>=9.0",
     "safetensors>=0.4.0",
     "transformers>=5.23.0",
+    "torchvision",
 ]
 all = [
     "pytest>=7.0.0",

@@ -122,6 +122,32 @@ def make_trainer(tmp_path, fixture, run, max_steps, **options):
     return SFTTrainer.for_vision(base, tmp_path / "tower", rows, config, tokenizer=TinyTokenizer(), **options)
 
 
+def test_complete_vision_export_and_reload(tmp_path, vision_fixture):
+    tower = tmp_path / "tower"
+    tower.mkdir()
+    (tower / "config.json").write_text("{}")
+    save_file(TinyTower().state_dict(), tower / "tower.safetensors")
+    trainer = make_trainer(tmp_path, vision_fixture, "original", 1, lora_rank=2, pool_grid=None)
+    exported = trainer.save_model(tmp_path / "export", complete_vision=True)
+    weights, recipe = read_vision_adapter(exported / "adapter")
+    assert len(weights) > 4 and recipe["lora_rank"] == 2
+    assert recipe["pool_grid"] is None and "base" not in recipe
+    assert (exported / "text_model/model.safetensors.index.json").is_file()
+    assert (exported / "vision_tower/tower.safetensors").is_file()
+    reloaded = AutoModel.from_pretrained(exported)
+    assert reloaded.training is False
+    for key, tensor in trainer.lightning_module.model.state_dict().items():
+        torch.testing.assert_close(reloaded.state_dict()[key], tensor)
+
+    config = SFTConfig(accelerator="cpu", precision="fp32", ctx_len=128, micro_bsz=2,
+                       max_steps=1, grad_cp=0, proj_dir=str(tmp_path / "resume"))
+    resumed = SFTTrainer.for_vision(exported, train_dataset=vision_fixture[1], args=config,
+                                    tokenizer=TinyTokenizer())
+    assert resumed.vision_recipe["pool_grid"] is None and resumed.vision_recipe["freeze_lora"]
+    for key, tensor in weights.items():
+        torch.testing.assert_close(resumed.lightning_module.model.state_dict()[key], tensor)
+
+
 def test_chunked_wkv_requires_mps(tmp_path, vision_fixture):
     with pytest.raises(ValueError, match="MPS vision training"):
         make_trainer(tmp_path, vision_fixture, "wrong-device", 1, mps_chunked_wkv=True)

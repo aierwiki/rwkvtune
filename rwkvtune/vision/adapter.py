@@ -14,8 +14,14 @@ def is_vision_adapter_parameter(name):
 def read_vision_adapter(path):
     path = Path(path)
     if path.is_dir():
-        path = path / "adapter.pt"
-    weights = torch.load(path, map_location="cpu", weights_only=True)
+        safetensors = path / "adapter.safetensors"
+        path = safetensors if safetensors.is_file() else path / "adapter.pt"
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        weights = load_file(str(path), device="cpu")
+    else:
+        weights = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(weights, dict) or not weights or any(
         not isinstance(name, str) or not is_vision_adapter_parameter(name) or not torch.is_tensor(tensor)
         for name, tensor in weights.items()

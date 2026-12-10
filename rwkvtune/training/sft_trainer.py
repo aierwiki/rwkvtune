@@ -89,10 +89,19 @@ class SFTTrainer:
     """
     
     @classmethod
-    def for_vision(cls, base, tower, train_dataset, args=None, **vision_options):
-        """Build the frozen-tower recipe from image, question and answer rows or a Parquet file."""
+    def for_vision(cls, base, tower=None, train_dataset=None, args=None, **vision_options):
+        """Train from a complete vision directory or a text base plus a separate tower."""
+        from rwkvtune.vision.checkpoint import vision_checkpoint
         from rwkvtune.vision.sft import build_vision_sft
 
+        if train_dataset is None:
+            raise ValueError("Provide train_dataset as image/question/answer rows or a Parquet file")
+        if tower is None:
+            checkpoint = vision_checkpoint(base)
+            if checkpoint is None:
+                raise ValueError("Provide a vision checkpoint directory or specify the separate vision tower")
+            base, tower = checkpoint.base, checkpoint.tower
+            vision_options = checkpoint.training_options() | vision_options
         if args is None:
             device = "gpu" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
             args = SFTConfig(accelerator=device, micro_bsz=1, grad_cp=0, lr_init=1e-5, lr_final=1e-5,
@@ -914,12 +923,13 @@ class SFTTrainer:
         print("Training complete！")
         print("="*80)
     
-    def save_model(self, output_dir: Optional[str] = None):
+    def save_model(self, output_dir: Optional[str] = None, *, complete_vision: bool = False):
         """
         Save model (supports LoRA mode)
         
         Args:
             output_dir: Output directory. If None, uses config.proj_dir
+            complete_vision: Include the frozen vision and RWKV components in a new final directory.
         """
         from rwkvtune.training.model_save_utils import save_checkpoint_with_lora_support
         
@@ -928,8 +938,16 @@ class SFTTrainer:
 
         if self.vision_recipe is not None:
             if self.trainer.is_global_zero:
+                if complete_vision:
+                    from rwkvtune.vision.checkpoint import save_vision_checkpoint
+
+                    return save_vision_checkpoint(self.lightning_module.model, Path(output_dir) / "final",
+                                                  self.vision_recipe)
                 return self.lightning_module.save_adapter(Path(output_dir) / "final")
             return None
+
+        if complete_vision:
+            raise ValueError("complete_vision requires a vision SFT model")
         
         use_lora = getattr(self.config, 'use_lora', False)
         lora_save_mode = getattr(self.config, 'lora_save_mode', 'lora_only')

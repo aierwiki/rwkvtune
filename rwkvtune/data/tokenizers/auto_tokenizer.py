@@ -784,4 +784,8 @@ class AutoTokenizer:
         Returns:
             RWKVTokenizer instance
         """
-        return RWKVTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        from rwkvtune.vision.checkpoint import vision_checkpoint
+
+        checkpoint = vision_checkpoint(pretrained_model_name_or_path)
+        path = checkpoint.base if checkpoint else pretrained_model_name_or_path
+        return RWKVTokenizer.from_pretrained(path, **kwargs)
