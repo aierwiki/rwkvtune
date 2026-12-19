@@ -70,7 +70,10 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
             grid_thw=batch.get("grid_thw"),
             image_feats=batch.get("image_feats"),
             logit_mask=logit_mask,
+            image_token_count=batch.get("image_token_count"),
         )
+
+    _NONFINITE_LOSS = "Non-finite vision SFT loss"
 
     def _compute_loss(self, batch):
         if self.vision_recipe is None:
@@ -79,9 +82,26 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
         mask = labels != -100
         logits = self._forward_batch(batch, logit_mask=mask).float()
         loss = self._vision_loss(logits, labels, mask, batch)
-        if not torch.isfinite(loss):
-            raise RuntimeError("Non-finite vision SFT loss")
+        trainer = self._trainer
+        if (self.training and torch.is_grad_enabled() and self.automatic_optimization
+                and trainer is not None and trainer.training):
+            # Checked with the gradients right before the optimizer step (one host sync per step, see
+            # configure_gradient_clipping) instead of a sync before backward; the step never applies.
+            finite = torch.isfinite(loss.detach())
+            self._loss_finite = finite if self._loss_finite is None else self._loss_finite & finite
+        elif not torch.isfinite(loss):
+            raise RuntimeError(self._NONFINITE_LOSS)
         return loss
+
+    _loss_finite = None
+
+    def on_train_start(self):
+        self._loss_finite = None   # nothing carried over from an interrupted fit
+        self._progress_loss = None
+
+    def _pre_step_checks(self):
+        flag, self._loss_finite = self._loss_finite, None
+        return super()._pre_step_checks() + ([] if flag is None else [(flag, self._NONFINITE_LOSS)])
 
     def _vision_loss(self, logits, labels, mask, batch):
         weight = self.vision_recipe.get("counterpart_weight", 0)
@@ -176,13 +196,22 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
         if set(checkpoint["state_dict"]) != expected:
             raise ValueError("Vision trainer state has missing or unexpected adapter weights")
 
+    _progress_loss = None
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        # Printed here rather than in training_step: reading the value there synchronised the host with the
+        # device before backward was queued; at batch end the logging callback has already synchronised.
+        if self._progress_loss is not None:
+            loss, self._progress_loss = self._progress_loss, None
+            v = float(loss.item()) if torch.is_tensor(loss) else float(loss)
+            print(f"[step {batch_idx}] loss={v:.4f} finite={v == v}", flush=True)
+
     def training_step(self, batch, batch_idx):
         import os
         loss = super().training_step(batch, batch_idx)
         # 步级进度(stdout 块缓冲下无 flush 的进度条整体不可见 —— v50 教训)
         if batch_idx % 10 == 0:
-            v = float(loss.item()) if torch.is_tensor(loss) else float(loss)
-            print(f"[step {batch_idx}] loss={v:.4f} finite={v == v}", flush=True)
+            self._progress_loss = loss.detach() if torch.is_tensor(loss) else loss
         if os.environ.get("RWKV_DEBUG_NAN") == "1":
             v = float(loss.item()) if torch.is_tensor(loss) else float(loss)
             print(f"[nan-debug] step {batch_idx} loss={v} finite={v == v and abs(v) != float('inf')}",
@@ -201,14 +230,17 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
                           f"CE={ce2.item():.4f} 类数={logits2.shape[-1]} "
                           f"labels 范围=[{batch['labels'].min().item()}, {batch['labels'].max().item()}]",
                           flush=True)
-                    core = self.model
-                    if hasattr(core, "base_model"):
-                        core = core.base_model.model
+                    core = self.model   # LoRA is applied in place: there is no PEFT wrapper to unwrap
                     x = core.rwkv.emb(batch["input_ids"])
                     print(f"[nan-debug] emb: finite={torch.isfinite(x).all().item()} "
                           f"max|x|={x.abs().max().item():.1f}")
+                    img = None
                     if batch.get("pixel_values") is not None:
                         img = core.embed_images(batch["pixel_values"], batch["grid_thw"]).to(x.dtype)
+                    elif batch.get("image_feats") is not None:   # cached tower features (the recipe path)
+                        feats = batch["image_feats"].to(next(core.projector.parameters()).dtype)
+                        img = core.projector(feats).to(x.dtype)
+                    if img is not None:
                         print(f"[nan-debug] 投影输出: finite={torch.isfinite(img).all().item()} "
                               f"max={img.abs().max().item():.1f} shape={tuple(img.shape)}")
                         mask = (batch["input_ids"] == core.image_token_id)
@@ -216,7 +248,7 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
                     v_first = torch.empty_like(x)
                     for i, block in enumerate(core.rwkv.blocks):
                         x0 = x
-                        if block.layer_id == 0:
+                        if block.layer_id == 0 and not block.skip_ln0:   # same rule as RWKV7Block.forward
                             x0 = block.ln0(x0)
                         att_out, v_first = block.att(block.ln1(x0), v_first)
                         x = x0 + att_out
@@ -234,11 +266,13 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
     @torch.no_grad()
     def generate_greedy(self, input_ids, pixel_values=None, grid_thw=None,
                         max_new_tokens: int = 16, *, image_feats=None):
-        """训练后贪心生成（整序列重前向; MultimodalRWKV7Model 无 RNN-state API,
-        且续写必须重注入像素, 否则占位 token 退化为均值 embedding）。"""
+        """训练后贪心生成（单样本 input_ids [1, T]）。
+
+        RNN mode: one stateful prefill over the prompt embeddings (visual features injected at the image
+        positions, exactly as in the full forward), then one stateful step per new token. Same greedy tokens as
+        re-running the whole sequence for every token, in O(T + new) instead of O(T * new)."""
         self.model.eval()
         dev = next(self.model.parameters()).device
-        seq = input_ids.to(dev)
         if pixel_values is not None:
             pixel_values = pixel_values.to(dev)
         if grid_thw is not None:
@@ -246,10 +280,14 @@ class RWKV7VisionLightningModule(RWKV7LightningModule):
         if image_feats is not None:
             image_feats = image_feats.to(dev)
         out = []
-        for _ in range(max_new_tokens):
-            logits = self.model(seq, pixel_values=pixel_values, grid_thw=grid_thw,
-                                image_feats=image_feats, logits_to_keep=1)
+        if max_new_tokens <= 0:
+            return out
+        rwkv = self.model.rwkv
+        x = self.model.embed_inputs(input_ids.to(dev), pixel_values, grid_thw, image_feats)
+        logits, state = rwkv.forward_from_embeddings_with_state(x, logits_to_keep=1)
+        while True:
             t = int(logits[0, -1].float().argmax().item())
             out.append(t)
-            seq = torch.cat([seq, torch.tensor([[t]], device=dev)], dim=1)
-        return out
+            if len(out) == max_new_tokens:
+                return out
+            logits, state = rwkv.forward_with_state(torch.tensor([[t]], device=dev), state)

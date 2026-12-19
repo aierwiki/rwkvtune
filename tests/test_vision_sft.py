@@ -590,3 +590,98 @@ def test_same_render_with_distinct_regions_is_a_valid_counterpart(tmp_path, visi
     rows[1]["images"][0]["region"] = [1, 0, 0, 1]
     with pytest.raises(ValueError, match="positive area"):
         make_trainer(tmp_path, (base, rows), "invalid-region", 1, counterpart_weight=1)
+
+
+def perturb_text_model(model, seed=0):
+    """Random frozen weights: the fixture's freshly initialised blocks output zeros, which hides the recurrence."""
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        for name, parameter in model.rwkv.named_parameters():
+            if parameter.ndim >= 2 and ".lora_" not in name:
+                parameter.normal_(std=1.0 if name.startswith("emb.") else 0.3 / parameter.shape[-1] ** 0.5)
+        for parameter in model.projector.parameters():
+            parameter.normal_(std=0.5)
+
+
+def test_stateful_greedy_generation_matches_rerunning_the_sequence(tmp_path, vision_fixture):
+    trainer = make_trainer(tmp_path, vision_fixture, "generate", 1, lora_rank=2)
+    model = trainer.model
+    perturb_text_model(model)
+    for name, parameter in model.named_parameters():
+        if name.endswith(".lora_B"):
+            torch.nn.init.normal_(parameter, std=0.2)
+    row = trainer.dataset[0]
+    ids, feats = torch.tensor([row["input_ids"]]), torch.tensor(row["image_feats"])
+    steps = 12
+    fast = trainer.lightning_module.generate_greedy(ids, max_new_tokens=steps, image_feats=feats)
+    seq, slow, margins = ids, [], []
+    with torch.no_grad():
+        for _ in range(steps):   # the previous implementation: the whole sequence again for every token
+            logits = model(seq, image_feats=feats, logits_to_keep=1)[0, -1].float()
+            top = logits.topk(2).values
+            margins.append(float(top[0] - top[1]))
+            slow.append(int(logits.argmax()))
+            seq = torch.cat([seq, torch.tensor([[slow[-1]]])], dim=1)
+    assert fast == slow
+    assert len(set(slow)) > 1 and min(margins) > 1e-4   # a nontrivial sequence, not decided by rounding
+    assert trainer.lightning_module.generate_greedy(ids, max_new_tokens=0, image_feats=feats) == []
+
+
+def test_recipe_metadata_survives_arrow_cache_clears(tmp_path, vision_fixture, monkeypatch):
+    import hashlib
+
+    base, _ = vision_fixture
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *args, **kwargs: GridProcessor())
+    red, blue = image_bytes("red"), image_bytes("blue")
+    rows = [{"question": "Selected color?", "answer": "red", "images": [{"bytes": red, "region": [0, 0, 0.5, 0.5]}]},
+            {"question": "Color?", "answer": "blue", "images": [blue]},
+            {"question": "Color again?", "answer": "red", "images": [red]}]
+    cache = tmp_path / "features.arrow"
+    options = dict(feature_cache_file=cache, clear_image_cache_after_arrow_batch=True)
+    written = make_trainer(tmp_path, (base, rows), "arrow-write", 1, **options)
+    assert written.vision_recipe["unique_images"] == 2 and written.vision_recipe["uses_image_regions"] is True
+    digest = hashlib.sha256(cache.read_bytes()).hexdigest()
+    reused = make_trainer(tmp_path, (base, rows), "arrow-reuse", 1, feature_cache_sha256=digest, **options)
+    assert reused.vision_recipe["unique_images"] == 2 and reused.vision_recipe["uses_image_regions"] is True
+    plain = make_trainer(tmp_path, (base, rows[1:]), "no-regions", 1)
+    assert plain.vision_recipe["unique_images"] == 2 and plain.vision_recipe["uses_image_regions"] is False
+
+
+def test_frozen_tower_stays_off_the_module_tree_during_the_fit(tmp_path, vision_fixture):
+    from lightning.pytorch.callbacks import Callback
+
+    class Inspect(Callback):
+        seen = None
+
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            tower_ids = {id(p) for p in original.parameters()}
+            Inspect.seen = (type(pl_module.model.vision_encoder).__name__,
+                            sum(id(p) in tower_ids for p in pl_module.parameters()))
+
+    trainer = make_trainer(tmp_path, vision_fixture, "parked", 1)
+    original = trainer.model.vision_encoder
+    weights = {name: value.clone() for name, value in original.state_dict().items()}
+    trainer.trainer.callbacks.append(Inspect())
+    trainer.train()
+    assert Inspect.seen == ("_ParkedTower", 0)   # no tower weight was handed to the trainer
+    assert trainer.model.vision_encoder is original
+    assert all(torch.equal(value, weights[name]) for name, value in original.state_dict().items())
+    with torch.no_grad():   # the restored tower runs again (TinyTower passes its "pixels" through)
+        batch = trainer._collate_fn([trainer.dataset[0]])
+        feats = batch["image_feats"]
+        grid = torch.tensor([[1, 2, 2]] * len(feats))
+        torch.testing.assert_close(trainer.model(batch["input_ids"], pixel_values=feats, grid_thw=grid),
+                                   trainer.model(batch["input_ids"], image_feats=feats), rtol=0, atol=0)
+
+
+def test_non_finite_vision_loss_stops_before_the_optimizer_step(tmp_path, vision_fixture, monkeypatch):
+    trainer = make_trainer(tmp_path, vision_fixture, "nan-loss", 1)
+    module = trainer.lightning_module
+    projector = {name: value.clone() for name, value in module.model.projector.state_dict().items()}
+    monkeypatch.setattr(module, "_vision_loss", lambda logits, *args: logits.sum() * float("nan"))
+    with pytest.raises(RuntimeError, match="Non-finite vision SFT loss"):
+        trainer.train()
+    assert all(torch.equal(value, projector[name]) for name, value in module.model.projector.state_dict().items())
+    assert trainer.model.vision_encoder.__class__.__name__ == "TinyTower"   # restored after the failed fit
+    with pytest.raises(RuntimeError, match="Non-finite vision SFT loss"):   # outside a fit: checked at once
+        module._compute_loss(trainer._collate_fn([trainer.dataset[0], trainer.dataset[1]]))

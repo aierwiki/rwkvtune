@@ -1,0 +1,590 @@
+"""Vision RWKV with a question-first reader: frozen RWKV-7 + frozen Qwen3.5 tower + trainable reader.
+
+Ported from the vision RWKV project (``vrwkv/model.py``) onto rwkvtune's ``RWKV7Model``; the math is unchanged
+(same sequence, same reader calls, same loss), so checkpoints move freely between the two.
+
+Sequence of an image sample (``question_after`` = the delivered "qiq" format):
+  [P prefix vectors] "User: {q}" "\\n<image>" [K first-look embeddings][K2 second-look embeddings] "</image>"
+  "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
+A look asked for K tokens yields ``look_tokens(K, h, w)`` embeddings (the reader pools to an aspect-kept grid of about K
+cells), so image positions are counted with ``image_tokens``, never with K itself.
+Image-first format (the image arrives before any question; the reader does not see the question):
+  [P] "User:" "\\n<image>" [...] "</image>" "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
+Without an image the sequence is the base model's own chat format, so text-only outputs are bit-identical.
+
+Several images in one user message (a sample with ``images``, e.g. an agent's 2-4 screenshots), exactly as
+rwkvserve's ``ReaderRunner.render`` serves them:
+  [P] "User: {q}" ("\\n<image>" [K_i first look][K2 second look] "</image>") x n "\\n{q}" "\\n\\nAssistant: ..."
+  [P] "User:" ("\\n<image>" [...] "</image>") x n "\\n{q}" "\\n\\nAssistant: ..."        (image first, blind)
+The prefix comes once; every image is read on its own with the same question (no question when blind); the
+image-position LoRA covers each image's first look (``lora_skip_second``); state-channel vectors are added at all
+positions of every image. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
+training ``multi_k``: one draw of the single-image rule for the images' total feature count (capped at one largest
+image, 1764 features), split evenly, at least 64 per image (or the image's own feature count), so a sample's image
+tokens stay in the single-image range (each image's K2 second-look tokens come on top, as at inference).
+
+Passes per batch:
+  1. RWKV reads "User: {q}" (no grad); every layer's output goes to the reader's question interface.
+  2. Reader -> first look (K embeddings + state-channel vectors).
+  3. Second look: RWKV reads "User: {q}\\n<image>" + first look (no grad); the reader, conditioned on that
+     reading, adds K2 more embeddings.
+  4. The full sequence from the zero state: image embeddings at image positions, state-channel vectors added
+     to the residual stream there, image-position LoRA on the first look. Gradients reach the reader.
+"""
+import math
+import random
+import re
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from rwkvtune.models.rwkv7.image_context import ImageContext
+from .modules import K_CHOICES, Reader, look_tokens
+
+CHUNK = 16
+IMG_OPEN, IMG_CLOSE = '\n<image>', '</image>'
+ASSISTANT = '\n\nAssistant: <think></think'
+ASSISTANT_THINK = '\n\nAssistant: <think'
+STOP = '\n\n'
+SMALL_IMAGE_FEATURES = 400
+
+
+@dataclass
+class ReaderRecipe:
+    """Everything that fixes the input format; stored with exported checkpoints and checked on load."""
+    answer_prefix: str = '>'
+    question_after: bool = True       # "qiq": the question again right after the image
+    two_look_k: int = 144             # tokens of the second, state-conditioned read (0 = off)
+    lora_skip_second: bool = True     # the second look goes through the original weights
+    k_small: int = 400                # inference K for small images (<= 400 tower features): unpooled
+    k_large: int = 1764               # inference K for large images (1344 x 1344 at most): unpooled
+    min_pixels: int = 448 * 448
+    max_pixels: int = 1344 * 1344
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def clean_question(q):
+    return re.sub(r'\n{2,}', '\n', q.replace('\r\n', '\n')).strip()
+
+
+def pick_k(n_features, rng=random, train=True, k_small=144, k_large=576, dense=False):
+    """Training: random K, large images biased to large K. Inference: fixed per size class.
+    dense=True (training, text-dense sources): mostly unpooled."""
+    small = n_features <= SMALL_IMAGE_FEATURES
+    if not train:
+        return min(k_small if small else k_large, n_features)
+    if dense:
+        if small:
+            return n_features if rng.random() < 0.7 else min(rng.choice((144, 256)), n_features)
+        return min(rng.choices((576, 1024, n_features), (1.0, 2.0, 2.0))[0], n_features)
+    choices = [k for k in K_CHOICES if k <= max(n_features, K_CHOICES[0])]
+    weights = [1.0] * len(choices) if small else [2.0, 3.0, 3.0, 2.0][:len(choices)]
+    return min(rng.choices(choices, weights)[0], n_features)
+
+
+LARGEST_IMAGE_FEATURES = 1764   # one image at the default max_pixels (1344 x 1344), one feature per 32 x 32 pixels
+MULTI_K_MIN = 64                # training K floor per image of a multi-image sample
+
+
+def split_k(budget, n_features):
+    """A total K budget split evenly over several images: at least MULTI_K_MIN each, never above an image's own
+    feature count."""
+    per = max(MULTI_K_MIN, budget // len(n_features))
+    return [min(per, n) for n in n_features]
+
+
+def multi_k(n_features, rng=random, dense=False, per_image_cap=0):
+    """Training K of each image of a multi-image sample (list of feature counts).
+
+    per_image_cap 0 (the default): one ``pick_k`` draw for the images' total feature count, capped at one largest
+    image, then ``split_k``. The sample's first-look tokens stay in the range of a single image's (64 to 1764), with
+    a floor of 64 per image.
+    per_image_cap > 0 (2026-12-19): every image its own ``pick_k`` draw, as a single image of that size, capped at
+    per_image_cap. With the shared budget a 4-image sample saw at most 441 tokens per image, and the multi-image
+    probe showed the cross-image tasks need resolution (144 -> 441 tokens per image: diff_code 11 -> 28 %) but
+    gain nothing above 441 at inference (49.2 % at 400 / 1764): the reader never learned to use more."""
+    if per_image_cap > 0:
+        return [min(pick_k(n, rng, dense=dense), per_image_cap, n) for n in n_features]
+    return split_k(pick_k(min(sum(n_features), LARGEST_IMAGE_FEATURES), rng, dense=dense), n_features)
+
+
+def sample_images(b):
+    """The images of a batch sample, in order: ``b['images']`` (several), ``[b['image']]`` or []."""
+    ims = b.get('images')
+    if ims:
+        return list(ims)
+    return [] if b.get('image') is None else [b['image']]
+
+
+def target_tokens(n, tmask):
+    """Answer tokens a sample's loss counts: all n targets, or a multi-turn sample's assistant tokens (at least 1)."""
+    return n if tmask is None else max(1, sum(tmask))
+
+
+def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power):
+    """The training loss from the last block's output h [B, T, C] (``VisionReaderRWKV.loss``; with pipeline parallel
+    the last stage's): per sample the answer tokens' summed CE / n_tokens**len_power, mean over the batch.
+    tgt: per sample (target start, length); idx [B, T] token ids; tmasks: per sample None or the multi-turn mask.
+    Returns (loss, answer tokens)."""
+    losses, ntok = [], 0
+    for i, (s, n) in enumerate(tgt):
+        logits = logits_fn(h[i, s - 1:s - 1 + n]).float()
+        if tmasks[i] is None:
+            ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
+        else:   # multi-turn: only the assistant tokens count
+            m = torch.tensor(tmasks[i], dtype=logits.dtype, device=logits.device)
+            ce = (F.cross_entropy(logits, idx[i, s:s + n], reduction='none') * m).sum()
+        nt = target_tokens(n, tmasks[i])
+        losses.append(ce / nt ** len_power)  # 0.5: InternVL-style sqrt; 1.0: per-sample mean
+        ntok += nt
+    return torch.stack(losses).mean(), ntok
+
+
+def reader_state_dict(ck, ema=True):
+    """The reader weights of a training checkpoint (the moving average when present and ema)."""
+    return ck['reader_ema'] if ema and 'reader_ema' in ck else ck['reader']
+
+
+def load_reader(model, path_or_ck, rank=0, ema=True):
+    """Load reader weights from a training checkpoint (path or dict). Enables the prefix and the image-position
+    LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it has none). Returns the dict."""
+    ck = path_or_ck if isinstance(path_or_ck, dict) else torch.load(
+        path_or_ck, map_location=model.device, weights_only=False)
+    sd = reader_state_dict(ck, ema)
+    if any(k.startswith('vocab.') for k in sd):
+        raise ValueError('Checkpoints with the experimental vocabulary head are not supported')
+    if 'prefix' in sd and model.reader.prefix is None:
+        model.reader.enable_prefix(sd['prefix'])
+    had = 'lora.A_r' in sd
+    rank = sd['lora.A_r'].shape[1] if had else rank
+    if rank and model.reader.lora is None:
+        model.enable_lora(rank)
+    missing, unexpected = model.reader.load_state_dict(sd, strict=False)
+    assert not unexpected and all(k.startswith(('lora.', 'prefix')) for k in missing), (missing[:4], unexpected[:4])
+    assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
+    return ck
+
+
+class VisionReaderRWKV(nn.Module):
+    def __init__(self, rwkv, tower, tokenizer, reader=None, recipe=None):
+        """rwkv: rwkvtune RWKV7Model (frozen, bf16); tower: reader.tower.Tower; tokenizer: official RWKV
+        tokenizer (encode / decode / decodeBytes)."""
+        super().__init__()
+        self.rwkv, self.tower, self.tok = rwkv, tower, tokenizer
+        self.rwkv.requires_grad_(False)
+        cfg = rwkv.config
+        self.reader = reader or Reader(cfg.n_layer, cfg.n_embd, tower.out_dim if tower else 1024)
+        self.recipe = recipe or ReaderRecipe()
+        # grad_ckpt='auto' recomputes RWKV blocks in backward for micro-batches above this many (padded) tokens. 9000 fits
+        # a 40-48 GB GPU at token budget 4000; larger GPUs raise it (the trainer's --grad-ckpt-tokens auto, see
+        # train.auto_grad_ckpt_tokens) and skip most recomputation (~15% of a step).
+        self.grad_ckpt_tokens = 9000
+        enc = tokenizer.encode
+        self.ids_open, self.ids_close, self.ids_asst = enc(IMG_OPEN), enc(IMG_CLOSE), enc(ASSISTANT)
+
+    @property
+    def device(self):
+        return self.rwkv.emb.weight.device
+
+    @property
+    def two_look_k(self):
+        return self.recipe.two_look_k
+
+    def inference_k(self, n_features):
+        """K asked of the first look at inference: the recipe's fixed K per size class (as rwkvserve serves it)."""
+        r = self.recipe
+        return pick_k(n_features, train=False, k_small=r.k_small, k_large=r.k_large)
+
+    def second_look_k(self, n_features):
+        """K asked of the second look (0: off)."""
+        return min(self.two_look_k, n_features) if self.two_look_k else 0
+
+    def image_tokens(self, h, w, K=None):
+        """(first look, second look) embeddings ``read_images`` returns for an h x w tower grid read with K (default
+        ``inference_k``): ``look_tokens`` of the K of each look, the counts the reader itself produces."""
+        K = self.inference_k(h * w) if K is None else K
+        K2 = self.second_look_k(h * w)
+        return look_tokens(K, h, w), look_tokens(K2, h, w) if K2 else 0
+
+    def embed(self, idx):
+        return self.rwkv.emb(idx)
+
+    def logits(self, h):
+        return self.rwkv.head(self.rwkv.ln_out(h))
+
+    def run_rwkv(self, x, img=None, grad_ckpt=False, dtype=None):
+        """Full-sequence pass (training kernel), returns the last block's output [B, T, C]. dtype: input precision
+        (the answer pass feeds bf16, as the training kernel computes in bf16 anyway)."""
+        with torch.autocast('cuda', enabled=False):
+            return self.rwkv.forward_from_embeddings(x.to(dtype or self.rwkv.emb.weight.dtype), img=img,
+                                                     grad_ckpt=grad_ckpt, return_hidden=True)
+
+    def enable_prefix(self, n):
+        """n prefix vectors, initialised as the embedding of a newline (nearly neutral for the frozen model)."""
+        nl = self.tok.encode('\n')[0]
+        self.reader.enable_prefix(self.embed(torch.full((n,), nl, dtype=torch.long, device=self.device)))
+        return self.reader.prefix
+
+    def enable_lora(self, rank):
+        cfg = self.rwkv.config
+        return self.reader.enable_lora(cfg.n_layer, cfg.n_embd, self.rwkv.blocks[0].ffn.key.weight.shape[0], rank)
+
+    # ---------------------------------------------------------------- sequences
+    def prompt_parts(self, question, has_image, fmt=None):
+        """(before the image, image opener, after the image) token ids; fmt: None (recipe default), 'qiq',
+        'image_first' or 'plain' (question only before the image)."""
+        q = self.tok.encode('User: ' + clean_question(question))
+        if not has_image:
+            return q, None, self.ids_asst
+        if fmt is None:
+            fmt = 'qiq' if self.recipe.question_after else 'plain'
+        if fmt == 'image_first':
+            return (self.tok.encode('User:'), self.ids_open,
+                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + self.ids_asst)
+        if fmt == 'qiq':
+            return (q, self.ids_open,
+                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + self.ids_asst)
+        return q, self.ids_open, self.ids_close + self.ids_asst
+
+    def target_ids(self, answer):
+        # prefix encoded on its own, exactly as generation forces it
+        return self.tok.encode(self.recipe.answer_prefix) + self.tok.encode(answer + STOP)
+
+    # ---------------------------------------------------------------- reader
+    def _question_ids(self, questions):
+        return [self.tok.encode('User: ' + clean_question(q)) for q in questions]
+
+    def read_images(self, questions, grids, Ks, blind=None):
+        """Passes 1-3. Returns (embeds list [K_i (+K2), C], state list per state layer of lists [K_i, C]).
+        blind: per-image flags; True = the reader does not see the question (the image came first)."""
+        if blind:
+            questions = ['' if b else q for q, b in zip(questions, blind)]
+        q_ids = self._question_ids(questions)
+        idx, mask = self.question_batch(q_ids)
+        with torch.no_grad():
+            ctx = ImageContext(collect=True)
+            self.run_rwkv(self.embed(idx), ctx)
+        q, q_mask = self.reader.question(ctx.hidden, mask)
+        embeds, state = self.reader(grids, Ks, q, q_mask)
+        if self.two_look_k:
+            embeds, state = self._second_look(q_ids, embeds, state, grids)
+        return embeds, state
+
+    def question_batch(self, q_ids):
+        """Token ids [B, T] and mask of the question pass (pass 1), right-padded to a multiple of 16."""
+        T = max(map(len, q_ids))
+        T += (-T) % CHUNK
+        dev = self.device
+        idx = torch.zeros(len(q_ids), T, dtype=torch.long, device=dev)
+        mask = torch.zeros(len(q_ids), T, dtype=torch.bool, device=dev)
+        for i, ids in enumerate(q_ids):
+            idx[i, :len(ids)] = torch.tensor(ids, device=dev)
+            mask[i, :len(ids)] = True
+        return idx, mask
+
+    def _second_look(self, q_ids, embeds, state, grids):
+        """RWKV reads question + first look (no grad); the reader, conditioned on that reading, takes
+        `two_look_k` more tokens, appended to the image segment."""
+        x, img, mask = self.second_look_inputs(q_ids, embeds)
+        with torch.no_grad():
+            ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True)
+            self.run_rwkv(x, ctx)
+        q2, m2 = self.reader.question(ctx.hidden, mask)
+        e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
+        return self.join_looks(embeds, state, e2, s2)
+
+    def second_look_inputs(self, q_ids, embeds):
+        """Input of the second-look pass: (x [B, T, C] = question, image opener and the first look's embeddings
+        (detached), image-position mask [B, T], attention mask [B, T])."""
+        dev = self.device
+        seqs = [list(q) + self.ids_open for q in q_ids]
+        L = [len(s) + e.shape[0] for s, e in zip(seqs, embeds)]
+        T = max(L)
+        T += (-T) % CHUNK
+        idx = torch.zeros(len(seqs), T, dtype=torch.long, device=dev)
+        mask = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev)
+        for i, s in enumerate(seqs):
+            idx[i, :len(s)] = torch.tensor(s, device=dev)
+            mask[i, :L[i]] = True
+        with torch.no_grad():
+            x = self.embed(idx)
+            img = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev)
+            for i, (s, e) in enumerate(zip(seqs, embeds)):
+                x[i, len(s):len(s) + e.shape[0]] = e.detach().to(x.dtype)
+                img[i, len(s):len(s) + e.shape[0]] = True
+        return x, img, mask
+
+    def second_look_ks(self, grids):
+        return [self.second_look_k(g.shape[0] * g.shape[1]) for g in grids]
+
+    def join_looks(self, embeds, state, e2, s2):
+        """The second look appended to each image's first look (embeddings and state-channel vectors)."""
+        embeds = [torch.cat([a, b]) for a, b in zip(embeds, e2)]
+        for e, b in zip(embeds, e2):
+            # The last k2 tokens of this image segment are the second look: the tokens the reader returned
+            # (look_tokens(K2, h, w)), not K2 (until 12-18 it was K2, which moved the LoRA boundary for most grids).
+            e.k2 = b.shape[0]
+        state = [[torch.cat([a, b]) for a, b in zip(l1, l2)] for l1, l2 in zip(state, s2)]
+        return embeds, state
+
+    # ---------------------------------------------------------------- batch assembly
+    def assemble(self, items, embeds, state, pad=True):
+        """items: dicts with 'question', 'has_image', optional 'n_images' (default 1), 'fmt', 'target' ids,
+        multi-turn 'cont' / 'cont_mask'. embeds / state: one entry per image, in order (several per item with
+        n_images > 1: one "\\n<image>" ... "</image>" segment each). Returns (x [B, T, C], ImageContext or None,
+        per-sample (target_start, target_len), lengths, idx); per-sample target masks in self._tgt_masks and
+        per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16."""
+        dev = self.device
+        C = self.rwkv.config.n_embd
+        seqs, img_pos, tgt, masks = [], [], [], []
+        P = 0 if self.reader.prefix is None else self.reader.prefix.shape[0]
+        j = 0
+        for it in items:
+            pre, op, post = self.prompt_parts(it['question'], it['has_image'], it.get('fmt'))
+            ids = ([0] * P if it['has_image'] else []) + list(pre)
+            pos = []
+            if it['has_image']:
+                for m in range(it.get('n_images', 1)):
+                    if m:   # "</image>" of the previous segment ("post" closes the last one)
+                        ids += self.ids_close
+                    ids += op
+                    k = embeds[j].shape[0]
+                    pos.append((len(ids), k))
+                    ids += [0] * k
+                    j += 1
+                ids += post
+            else:
+                ids += post
+            t = list(it.get('target') or [])
+            cont, cmask = it.get('cont') or [], it.get('cont_mask') or []
+            tgt.append((len(ids), len(t) + len(cont)))
+            masks.append([1] * len(t) + list(cmask) if cont else None)
+            seqs.append(ids + t + list(cont))
+            img_pos.append(pos)
+        self._tgt_masks = masks
+        self._img_pos = img_pos
+        T = max(map(len, seqs))
+        if pad:
+            T += (-T) % CHUNK
+        idx = torch.zeros(len(seqs), T, dtype=torch.long, device=dev)
+        for i, s in enumerate(seqs):
+            idx[i, :len(s)] = torch.tensor(s, device=dev)
+        x = self.embed(idx)
+        if P:
+            rows = [i for i, p in enumerate(img_pos) if p]
+            if rows:
+                bi_p = torch.tensor(rows, device=dev).repeat_interleave(P)
+                ti_p = torch.arange(P, device=dev).repeat(len(rows))
+                x = x.index_put((bi_p, ti_p), self.reader.prefix.to(x.dtype).repeat(len(rows), 1))
+        ctx = None
+        if any(img_pos):
+            bi, ti = [], []
+            for i, segs in enumerate(img_pos):
+                for s, k in segs:
+                    bi += [i] * k
+                    ti += list(range(s, s + k))
+            bi = torch.tensor(bi, device=dev)
+            ti = torch.tensor(ti, device=dev)
+            x = x.index_put((bi, ti), torch.cat(embeds).to(x.dtype))
+            lora_mask = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev).index_put(
+                (bi, ti), torch.ones(len(bi), dtype=torch.bool, device=dev))
+            if self.recipe.lora_skip_second and self.two_look_k:
+                # the second look (coarse, question-and-state-conditioned) goes through the original weights;
+                # the LoRA only writes the first, detailed look (of every image)
+                j = 0
+                for i, segs in enumerate(img_pos):
+                    for s, k in segs:
+                        k2 = embeds[j].k2   # AttributeError here means the embeds were rebuilt after reading
+                        lora_mask[i, s + k - k2:s + k] = False
+                        j += 1
+            inject = None
+            if state is not None:
+                inject = {}
+                for layer, vecs in zip(self.reader.state_layers, state):
+                    z = torch.zeros(len(seqs), T, C, dtype=x.dtype, device=dev)
+                    inject[layer] = z.index_put((bi, ti), torch.cat(vecs).to(x.dtype))
+            ctx = ImageContext(mask=lora_mask, lora=self.reader.lora, inject=inject)
+        return x, ctx, tgt, [len(s) for s in seqs], idx
+
+    # ---------------------------------------------------------------- training loss
+    def tower_grids(self, batch, prepared=None):
+        """The frozen tower's feature grids for the images of `batch`, in order (None when it has no image).
+        The one tower call of a training micro-batch: ``loss`` makes it unless the grids are passed in (the trainer
+        runs it ahead on a side stream, see ``data.TowerAhead``)."""
+        imgs = [im for b in batch for im in sample_images(b)]
+        return self.tower(imgs, prepared=prepared) if imgs else None
+
+    def image_ks(self, samples, grids, train=True):
+        """K of every image of `samples` (each with at least one image), flat in order; grids flat in the same
+        order. A sample's 'K': one image: its K; several: a list (one per image) or an int (a total, ``split_k``).
+        Drawn when absent: training ``pick_k`` (one image) or ``multi_k`` (several); inference the recipe's K per
+        image (``inference_k``), as rwkvserve serves it."""
+        Ks, g = [], 0
+        for b in samples:
+            feats = [x.shape[0] * x.shape[1] for x in grids[g:g + len(sample_images(b))]]
+            g += len(feats)
+            k = b.get('K')
+            if len(feats) == 1:
+                k = k[0] if isinstance(k, (list, tuple)) else k
+                Ks.append(k or (pick_k(feats[0]) if train else self.inference_k(feats[0])))
+            elif isinstance(k, (list, tuple)):
+                assert len(k) == len(feats), (len(k), len(feats))
+                Ks += list(k)
+            elif k:
+                Ks += split_k(k, feats)
+            elif train:
+                Ks += multi_k(feats)
+            else:
+                Ks += [self.inference_k(f) for f in feats]
+        return Ks
+
+    def read_args(self, samples, grids, train=True):
+        """``read_images``' arguments for every image of `samples`: (questions, Ks, blind), one entry per image,
+        each image read with its sample's question and format."""
+        reps = [len(sample_images(b)) for b in samples]
+        assert len(grids) == sum(reps), (len(grids), sum(reps))
+        rep = lambda vals: [v for v, n in zip(vals, reps) for _ in range(n)]
+        return (rep([b['question'] for b in samples]), self.image_ks(samples, grids, train),
+                rep([b.get('fmt') == 'image_first' for b in samples]))
+
+    def read_samples(self, samples, grids, train=True):
+        """``read_images`` for every image of `samples`, each read with its sample's question and format.
+        Returns (embeds, state), one entry per image in order."""
+        questions, Ks, blind = self.read_args(samples, grids, train)
+        return self.read_images(questions, grids, Ks, blind=blind)
+
+    def loss_items(self, batch):
+        """``assemble`` items of a training batch: question, image count, answer target ids, format, and the later
+        turns of multi-turn samples (text positions only; only their assistant tokens count)."""
+        items = [{'question': b['question'], 'has_image': bool(sample_images(b)), 'n_images': len(sample_images(b)),
+                  'target': self.target_ids(b['answer']), 'fmt': b.get('fmt')} for b in batch]
+        for it, b in zip(items, batch):   # multi-turn: later turns follow the first answer, text positions only
+            if b.get('turns'):
+                cont, cmask = [], []
+                for q2, a2 in b['turns']:
+                    u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst)
+                    a = self.target_ids(a2)
+                    cont += u + a
+                    cmask += [0] * len(u) + [1] * len(a)
+                it['cont'], it['cont_mask'] = cont, cmask
+        return items
+
+    def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None):
+        """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
+        message), answer, optional K, fmt, turns}.
+        grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
+        Loss per sample = sum of answer-token CE / n_tokens**len_power; mean over the batch."""
+        imgs = [b for b in batch if sample_images(b)]
+        embeds, state = [], None
+        if imgs:
+            if grids is None:
+                grids = self.tower_grids(batch, prepared)
+            embeds, state = self.read_samples(imgs, grids)
+            if not use_state:
+                state = None
+        items = self.loss_items(batch)
+        x, ctx, tgt, _, idx = self.assemble(items, embeds, state)
+        if grad_ckpt == 'auto':  # recompute only when the batch is too large to keep all activations
+            grad_ckpt = x.shape[0] * x.shape[1] > self.grad_ckpt_tokens
+        h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16)
+        loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power)
+        return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
+
+    # ---------------------------------------------------------------- generation
+    @torch.no_grad()
+    def prefill(self, item, embeds=None, state=None):
+        """Stateful prefill of one sample (no right padding). item: {'question', 'has_image', optional 'n_images',
+        'fmt', 'target' (forced tokens, e.g. the answer prefix)}. embeds: one image's [K (+K2), C], or a list of
+        them (one per image); state: per state layer one image's vectors, or a list of them per image.
+        Returns (logits of the last position [V], RWKV state)."""
+        several = isinstance(embeds, (list, tuple))
+        if several:
+            item = {**item, 'n_images': len(embeds)}
+        x, ctx, _, lens, _ = self.assemble(
+            [item], (list(embeds) if several else [embeds]) if embeds is not None else [],
+            None if state is None else [list(v) if several else [v] for v in state], pad=False)
+        with torch.autocast('cuda', enabled=False):   # inputs in the RWKV's own dtype (bf16 when deployed)
+            logits, st = self.rwkv.forward_from_embeddings_with_state(
+                x[:, :lens[0]].to(self.rwkv.emb.weight.dtype), img=ctx, logits_to_keep=1)
+        return logits[0, -1].float(), st
+
+    @torch.no_grad()
+    def generate(self, batch, max_new=32, use_state=True, think=False, think_new=256):
+        """Greedy decoding with an RNN-mode state: one prefill per sample, then one batched step per token
+        (the GPT-mode reference re-ran the whole prefix for every token). batch: list of {question, image or
+        images, optional fmt, K}. Returns a list of strings (the answer after </think> when think)."""
+        imgs = [b for b in batch if sample_images(b)]
+        embeds, state = [], None
+        if imgs:
+            grids = self.tower([im for b in imgs for im in sample_images(b)])
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                embeds, state = self.read_samples(imgs, grids, train=False)
+            if not use_state:
+                state = None
+        asst = self.ids_asst
+        if think:   # leave the think block open: the frozen RWKV reasons in text first
+            self.ids_asst = self.tok.encode(ASSISTANT_THINK)
+        try:
+            forced = self.tok.encode(self.recipe.answer_prefix)   # '>' closes '<think></think' (or '<think')
+            logits, states, j = [], [], 0
+            for b in batch:
+                n = len(sample_images(b))
+                has = n > 0
+                e = None if not has else embeds[j] if n == 1 else embeds[j:j + n]
+                st = None if (not has or state is None) else \
+                    [layer[j] if n == 1 else layer[j:j + n] for layer in state]
+                lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'),
+                                      'target': forced}, e, st)
+                j += n
+                logits.append(lg)
+                states.append(s)
+        finally:
+            self.ids_asst = asst
+        return self._decode(logits, states, think_new if think else max_new, think)
+
+    def _decode(self, logits, states, max_new, think):
+        """Batched greedy RNN decoding from per-sample states; finished samples leave the batch."""
+        n = len(logits)
+        out = [[] for _ in range(n)]
+        done = [False] * n
+        nxt = torch.stack(logits).argmax(-1).tolist()
+        cat = lambda key, ss: torch.cat([s[key] for s in ss])   # per-sample states are [1, ...]
+        st = [{k: cat(k, [s[li] for s in states]) for k in states[0][li]} for li in range(len(states[0]))]
+        stop = STOP.encode()
+        act = list(range(n))
+        for _ in range(max_new):
+            keep = []
+            for row, (i, t) in enumerate(zip(act, nxt)):
+                if t == 0:
+                    done[i] = True
+                    continue
+                out[i].append(t)
+                txt = self.tok.decodeBytes(out[i])
+                if think:   # stop once the answer after </think> has ended (or is long)
+                    k = txt.find(b'</think>')
+                    after = txt[k + 8:] if k >= 0 else b''
+                    if after.strip() and (after.endswith(stop) or len(after) > 160):
+                        done[i] = True
+                elif txt.endswith(stop):
+                    done[i] = True
+                if not done[i]:
+                    keep.append(row)
+            if not keep:
+                break
+            if len(keep) < len(act):
+                sel = torch.tensor(keep, device=self.device)
+                st = [{k: v.index_select(0, sel) for k, v in layer.items()} for layer in st]
+                act = [act[r] for r in keep]
+            ids = torch.tensor([[out[i][-1]] for i in act], device=self.device)
+            with torch.autocast('cuda', enabled=False):
+                lg, st = self.rwkv.forward_with_state(ids, st)
+            nxt = lg[:, -1].float().argmax(-1).tolist()
+        texts = [self.tok.decode(o) for o in out]
+        if think:   # the answer is the first paragraph after </think>; an unclosed block counts as no answer
+            self.last_thoughts = [t.split('</think>')[0][:400] for t in texts]
+            return [t.split('</think>', 1)[1].strip().split(STOP)[0].strip() if '</think>' in t else '' for t in texts]
+        return [t.split(STOP)[0].strip() for t in texts]

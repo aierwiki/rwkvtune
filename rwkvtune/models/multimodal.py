@@ -44,9 +44,13 @@ class MultimodalRWKV7Model(nn.Module):
         return self.projector(feats.to(dtype=projector_dtype))
 
     def embed_inputs(self, input_ids: torch.Tensor, pixel_values: torch.Tensor = None,
-                     grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None) -> torch.Tensor:
+                     grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None,
+                     image_token_count: int = None) -> torch.Tensor:
         """image_feats: 预计算的塔特征 [n_merged, embed_dim](塔冻结时可离线缓存,
-        跳过塔前向与像素搬运 —— v54 提效路径); 与 pixel_values 二选一。"""
+        跳过塔前向与像素搬运 —— v54 提效路径); 与 pixel_values 二选一。
+
+        image_token_count: number of image placeholders in input_ids when the caller already counted them on
+        the host (the training collate does); otherwise they are counted on the device, which costs a host sync."""
         x = self.rwkv.emb(input_ids)                              # [B, T, C]
         if (pixel_values is None) != (grid_thw is None) or (pixel_values is not None and image_feats is not None):
             raise ValueError("Supply pixels and their grid together, or supply cached image features")
@@ -61,7 +65,8 @@ class MultimodalRWKV7Model(nn.Module):
             img = None
         mask = input_ids == self.image_token_id
         feature_count = img.shape[0] if img is not None else 0
-        if int(mask.sum()) != feature_count:
+        token_count = int(mask.sum()) if image_token_count is None else int(image_token_count)
+        if token_count != feature_count:
             raise ValueError("Image token count must match the number of projected visual features")
         if img is not None:
             x = x.masked_scatter(mask.unsqueeze(-1), img)
@@ -69,8 +74,9 @@ class MultimodalRWKV7Model(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, pixel_values: torch.Tensor = None,
                 grid_thw: torch.Tensor = None, image_feats: torch.Tensor = None,
-                logits_to_keep=None, logit_mask=None, logit_positions=None, **kw) -> torch.Tensor:
-        x = self.embed_inputs(input_ids, pixel_values, grid_thw, image_feats)
+                logits_to_keep=None, logit_mask=None, logit_positions=None, image_token_count=None,
+                **kw) -> torch.Tensor:
+        x = self.embed_inputs(input_ids, pixel_values, grid_thw, image_feats, image_token_count)
         if logit_positions is not None:
             return self.rwkv.forward_from_embeddings(x, logits_to_keep=logits_to_keep, logit_mask=logit_mask,
                                                     logit_positions=logit_positions)

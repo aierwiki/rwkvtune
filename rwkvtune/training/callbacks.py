@@ -37,7 +37,8 @@ class TrainingCallback(Callback):
         self.lora_config = lora_config
         self.loss_file = os.path.join(config.proj_dir, "loss_data.jsonl")
         
-        if os.path.exists(self.loss_file):
+        # A resumed run keeps the loss history it is continuing; only a fresh run starts the file anew.
+        if os.path.exists(self.loss_file) and not getattr(config, "resume_from_checkpoint", None):
             os.remove(self.loss_file)
         
         self.logger = None
@@ -73,29 +74,63 @@ class TrainingCallback(Callback):
             print(f"Warning: Unsupported report_to value: {config.report_to}, only 'swanlab' or 'tensorboard' supported")
             self.logger = None
 
-    def _resolve_epoch_steps(self, trainer) -> int:
-        epoch_steps = self.config.epoch_steps
-        if epoch_steps is None:
-            epoch_steps = getattr(trainer, 'num_training_batches', None)
+    def _batches_per_epoch(self, trainer) -> int:
+        """Micro-batches each device runs per epoch.
 
-        if epoch_steps is None:
+        ``config.epoch_steps`` counts batches over all devices; the trainers cap every device at
+        ``epoch_steps // devices`` (``limit_train_batches``), which ``trainer.num_training_batches`` reports
+        (also when the dataset is shorter than the cap)."""
+        batches = getattr(trainer, 'num_training_batches', None)
+        if isinstance(batches, float) and not math.isfinite(batches):
+            batches = None
+        if batches is None and self.config.epoch_steps is not None:
+            batches = int(self.config.epoch_steps) // max(1, int(getattr(self.config, 'devices', 1) or 1))
+        if batches is None:
             raise ValueError(
-                "Unable to infer epoch_steps (trainer.num_training_batches is None). "
-                "Please set --epoch_steps to a finite integer."
+                "Unable to infer the batches per epoch because trainer.num_training_batches is infinite/unknown. "
+                "Please set --epoch_steps to a finite integer (map-style dataset required)."
             )
+        batches = int(batches)
+        if batches <= 0:
+            raise ValueError(f"Invalid batches per epoch {batches!r}. Please set --epoch_steps to a positive integer.")
+        return batches
 
-        if isinstance(epoch_steps, float):
-            if not math.isfinite(epoch_steps):
-                raise ValueError(
-                    "Unable to infer epoch_steps because trainer.num_training_batches is infinite/unknown. "
-                    "Please set --epoch_steps to a finite integer (map-style dataset required)."
-                )
-            epoch_steps = int(epoch_steps)
+    def _optimizer_steps_per_epoch(self, trainer) -> int:
+        """Optimizer steps per epoch, counted the way Lightning steps: once per ``accumulate_grad_batches``
+        micro-batches, plus once for a final partial window (unless the strategy, e.g. DeepSpeed, accumulates
+        on its own and carries the remainder)."""
+        batches = self._batches_per_epoch(trainer)
+        accumulate = max(1, int(getattr(trainer, 'accumulate_grad_batches', 1) or 1))
+        strategy = getattr(trainer, 'strategy', None)
+        if getattr(strategy, 'handles_gradient_accumulation', False):
+            return max(1, batches // accumulate)
+        return math.ceil(batches / accumulate)
 
-        if not isinstance(epoch_steps, int) or epoch_steps <= 0:
-            raise ValueError(f"Invalid epoch_steps={epoch_steps!r}. Please set --epoch_steps to a positive integer.")
+    def schedule_position(self, trainer):
+        """(optimizer step about to be taken, 1-based; total optimizer steps of the schedule).
 
-        return epoch_steps
+        Counts optimizer steps (``trainer.global_step``), not micro-batches, so gradient accumulation and
+        multi-device runs follow the whole cosine; ``max_steps`` shortens the schedule to where training stops.
+        ``epoch_begin`` offsets the position, as in RWKV-LM."""
+        config = self.config
+        per_epoch = self._optimizer_steps_per_epoch(trainer)
+        offset = int(getattr(config, 'epoch_begin', 0) or 0) * per_epoch
+        total = per_epoch * int(config.epoch_count)
+        max_steps = getattr(trainer, 'max_steps', -1)
+        if max_steps is not None and max_steps > 0:
+            total = min(total, offset + max_steps)
+        return offset + int(trainer.global_step) + 1, total
+
+    def lr_at(self, step: int, total: int) -> float:
+        """Linear warm-up to ``lr_init`` over ``warmup_steps``, then cosine to ``lr_final`` at ``total``."""
+        config = self.config
+        if config.warmup_steps > 0 and step < config.warmup_steps:
+            return config.lr_init * step / config.warmup_steps
+        if config.lr_final == config.lr_init or config.epoch_count == 0 or config.warmup_steps >= total:
+            return config.lr_init
+        progress = (step - config.warmup_steps) / max(1, total - config.warmup_steps)
+        progress = min(max(progress, 0.0), 1.0)
+        return config.lr_final + (config.lr_init - config.lr_final) * (0.5 + 0.5 * math.cos(math.pi * progress))
     
     def _log_metrics(self, metrics, step):
         """Log metrics to logging system"""
@@ -121,28 +156,12 @@ class TrainingCallback(Callback):
             f.write('\n')
     
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
-        """Update learning rate at batch start (following RWKV-PEFT)"""
-        import math
-        
-        config = self.config
-        epoch_steps = self._resolve_epoch_steps(trainer)
-        real_step = (trainer.current_epoch + config.epoch_begin) * epoch_steps + (batch_idx + 1)
-        total_training_steps = epoch_steps * config.epoch_count
-        
-        # Learning rate scheduling (cosine annealing + warmup)
-        if config.warmup_steps > 0 and real_step < config.warmup_steps:
-            lr = config.lr_init * real_step / config.warmup_steps
-        else:
-            if config.lr_final == config.lr_init or config.epoch_count == 0:
-                lr = config.lr_init
-            else:
-                if config.warmup_steps >= total_training_steps:
-                    lr = config.lr_init
-                else:
-                    progress = (real_step - config.warmup_steps) / max(1, total_training_steps - config.warmup_steps)
-                    progress = min(max(progress, 0.0), 1.0)
-                    lr = config.lr_final + (config.lr_init - config.lr_final) * (0.5 + 0.5 * math.cos(math.pi * progress))
-        
+        """Set the learning rate of the optimizer step this micro-batch belongs to (warm-up + cosine).
+
+        Every micro-batch of an accumulation window sees the same ``global_step``, so the rate is the one the
+        window's optimizer step uses."""
+        lr = self.lr_at(*self.schedule_position(trainer))
+
         for param_group in trainer.optimizers[0].param_groups:
             if "my_lr_scale" in param_group:
                 param_group["lr"] = lr * param_group["my_lr_scale"]
@@ -194,9 +213,9 @@ class TrainingCallback(Callback):
         loss = loss * float(trainer.accumulate_grad_batches)
         loss = loss.item()
 
-        epoch_steps = self._resolve_epoch_steps(trainer)
-        real_batch = batch_idx + 1 + trainer.current_epoch * epoch_steps
-        
+        # Per-device micro-batches so far (checkpoint names and the resume skip check count per device).
+        real_batch = batch_idx + 1 + trainer.current_epoch * self._batches_per_epoch(trainer)
+
         if trainer.is_global_zero:
             if not hasattr(trainer, 'my_time_ns'):
                 trainer.my_time_ns = time.time_ns()
@@ -229,11 +248,7 @@ class TrainingCallback(Callback):
             pl_module.log("lr", trainer.my_lr, prog_bar=True, on_step=True, logger=False, sync_dist=False)
             pl_module.log("sum_loss", trainer.my_epoch_loss, prog_bar=True, on_step=True, logger=False, sync_dist=False)
             pl_module.log("loss", loss, prog_bar=True, on_step=True, logger=False, sync_dist=False)
-            
-            epoch_steps = config.epoch_steps if config.epoch_steps is not None else trainer.num_training_batches
-            real_step = (trainer.current_epoch + config.epoch_begin) * epoch_steps + (batch_idx + 1)
-            real_batch = batch_idx + 1 + trainer.current_epoch * epoch_steps
-            
+
             if trainer.accumulate_grad_batches is not None and trainer.accumulate_grad_batches > 1:
                 if not hasattr(trainer, 'my_avg_loss'):
                     trainer.my_avg_loss = 0.0

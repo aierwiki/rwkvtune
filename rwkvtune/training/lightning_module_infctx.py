@@ -184,9 +184,24 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
         """
         Training step - supports two modes
         """
-        # 1. Dummy forward: skip already trained steps
+        # 1. Dummy forward: skip already trained steps. Under manual optimization Lightning advances global_step
+        # only when the optimizer steps, so the dummy step must step it (before: global_step never moved and the
+        # run skipped forever). lr and weight decay are 0 for that step, so the loaded weights stay exactly as they
+        # are; the optimizer state is reloaded when real training starts at skip_until_step.
         if self.global_step < self.skip_until_step:
-            return torch.tensor(0.0, requires_grad=True, device=self.device)
+            opt = self.optimizers()
+            groups = getattr(opt, "optimizer", opt).param_groups
+            p0 = next((p for p in self.parameters() if p.requires_grad), None)
+            if p0 is not None:
+                self.manual_backward(p0.view(-1)[0].float() * 0.0)
+            saved = [(g["lr"], g.get("weight_decay", 0.0)) for g in groups]
+            for g in groups:
+                g["lr"], g["weight_decay"] = 0.0, 0.0
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            for g, (lr, wd) in zip(groups, saved):
+                g["lr"], g["weight_decay"] = lr, wd
+            return None
 
         # 2. Lazy load optimizer
         if self.global_step == self.skip_until_step and self.resume_checkpoint_path:

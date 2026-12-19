@@ -257,9 +257,7 @@ class SFTTrainer:
                     self.lightning_module = RWKV7VisionLightningModule(self.config, model=self.model)
                     # peft 只解冻 LoRA 目标 —— 视觉投影器必须可训: 冻结随机投影器
                     # 虽然数学上仍可学(固定线性映射保信息), 但产物不含它, 推理不可复现
-                    _vcore = self.lightning_module.model
-                    if hasattr(_vcore, "base_model"):
-                        _vcore = _vcore.base_model.model
+                    _vcore = self.lightning_module.model   # LoRA is applied in place (no PEFT wrapper)
                     if self.vision_recipe is None:
                         _vcore.projector.requires_grad_(True)
                     projector_params = sum(p.numel() for p in _vcore.projector.parameters() if p.requires_grad)
@@ -637,6 +635,8 @@ class SFTTrainer:
             encoder = self.model.vision_encoder
             out_batch.update(collate_vision_fields(batch, input_ids, self.model.image_token_id,
                                                    encoder.embed_dim, getattr(encoder, "spatial_merge_size", None)))
+            # Counted here on the host, so the model need not read the count back from the device every step.
+            out_batch["image_token_count"] = int((input_ids == self.model.image_token_id).sum())
             if completion_pairs is not None:
                 out_batch["completion_pairs"] = torch.tensor(completion_pairs, dtype=torch.long).reshape(-1, 4)
                 out_batch["sft_rows"] = sft_rows
@@ -713,10 +713,14 @@ class SFTTrainer:
         )
 
         if self.vision_recipe is not None:
+            from rwkvtune.vision.sft import parked_tower
+
             checkpoint = self.config.resume_from_checkpoint
             if checkpoint and Path(checkpoint).is_dir():
                 checkpoint = str(Path(checkpoint) / "trainer_state.ckpt")
-            self.trainer.fit(self.lightning_module, dataloader, ckpt_path=checkpoint)
+            # Recipe batches carry cached tower features: the frozen tower stays on the host during the fit.
+            with parked_tower(self.lightning_module.model):
+                self.trainer.fit(self.lightning_module, dataloader, ckpt_path=checkpoint)
             return
         
         # Handle resume training (Dummy Forward strategy)
@@ -975,7 +979,7 @@ class SFTTrainer:
             
             os.makedirs(output_dir, exist_ok=True)
             state_dict = {
-                k.replace("model.", ""): v 
+                (k[len("model."):] if k.startswith("model.") else k): v
                 for k, v in self.lightning_module.state_dict().items()
             }
             

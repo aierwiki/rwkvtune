@@ -41,7 +41,8 @@ class GRPOTrainingCallback(Callback):
         self.loss_file = os.path.join(config.proj_dir, "grpo_loss_data.jsonl")
 
         # Clear old loss file
-        if os.path.exists(self.loss_file):
+        # A resumed run keeps the loss history it is continuing; only a fresh run starts the file anew.
+        if os.path.exists(self.loss_file) and not getattr(config, "resume_from_checkpoint", None):
             os.remove(self.loss_file)
 
         # Checkpoint rotation queue
@@ -366,6 +367,8 @@ class GRPOTrainer:
                     truncate to C if longer.
                   - If no modification is needed for a sample, keep it unchanged.
         """
+        from rwkvtune.models.rwkv7.model import enable_fast_cuda_math
+        enable_fast_cuda_math()   # was implied by importing the model module before
         # Config
         if args is None:
             args = GRPOConfig()

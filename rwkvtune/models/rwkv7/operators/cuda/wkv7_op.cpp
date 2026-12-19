@@ -18,12 +18,22 @@ void backward(torch::Tensor &w, torch::Tensor &q, torch::Tensor &k, torch::Tenso
             (float*)s.data_ptr(), (float*)sa.data_ptr(), (bf*)dw.data_ptr(), (bf*)dq.data_ptr(), (bf*)dk.data_ptr(), (bf*)dv.data_ptr(), (bf*)dz.data_ptr(), (bf*)da.data_ptr());
 }
 
-TORCH_LIBRARY(wind_backstepping, m) {
+// The extension loader passes -DRWKVTUNE_OP_NAMESPACE=<name> (package- and head-size-specific, e.g.
+// rwkvtune_wkv7_h64), so several head sizes, and other code that builds the official kernels under their stock
+// names, can share one process. TORCH_LIBRARY stringifies / token-pastes its namespace argument, which would
+// keep the macro's own name; the wrappers below expand the define first.
+#ifndef RWKVTUNE_OP_NAMESPACE
+#error "RWKVTUNE_OP_NAMESPACE must be defined (see rwkvtune/models/rwkv7/operators/wkv_loader.py)"
+#endif
+#define RWKVTUNE_TORCH_LIBRARY(ns, m) TORCH_LIBRARY(ns, m)
+#define RWKVTUNE_TORCH_LIBRARY_IMPL(ns, k, m) TORCH_LIBRARY_IMPL(ns, k, m)
+
+RWKVTUNE_TORCH_LIBRARY(RWKVTUNE_OP_NAMESPACE, m) {
     m.def("forward(Tensor w, Tensor q, Tensor k, Tensor v, Tensor z, Tensor a, Tensor(a!) y, Tensor(b!) s, Tensor(c!) sa) -> ()");
     m.def("backward(Tensor w, Tensor q, Tensor k, Tensor v, Tensor z, Tensor a, Tensor dy, Tensor s, Tensor sa, Tensor(a!) dw, Tensor(b!) dq, Tensor(c!) dk, Tensor(d!) dv, Tensor(e!) dz, Tensor(f!) da) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(wind_backstepping, CUDA, m) {
+RWKVTUNE_TORCH_LIBRARY_IMPL(RWKVTUNE_OP_NAMESPACE, CUDA, m) {
     m.impl("forward", &forward);
     m.impl("backward", &backward);
 }

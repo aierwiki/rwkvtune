@@ -9,6 +9,8 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from typing import Any, cast, List
 
 from .operators.wkv_chunked import rwkv7_wkv_chunked
+from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_mix6
+from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
 
 try:
     import deepspeed
@@ -17,10 +19,14 @@ except Exception:
     DEEPSPEED_AVAILABLE = False
     deepspeed = None
 
-if torch.cuda.is_available() and not getattr(torch.version, "hip", None):
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+def enable_fast_cuda_math():
+    """TF32 matmuls and cuDNN autotuning on NVIDIA GPUs (no-op elsewhere). Called by the trainers and servers that
+    want it; importing the model no longer changes the numerics of the whole process (it used to, which made one
+    process's fp32 matmuls silently TF32 as soon as anything imported this module)."""
+    if torch.cuda.is_available() and not getattr(torch.version, "hip", None):
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = True
 
 try:
     from ..generation_mixin import GenerationMixin
@@ -36,6 +42,9 @@ except ImportError:
 class RWKV7TimeMix(nn.Module):
     """RWKV7 Time Mix layer (attention mechanism)."""
     npu_chunked_wkv = False
+    # Fused token-shift kernel (operators/fused_mix.py) for bf16 on CUDA/ROCm; bit-identical outputs and input
+    # gradient. None: follow the RWKVTUNE_FUSED_MIX environment variable (default off).
+    fused_mix = None
     
     def __init__(self, config, layer_id):
         super().__init__()
@@ -141,29 +150,41 @@ class RWKV7TimeMix(nn.Module):
                 raise ValueError(f"ortho_init only supports 2D or 3D tensors, got {len(shape)}D")
             return x
     
-    def forward(self, x, v_first):
+    def forward(self, x, v_first, img=None):
+        """img: optional ImageContext (image-position additions; text positions are unchanged)."""
         B, T, C = x.size()
         H = self.n_head
-        
-        xx = self.time_shift(x) - x
-        xr = x + xx * self.x_r
-        xw = x + xx * self.x_w
-        xk = x + xx * self.x_k
-        xv = x + xx * self.x_v
-        xa = x + xx * self.x_a
-        xg = x + xx * self.x_g
-        
+
+        mix = (self.x_r, self.x_w, self.x_k, self.x_v, self.x_a, self.x_g)
+        fused = self.fused_mix if self.fused_mix is not None else fused_mix_requested()
+        if fused and fused_mix_supported(x, mix):
+            xr, xw, xk, xv, xa, xg = tmix_mix6(x, *mix)
+        else:
+            xx = self.time_shift(x) - x
+            xr = x + xx * self.x_r
+            xw = x + xx * self.x_w
+            xk = x + xx * self.x_k
+            xv = x + xx * self.x_v
+            xa = x + xx * self.x_a
+            xg = x + xx * self.x_g
+
         r = self.receptance(xr)
-        w = -F.softplus(-(self.w0 + torch.tanh(xw @ self.w1) @ self.w2)) - 0.5
+        w_pre = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
         k = self.key(xk)
         v = self.value(xv)
-        
+        a_pre = self.a0 + (xa @ self.a1) @ self.a2
+        if img is not None:
+            i = self.layer_id
+            r, k, v = img.linear('r', i, xr, r), img.linear('k', i, xk, k), img.linear('v', i, xv, v)
+            w_pre, a_pre = img.offset('w0', i, w_pre), img.offset('a0', i, a_pre)
+        w = -F.softplus(-w_pre) - 0.5
+
         if self.layer_id == 0:
             v_first = v
         else:
             v = v + (v_first - v) * torch.sigmoid(self.v0 + (xv @ self.v1) @ self.v2)
-        
-        a = torch.sigmoid(self.a0 + (xa @ self.a1) @ self.a2)
+
+        a = torch.sigmoid(a_pre)
         g = torch.sigmoid(xg @ self.g1) @ self.g2
 
         kk = k * self.k_k
@@ -178,23 +199,27 @@ class RWKV7TimeMix(nn.Module):
         x = cast(torch.Tensor, x_any)
         
         x = self.ln_x(x.reshape(B * T, C)).view(B, T, C)
-        
-        x = x + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) * 
+
+        x = x + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) *
                  v.view(B, T, H, -1)).view(B, T, C)
-        x = self.output(x * g)
-        
+        xg = x * g
+        x = self.output(xg)
+        if img is not None:
+            x = img.linear('o', self.layer_id, xg, x)
+
         return x, v_first
     
-    def forward_with_state(self, x, v_first, x_prev, att_kv):
+    def forward_with_state(self, x, v_first, x_prev, att_kv, img=None):
         """
         Forward pass with state (for inference).
-        
+
         Args:
             x: Input [B, T, C]
             v_first: v_first state
             x_prev: Previous x [B, 1, C]
             att_kv: WKV state [B, H, N, N]
-        
+            img: optional ImageContext (image-position additions)
+
         Returns:
             y: Output [B, T, C]
             v_first: Updated v_first
@@ -222,23 +247,28 @@ class RWKV7TimeMix(nn.Module):
         xg = x + xx * self.x_g
         
         r = self.receptance(xr)
-        w_lin = torch.tanh(xw @ self.w1) @ self.w2
+        w_pre = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
         k = self.key(xk)
         v = self.value(xv)
+        a_pre = self.a0 + (xa @ self.a1) @ self.a2
+        if img is not None:
+            i = self.layer_id
+            r, k, v = img.linear('r', i, xr, r), img.linear('k', i, xk, k), img.linear('v', i, xv, v)
+            w_pre, a_pre = img.offset('w0', i, w_pre), img.offset('a0', i, a_pre)
 
         if self.layer_id == 0:
             v_first = v
         else:
             v = v + (v_first - v) * torch.sigmoid(self.v0 + (xv @ self.v1) @ self.v2)
-        
-        a = torch.sigmoid(self.a0 + (xa @ self.a1) @ self.a2)
+
+        a = torch.sigmoid(a_pre)
         g = torch.sigmoid(xg @ self.g1) @ self.g2
-        
+
         kk = k * self.k_k
         kk = F.normalize(kk.view(B, T, H, -1), dim=-1, p=2.0).view(B, T, C)
         k = k * (1 + (a - 1) * self.k_a)
 
-        w = -F.softplus(-(self.w0 + w_lin)) - 0.5
+        w = -F.softplus(-w_pre) - 0.5
 
         if r.device.type == "cuda":
             wkv7s_op = load_wkv7_operator(head_size=self.head_size, device='cuda', for_inference=True)
@@ -277,10 +307,13 @@ class RWKV7TimeMix(nn.Module):
             bias = bias.to(y_norm_in.dtype)
         y = F.group_norm(y_norm_in, num_groups=H, weight=weight, bias=bias, eps=64e-5).view(B, T, C)
 
-        y = y + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) * 
+        y = y + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) *
                  v.view(B, T, H, -1)).view(B, T, C)
-        y = self.output(y * g)
-        
+        yg = y * g
+        y = self.output(yg)
+        if img is not None:
+            y = img.linear('o', self.layer_id, yg, y)
+
         new_x_prev = x[:, -1, :]
 
         if isinstance(new_x_prev, torch.Tensor) and new_x_prev.dtype != torch.float32:
@@ -293,7 +326,10 @@ class RWKV7TimeMix(nn.Module):
 
 class RWKV7ChannelMix(nn.Module):
     """RWKV7 Channel Mix layer (feed-forward network)."""
-    
+    # Fused relu(h) ** 2 kernel (operators/fused_relu2.py) for bf16 on CUDA/ROCm; bit-identical output and input
+    # gradient. None: follow the RWKVTUNE_FUSED_RELU2 environment variable (default off).
+    fused_relu2 = None
+
     def __init__(self, config, layer_id):
         super().__init__()
         self.config = config
@@ -318,19 +354,29 @@ class RWKV7ChannelMix(nn.Module):
             self.key.weight.data.uniform_(-0.5 / (config.n_embd ** 0.5), 0.5 / (config.n_embd ** 0.5))
             self.value.weight.data.zero_()
     
-    def forward(self, x):
+    def forward(self, x, img=None):
         xx = self.time_shift(x) - x
         k = x + xx * self.x_k
-        k = torch.relu(self.key(k)) ** 2
-        return self.value(k)
+        # The eager expressions are kept verbatim (same tensor lifetimes); relu2() falls back to them for non-bf16 h.
+        fused = ((self.fused_relu2 if self.fused_relu2 is not None else fused_relu2_requested())
+                 and fused_relu2_supported(k))
+        if img is None:
+            k = relu2(self.key(k)) if fused else torch.relu(self.key(k)) ** 2
+            return self.value(k)
+        if fused:
+            k = relu2(img.linear('fk', self.layer_id, k, self.key(k)))
+        else:
+            k = torch.relu(img.linear('fk', self.layer_id, k, self.key(k))) ** 2
+        return img.linear('fv', self.layer_id, k, self.value(k))
     
-    def forward_with_state(self, x, x_prev):
+    def forward_with_state(self, x, x_prev, img=None):
         """
         Forward pass with state (for inference).
         
         Args:
             x: Input [B, T, C]
             x_prev: Previous x [B, 1, C]
+            img: optional ImageContext (image-position additions)
         
         Returns:
             y: Output [B, T, C]
@@ -349,8 +395,12 @@ class RWKV7ChannelMix(nn.Module):
             xx = shifted - x
         
         k = x + xx * self.x_k
-        k = torch.relu(self.key(k)) ** 2
-        y = self.value(k)
+        if img is None:
+            k = torch.relu(self.key(k)) ** 2
+            y = self.value(k)
+        else:
+            k = torch.relu(img.linear('fk', self.layer_id, k, self.key(k))) ** 2
+            y = img.linear('fv', self.layer_id, k, self.value(k))
         
         new_x_prev = x[:, -1, :]
 
@@ -383,20 +433,22 @@ class RWKV7Block(nn.Module):
         """Apply LayerNorm directly (consistent with official RWKV)."""
         return ln_module(x)
     
-    def forward(self, x, v_first):
+    def forward(self, x, v_first, img=None):
         if self.layer_id == 0 and not self.skip_ln0:
             x = self._apply_layer_norm(self.ln0, x)
+        if img is not None:
+            x = img.entry(self.layer_id, x)
 
         x_ln1 = self._apply_layer_norm(self.ln1, x)
-        x_att, v_first = self.att(x_ln1, v_first)
+        x_att, v_first = (self.att(x_ln1, v_first) if img is None else self.att(x_ln1, v_first, img))
         x = x + x_att
 
         x_ln2 = self._apply_layer_norm(self.ln2, x)
-        x = x + self.ffn(x_ln2)
+        x = x + (self.ffn(x_ln2) if img is None else self.ffn(x_ln2, img))
         
         return x, v_first
     
-    def forward_with_state(self, x, v_first, layer_state):
+    def forward_with_state(self, x, v_first, layer_state, img=None):
         """
         Forward pass with state (for inference).
         x_prev stores the value after LayerNorm.
@@ -413,17 +465,20 @@ class RWKV7Block(nn.Module):
         """
         if self.layer_id == 0 and not self.skip_ln0:
             x = self._apply_layer_norm(self.ln0, x)
+        if img is not None:
+            x = img.entry(self.layer_id, x)
 
         x_ln1 = self._apply_layer_norm(self.ln1, x)
         x_att, v_first, new_att_x, new_att_kv = self.att.forward_with_state(
             x_ln1, v_first, 
             layer_state['att_x_prev'],
-            layer_state['att_kv']
+            layer_state['att_kv'],
+            img,
         )
         x = x + x_att
         
         x_ln2 = self._apply_layer_norm(self.ln2, x)
-        x_ffn, new_ffn_x = self.ffn.forward_with_state(x_ln2, layer_state['ffn_x_prev'])
+        x_ffn, new_ffn_x = self.ffn.forward_with_state(x_ln2, layer_state['ffn_x_prev'], img)
         x = x + x_ffn
         
         new_layer_state = {
@@ -472,18 +527,32 @@ class RWKV7Model(GenerationMixin, nn.Module):
 
         return self.forward_from_embeddings(self.emb(idx), logits_to_keep=logits_to_keep)
 
-    def forward_from_embeddings(self, x, logits_to_keep=None, logit_mask=None, logit_positions=None):
-        """Run the text stack on embeddings supplied by the caller."""
+    def forward_from_embeddings(self, x, logits_to_keep=None, logit_mask=None, logit_positions=None,
+                                img=None, grad_ckpt=None, return_hidden=False):
+        """Run the text stack on embeddings supplied by the caller.
+
+        img: optional ImageContext (vision readers): additions at image positions only.
+        grad_ckpt: recompute blocks in backward; None follows ``config.grad_cp`` in training mode.
+        return_hidden: return the last block's output [B, T, C] (before ``ln_out``) instead of logits."""
         if logit_positions is not None and (logits_to_keep is not None or logit_mask is not None
                 or logit_positions.shape != (x.shape[0],) or logit_positions.dtype != torch.long):
             raise ValueError("Logit positions require one integer index per batch row and no other selector")
         v_first = torch.empty_like(x)
+        if grad_ckpt is None:
+            grad_ckpt = getattr(self.config, 'grad_cp', 0) == 1 and self.training
 
         for block in self.blocks:
-            if getattr(self.config, 'grad_cp', 0) == 1 and self.training:
-                x, v_first = torch_checkpoint(block, x, v_first, use_reentrant=False)
+            if grad_ckpt and torch.is_grad_enabled():
+                if img is None:
+                    x, v_first = torch_checkpoint(block, x, v_first, use_reentrant=False)
+                else:
+                    x, v_first = torch_checkpoint(block, x, v_first, img, use_reentrant=False)
             else:
-                x, v_first = block(x, v_first)
+                x, v_first = block(x, v_first) if img is None else block(x, v_first, img)
+            if img is not None:
+                img.keep(x)
+        if return_hidden:
+            return x
         
         x = self.ln_out(x)
         
@@ -511,9 +580,13 @@ class RWKV7Model(GenerationMixin, nn.Module):
             logits: Output logits [B, T, vocab_size]
             new_states: Updated states list
         """
-        B, T = idx.size()
-        
-        x = self.emb(idx)
+        return self.forward_from_embeddings_with_state(self.emb(idx), states)
+
+    def forward_from_embeddings_with_state(self, x, states=None, img=None, logits_to_keep=None):
+        """Stateful forward on caller-supplied embeddings [B, T, C], e.g. a prompt holding image embeddings.
+
+        img: optional ImageContext (additions at image positions only). Returns (logits, new_states)."""
+        B = x.shape[0]
         v_first = torch.empty_like(x)
         
         if states is None:
@@ -522,9 +595,13 @@ class RWKV7Model(GenerationMixin, nn.Module):
         new_states = []
         for i, block in enumerate(self.blocks):
             blk = cast(RWKV7Block, block)
-            x, v_first, new_layer_state = blk.forward_with_state(x, v_first, states[i])
+            x, v_first, new_layer_state = blk.forward_with_state(x, v_first, states[i], img)
             new_states.append(new_layer_state)
+            if img is not None:
+                img.keep(x)
         
+        if logits_to_keep is not None and logits_to_keep < x.shape[1]:
+            x = x[:, -logits_to_keep:]
         x = self.ln_out(x)
         x = self.head(x)
         
@@ -642,8 +719,9 @@ class RWKV7Model(GenerationMixin, nn.Module):
         """
         Load weights, handling RWKV7 special weight format.
         """
-        import copy
-        new_state_dict = cast(dict[str, Any], copy.deepcopy(state_dict))
+        # A shallow copy is enough: entries are only replaced or dropped, never modified in place
+        # (a deep copy doubled peak host memory while loading).
+        new_state_dict = cast(dict[str, Any], dict(state_dict))
 
         emb_key = 'emb.weight'
         ln0_weight_key = 'blocks.0.ln0.weight'
@@ -674,12 +752,15 @@ class RWKV7Model(GenerationMixin, nn.Module):
 
         load_result = super().load_state_dict(new_state_dict, strict=False, assign=assign)
 
-        # Checkpoints without blocks.0.ln0 store a pre-normalized embedding
-        emb_preprocessed = not source_has_ln0
-        self._emb_preprocessed = emb_preprocessed
+        # Checkpoints without blocks.0.ln0 store a pre-normalized embedding. Decided only by a dict that carries the
+        # embedding: a partial dict (one layer, an adapter's saved modules) says nothing about it, and used to switch
+        # the first LayerNorm off silently, changing every output (the same fix as rwkvserve's copy, 2026-12-19).
+        if emb_key in state_dict:
+            emb_preprocessed = not source_has_ln0
+            self._emb_preprocessed = emb_preprocessed
 
-        if len(self.blocks) > 0:
-            first_block = cast(RWKV7Block, self.blocks[0])
-            first_block.skip_ln0 = emb_preprocessed
+            if len(self.blocks) > 0:
+                first_block = cast(RWKV7Block, self.blocks[0])
+                first_block.skip_ln0 = emb_preprocessed
 
         return load_result

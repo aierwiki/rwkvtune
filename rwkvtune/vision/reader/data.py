@@ -1,0 +1,375 @@
+"""Training data for the reader: unified parquet shards, load-time cleaning, weighted mixing and length-aware
+micro-batches. Ported from the vision RWKV project (``vrwkv/data.py`` and the data half of ``vrwkv/train.py``).
+
+Unified sample (parquet columns): image (bytes), question (str), answer (str), source (str),
+kind ('mc' | 'short' | 'long'), optional turns (JSON list of [question, answer] about the same image).
+Several images in one user message (agent screenshots, ``vrwkv/gen_multi.py``): optional column images (list of
+bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
+each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
+"""
+import contextlib
+import glob
+import io
+import json
+import os
+import queue
+import random
+import re
+import threading
+import time
+
+import torch
+from PIL import Image
+
+from .model import multi_k, pick_k
+
+
+MC_SUFFIX = "\nAnswer with the option's letter from the given choices directly."
+MC_SUFFIX_MMSTAR = "\nAnswer with the option's letter from the given choices directly"
+SHORT_SUFFIXES = ("\nAnswer the question with a single word.",
+                  "\nAnswer the question using a single word or phrase.")
+
+
+_BREVITY = re.compile(r"\b(brief|briefly|brevity|short|shortly|succinct|concise|concisely|terse|quick|compact|"
+                      r"direct|one word|single word|few words)\b", re.I)
+
+
+def is_brevity_line(line):
+    """FineVision appends lines like "Keep it brief." / "Quick response, please." to short-answer questions."""
+    line = line.strip()
+    return 0 < len(line) <= 70 and '?' not in line and bool(_BREVITY.search(line))
+
+
+def strip_brevity(q):
+    lines = q.split('\n')
+    while len(lines) > 1 and is_brevity_line(lines[-1]):
+        lines.pop()
+    return '\n'.join(lines)
+
+
+def reclean(q):
+    """Load-time fix for shards made before strip_brevity existed."""
+    for suf in SHORT_SUFFIXES + (MC_SUFFIX,):
+        if q.endswith(suf):
+            return strip_brevity(q[:-len(suf)]).rstrip() + suf
+    return q
+
+
+_OPT_LINE = re.compile(r'^(\(?)([A-H])([\.\):])\s*(.+)$')
+
+
+def shuffle_options(q, a, rng=random):
+    """Randomly permute one-per-line options ("A. x" / "(A) x" / "A: x") and remap the answer
+    letter, so the model cannot learn a position prior. Returns (q, a) unchanged if unparsable."""
+    if not re.fullmatch(r'[A-H]', a):
+        return q, a
+    lines = q.split('\n')
+    idx = [i for i, l in enumerate(lines) if _OPT_LINE.match(l.strip())]
+    if len(idx) < 2 or idx != list(range(idx[0], idx[0] + len(idx))):
+        return q, a
+    parsed = [_OPT_LINE.match(lines[i].strip()) for i in idx]
+    letters = [m.group(2) for m in parsed]
+    if letters != [chr(65 + k) for k in range(len(letters))] or a not in letters:
+        return q, a
+    texts = [m.group(4) for m in parsed]
+    order = list(range(len(texts)))
+    rng.shuffle(order)
+    for new_pos, (i, m) in enumerate(zip(idx, parsed)):
+        lines[i] = f'{m.group(1)}{chr(65 + new_pos)}{m.group(3)} {texts[order[new_pos]]}'
+    return '\n'.join(lines), chr(65 + order.index(letters.index(a)))
+
+
+def inline_options(q):
+    """Rewrite one-per-line options as MMStar's inline form: "Options: A: x, B: y"."""
+    lines = q.split('\n')
+    idx = [i for i, l in enumerate(lines) if _OPT_LINE.match(l.strip())]
+    if len(idx) < 2 or idx != list(range(idx[0], idx[0] + len(idx))):
+        return q
+    opts = ', '.join(f'{m.group(2)}: {m.group(4)}' for m in (_OPT_LINE.match(lines[i].strip()) for i in idx))
+    return '\n'.join(lines[:idx[0]] + ['Options: ' + opts] + lines[idx[-1] + 1:])
+
+
+class ShardStream:
+    """Endless shuffled stream over unified parquet shards (row-group granularity).
+
+    Data parallel (rank of world processes, 2026-12-19): every rank shuffles each pass's row-group order with the
+    same generator (from `seed`) and reads every world-th group of it, starting at its rank; within a pass the ranks
+    read disjoint row groups and together all of them. Rows are then shuffled in a per-rank buffer (its own
+    generator). The stream is a function of (files, seed, rank, world). One process (world 1) keeps the single
+    generator for both, so its stream is unchanged."""
+
+    def __init__(self, files, seed=0, buffer=2048, rank=0, world=1):
+        import pyarrow.parquet as pq
+        self.files, self.rng, self.buffer = list(files), random.Random(seed), buffer
+        self.groups = [(f, g) for f in self.files for g in range(pq.ParquetFile(f).num_row_groups)]
+        self.rank, self.world, self.order_rng = rank, world, self.rng
+        if world > 1:
+            if len(self.groups) < world:
+                raise ValueError(f'{len(self.groups)} row groups cannot be shared by {world} processes')
+            self.order_rng, self.rng = random.Random(seed), random.Random(f'{seed}/{rank}')
+
+    def __iter__(self):
+        import pyarrow.parquet as pq
+        buf = []
+        while True:
+            order = self.groups[:]
+            self.order_rng.shuffle(order)
+            for f, g in order[self.rank::self.world]:
+                rows = pq.ParquetFile(f).read_row_group(g).to_pylist()
+                for r in rows:
+                    r['_file'] = f
+                buf.extend(rows)
+                if len(buf) >= self.buffer:
+                    self.rng.shuffle(buf)
+                    while len(buf) > self.buffer // 2:
+                        yield buf.pop()
+            self.rng.shuffle(buf)
+            while buf:
+                yield buf.pop()
+
+
+def expand_mix(spec, log=print):
+    """Comma-separated globs; "glob@N" repeats its files N times (sampling weight); "glob@0.25" keeps every 4th
+    file (a fixed subset, so the mix is reproducible).
+
+    An entry without glob characters names one file, and that file must exist: FileNotFoundError lists every such
+    entry that is missing (2026-12-19: a fixed list expanded on another machine - "file@N" entries - silently lost
+    54 of its 353 files on a machine with a different data subset, because glob.glob of a missing literal path is
+    empty). A glob that matches nothing is still only logged ("0 files"): the mix scripts list directories that a
+    machine with a data subset may not have."""
+    files, missing = [], []
+    for pat in spec.split(','):
+        pat, _, w = pat.partition('@')
+        w = float(w or 1)
+        fs = sorted(glob.glob(pat))
+        if not fs and not glob.has_magic(pat):
+            missing.append(pat)
+        files += fs[::round(1 / w)] if w < 1 else fs * int(w)
+        log(f'data {pat}: {len(fs)} files x {w:g}')
+    if missing:
+        raise FileNotFoundError(f'{len(missing)} data file(s) of the mix do not exist: '
+                                + ', '.join(missing[:5]) + (' ...' if len(missing) > 5 else ''))
+    return files
+
+
+class SampleFormat:
+    """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac)."""
+
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000):
+        self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
+
+    def __call__(self, r, rng=random):
+        """One parquet row -> one training item, or None if an image does not decode. Rows with several images
+        (column images) give items with 'images' (list of PIL), the others items with 'image'."""
+        try:
+            blobs = r.get('images')
+            ims = [Image.open(io.BytesIO(b)).convert('RGB') for b in (blobs if blobs else [r['image']])]
+        except Exception:
+            return None
+        im = ims[0]
+        q, a = reclean(r['question']), r['answer'][:self.max_answer_chars]
+        if r.get('kind') == 'mc':
+            if rng.random() < self.mc_shuffle:
+                q, a = shuffle_options(q, a)
+            if rng.random() < 0.3:
+                q = inline_options(q)
+        item = {'question': q, 'answer': a, 'image': im}
+        if len(ims) > 1:
+            del item['image']
+            item['images'] = ims
+        if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
+            item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
+        if self.blind_frac and rng.random() < self.blind_frac:
+            item['fmt'] = 'image_first'   # the image arrives before the question; the reader does not see it
+        return item
+
+
+def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0):
+    """Length-aware micro-batches.
+
+    Worker threads decode each image, run the Qwen preprocessing per sample (all its images) and pick K
+    (``pick_k``, or ``multi_k`` per image of a multi-image sample; so the sequence length is known before
+    batching). The main thread keeps a pool of samples, sorts it by estimated tokens and cuts
+    micro-batches under a token budget (B * max_len), which removes most of the padding and keeps memory steady.
+    Yields (items, batch, prepared)."""
+    q = queue.Queue(maxsize=pool * 2)
+    lock = threading.Lock()
+    merge = tower.merge
+
+    def work():
+        while True:
+            with lock:
+                r = next(rows)
+            dense = bool(dense_re and dense_re.search(os.path.basename(r.get('_file', ''))))
+            item = fmt(r)
+            if item is None:
+                continue
+            ims = item.get('images') or [item['image']]
+            prep = tower.prepare(ims)
+            feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
+            item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
+                         else multi_k(feats, dense=dense, per_image_cap=multi_k_cap))   # cap 0: shared budget
+            item['prep'] = prep
+            turns = item.get('turns') or []
+            k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
+            item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
+                           + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns))
+            q.put(item)
+    for _ in range(workers):
+        threading.Thread(target=work, daemon=True).start()
+
+    while True:
+        items = sorted((q.get() for _ in range(pool)), key=lambda x: x['est'])
+        micro, cur = [], []
+        for it in items:
+            longest = max([x['est'] for x in cur] + [it['est']])
+            if cur and (len(cur) + 1) * longest > token_budget:
+                micro.append(cur)
+                cur = []
+            cur.append(it)
+        if cur:
+            micro.append(cur)
+        random.shuffle(micro)
+        for mb in micro:
+            prepared = {'pixel_values': torch.cat([x['prep']['pixel_values'] for x in mb]),
+                        'image_grid_thw': torch.cat([x['prep']['image_grid_thw'] for x in mb])}
+            batch = [{k: v for k, v in x.items() if k not in ('prep', 'est')} for x in mb]
+            yield mb, batch, prepared
+
+
+def with_grids(micro_batch):
+    """A feed element as (items, batch, prepared, grids); grids None = the loss runs the tower itself."""
+    return tuple(micro_batch) if len(micro_batch) == 4 else (*micro_batch, None)
+
+
+class _Failure:
+    def __init__(self, error):
+        self.error = error
+
+
+_END = object()
+
+
+class TowerAhead:
+    """Runs the frozen tower one micro-batch ahead: in a background thread, on a side CUDA stream.
+
+    Wraps a feed of (items, batch, prepared) and yields (items, batch, prepared, grids), grids being
+    ``model.tower_grids(batch, prepared)``, computed while the consumer's previous micro-batch runs its forward and
+    backward on the default stream. Only the scheduling changes: the same call on the same inputs under the same
+    autocast setting as the trainer's loss call (``autocast_dtype``), so the grids are bit-identical to the in-line
+    path. The data wait (pool sorting, pixel collation, host-to-device copy) moves into the thread too, and the
+    tower's host syncs (per-image ``tolist`` in the Qwen attention) no longer stall the trainer's kernel launches.
+
+    Synchronisation: the thread records an event on the side stream after the tower; ``__next__`` makes the
+    consumer's current stream wait on that event (only on this micro-batch's tower, not on the next one already
+    queued, which ``wait_stream`` would include) and calls ``record_stream`` on the grids, so the caching allocator
+    does not hand their memory to a later tower call while the consumer's stream may still read them.
+
+    Lookahead is one micro-batch: the tower of i+1 starts when the consumer takes i, so at most two micro-batches
+    of grids (and one tower's activations) exist besides the training step. The thread holds an autocast nesting
+    level for its whole life, so its autocast regions never clear the trainer thread's cached weight casts (see
+    ``_work``). On a CPU device the same thread runs
+    without streams (used by the tests); the trainer only wraps its feed when CUDA is available.
+    """
+
+    def __init__(self, feed, model, autocast_dtype=torch.bfloat16, device=None, poll=5.0):
+        self.feed, self.model, self.poll = feed, model, poll
+        dev = torch.device(device if device is not None else model.device)
+        self.cuda = dev.type == 'cuda'
+        if self.cuda and dev.index is None:
+            dev = torch.device('cuda', torch.cuda.current_device())
+        self.device, self.autocast_dtype = dev, autocast_dtype
+        self.stream = torch.cuda.Stream(device=dev) if self.cuda else None
+        self._req, self._out = queue.Queue(), queue.Queue()
+        self._done = False
+        self.wait_s = 0.0   # host time the consumer spent blocked on the next micro-batch (tower or data behind)
+        self.served = 0
+        self._req.put(True)   # micro-batch 0
+        self._thread = threading.Thread(target=self._work, name='tower-ahead', daemon=True)
+        self._thread.start()
+
+    def _context(self):
+        stack = contextlib.ExitStack()
+        if self.cuda:
+            stack.enter_context(torch.cuda.stream(self.stream))
+            if self.autocast_dtype is not None:   # the trainer's loss runs under it (on CPU it is a no-op there)
+                stack.enter_context(torch.autocast('cuda', dtype=self.autocast_dtype))
+        return stack
+
+    def _work(self):
+        try:
+            if self.cuda:
+                torch.cuda.set_device(self.device)
+            # Autocast's cache of bf16 weight casts is one map for the whole process, cleared whenever any thread
+            # leaves its outermost autocast region (the nesting count is per thread). This thread's tower regions
+            # used to clear the trainer thread's casts in the middle of its micro-batch (2026-12-19): when that fell
+            # between the two looks, they got separate casts of the reader's weights, so their weight gradients were
+            # summed in fp32 instead of in bf16 at one shared cast, and the step's gradients depended on thread
+            # timing. A nesting level held for the life of this thread keeps its region exits from clearing.
+            torch.autocast_increment_nesting()
+            while self._req.get() is not None:
+                try:
+                    items, batch, prepared = next(self.feed)[:3]
+                except StopIteration:
+                    self._out.put(_END)
+                    return
+                event = None
+                with self._context():
+                    grids = self.model.tower_grids(batch, prepared)
+                    if self.cuda:
+                        event = torch.cuda.Event()
+                        event.record(self.stream)
+                self._out.put((items, batch, prepared, grids, event))
+        except BaseException as e:   # surfaces in the consumer's next()
+            self._out.put(_Failure(e))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._done:
+            raise StopIteration
+        self._req.put(True)   # start the next micro-batch's tower while this one trains
+        t = time.perf_counter()
+        while True:
+            try:
+                r = self._out.get(timeout=self.poll)
+                break
+            except queue.Empty:
+                if not self._thread.is_alive() and self._out.empty():
+                    self._done = True
+                    raise RuntimeError('tower thread ended without a result')
+        self.wait_s += time.perf_counter() - t
+        if r is _END:
+            self._done = True
+            raise StopIteration
+        if isinstance(r, _Failure):
+            self._done = True
+            raise r.error
+        items, batch, prepared, grids, event = r
+        if event is not None:
+            consumer = torch.cuda.current_stream(self.device)
+            consumer.wait_event(event)
+            for g in grids or ():
+                g.record_stream(consumer)
+        self.served += 1
+        return items, batch, prepared, grids
+
+    def close(self, timeout=120.0):
+        """Stop the thread after its current micro-batch; the lookahead is dropped and the feed can be read
+        directly again."""
+        self._done = True
+        if self._thread.is_alive():
+            while True:
+                try:
+                    self._req.get_nowait()
+                except queue.Empty:
+                    break
+            self._req.put(None)
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                raise RuntimeError(f'tower thread did not stop within {timeout:.0f}s (stalled data workers?)')
+        if self.cuda:
+            self.stream.synchronize()   # dropped grids were only ever used on the side stream
+        while not self._out.empty():
+            self._out.get_nowait()

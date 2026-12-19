@@ -128,7 +128,18 @@ class AutoModel:
                 f"model_path should be a model directory or weight file (.pth)"
             )
         
-        metadata = json.loads(Path(config_dir, "config.json").read_text(encoding="utf-8"))
+        config_file = Path(config_dir, "config.json")
+        if not config_file.is_file() and weight_file is not None and weight_file.endswith(".pth"):
+            # An official RWKV-7 release (a bare .pth): read the architecture off the weights.
+            return cls._from_official_pth(weight_file, device=device, dtype=dtype,
+                                          strict=kwargs.pop("strict", True))
+        metadata = json.loads(config_file.read_text(encoding="utf-8"))
+        if metadata.get("model_type") == "rwkv7_vision_reader" and os.path.isdir(model_path):
+            from rwkvtune.vision.reader.export import load_model
+
+            return load_model(model_path, device=device or "cpu",
+                              dtype={"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}.get(
+                                  dtype, dtype) or torch.bfloat16)
         if metadata.get("model_type") == "rwkv7_vision" and os.path.isdir(model_path):
             from rwkvtune.vision.checkpoint import VisionCheckpoint
 
@@ -212,6 +223,40 @@ class AutoModel:
             model = model.to(device)
         
         return model
+
+    @staticmethod
+    def config_from_state_dict(state_dict, **overrides):
+        """RWKVConfig of an official RWKV-7 (x070) state dict: sizes are read off the weight shapes."""
+        n_layer = 1 + max(int(k.split(".")[1]) for k in state_dict if k.startswith("blocks."))
+        vocab_size, n_embd = state_dict["emb.weight"].shape
+        n_head, head_size = state_dict["blocks.0.att.r_k"].reshape(-1, state_dict["blocks.0.att.r_k"].shape[-1]).shape
+        w1, a1, g1 = (state_dict[f"blocks.0.att.{n}1"] for n in ("w", "a", "g"))
+        if a1.shape[1] != w1.shape[1]:
+            raise ValueError(f"a1 rank {a1.shape[1]} differs from w1 rank {w1.shape[1]}; RWKV7TimeMix ties them")
+        v1 = state_dict.get("blocks.1.att.v1")
+        values = dict(n_layer=n_layer, n_embd=n_embd, vocab_size=vocab_size, head_size_a=head_size,
+                      dim_att_lora=w1.shape[1], dim_gate_lora=g1.shape[1],
+                      dim_mv_lora=v1.shape[1] if v1 is not None else 32,
+                      dim_ffn=state_dict["blocks.0.ffn.key.weight"].shape[0])
+        assert n_head * head_size == n_embd, (n_head, head_size, n_embd)
+        values.update(overrides)
+        return RWKVConfig(**values)
+
+    @classmethod
+    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True):
+        state_dict = torch.load(weight_file, map_location="cpu", weights_only=True)
+        config = cls.config_from_state_dict(state_dict)
+        if isinstance(dtype, str):
+            dtype = {"float32": torch.float32, "fp32": torch.float32, "float16": torch.float16,
+                     "fp16": torch.float16, "bfloat16": torch.bfloat16, "bf16": torch.bfloat16}[dtype.lower()]
+        with torch.device("meta"):
+            model = cls.from_config(config)
+        if dtype is not None:
+            state_dict = {k: v.to(dtype) if v.is_floating_point() else v for k, v in state_dict.items()}
+        missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
+        if strict and (missing or unexpected):
+            raise ValueError(f"Official weights do not match RWKV7Model: missing {missing[:5]}, unexpected {unexpected[:5]}")
+        return model.to(device) if device is not None else model
 
     @staticmethod
     def _load_official_hf_weights(model, path, weight_file, *, assign=False):

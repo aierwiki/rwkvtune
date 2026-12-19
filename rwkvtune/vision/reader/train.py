@@ -1,0 +1,437 @@
+"""Train the question-first reader (RWKV-7 and the vision tower frozen).
+
+python -m rwkvtune.vision.reader.train --rwkv rwkv7-g1m-1.5b.pth --qwen Qwen3.5-0.8B/ \\
+    --data '/data/mix/*.parquet,/data/teacher/*.parquet@4' --out runs/r1 --steps 40000 --resume
+
+Ported from the vision RWKV project (``vrwkv/train.py``) with the delivered recipe's options. The checkpoint
+(``<out>/last.pt``: reader, reader_ema, opt, step, args, recipe) has the same layout as the original trainer's,
+so a run can resume across the two. Stops cleanly at --stop-at / --max-minutes and saves.
+
+Speed (same computation): with CUDA the frozen tower runs one micro-batch ahead on a side stream, overlapping the
+previous micro-batch's forward and backward (``data.TowerAhead``; --no-tower-overlap runs it in line), and
+--grad-ckpt-tokens auto sizes the recompute threshold to the GPU memory (``auto_grad_ckpt_tokens``).
+
+Several GPUs of one machine (2026-12-19, ``parallel.py``): launch with torchrun, e.g. ``python -m
+torch.distributed.run --standalone --nproc_per_node=2 -m rwkvtune.vision.reader.train ...`` (the same arguments).
+--batch stays the samples of one optimizer step in total; each process fills batch / N of them from its own share of
+the data and the gradients are summed, so a step is the one-process step on the same samples (up to the summation
+order). Rank 0 alone writes the checkpoint (same layout: it resumes with any number of GPUs) and the log, whose loss,
+token rates and samples/s are the whole step's. Sample order: each process reads its own share of the row groups
+(``ShardStream`` rank / world), so N processes see a different order than one. A resumed run restarts the stream from
+seed + step (as with one process), so for a given number of processes the row stream depends only on seed and step;
+micro-batch composition also depends on the decoding threads' timing, with one process or N.
+
+Pipeline parallel (2026-12-19, ``pipeline.py``, its docstring has the details and the memory / speed trade-off): --pp N
+splits the frozen RWKV's layers over N GPUs, for a model whose weights do not fit one, e.g. ``python -m
+torch.distributed.run --standalone --nproc_per_node=2 -m rwkvtune.vision.reader.train --pp 2 --grad-ckpt ...``.
+Stage 0 (rank 0) holds the tower, the reader and the first layers and runs everything this file does (data, optimizer,
+moving average, log, checkpoints: the same layout, so runs resume across one GPU, data parallel and pipeline parallel);
+the other stages hold layers only. --pp-split picks the layers per stage (default: balanced memory), --pp-inflight the
+micro-batches in flight (default 2 x N; 1 = one at a time). With N x R processes, R pipelines run data parallel.
+--pp 1 (the default) is the one-GPU trainer, unchanged.
+"""
+import argparse
+import glob
+import json
+import math
+import os
+import random
+import re
+import time
+
+import torch
+
+from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, prefetcher, with_grids
+from .model import ReaderRecipe, VisionReaderRWKV, load_reader
+from .modules import Reader
+from .tower import Tower
+
+
+def official_tokenizer():
+    from rwkvtune.data.tokenizers.rwkv_tokenizer import TRIE_TOKENIZER
+    vocab = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'tokenizers', 'vocab', 'rwkv_vocab_v20230424.txt')
+    return TRIE_TOKENIZER(os.path.normpath(vocab))
+
+
+def load_frozen_rwkv(path, device='cuda', dtype=torch.bfloat16):
+    from rwkvtune.models.auto_model import AutoModel
+    rwkv = AutoModel.from_pretrained(path, device=device, dtype=dtype, strict=True)
+    return rwkv.eval().requires_grad_(False)
+
+
+def build(rwkv_path, qwen_dir, recipe=None, device='cuda', stage=None):
+    """stage: (lo, hi) of pipeline stage 0 (``pipeline.py``): only those RWKV layers and the embedding are loaded."""
+    recipe = recipe or ReaderRecipe()
+    if stage is None:
+        rwkv = load_frozen_rwkv(rwkv_path, device)
+    else:
+        from .pipeline import load_stage_rwkv
+        rwkv = load_stage_rwkv(rwkv_path, *stage, first=True, last=False, device=device)
+    tower = Tower(qwen_dir, min_pixels=recipe.min_pixels, max_pixels=recipe.max_pixels).to(device)
+    reader = Reader(rwkv.config.n_layer, rwkv.config.n_embd, tower.out_dim).to(device)
+    return VisionReaderRWKV(rwkv, tower, official_tokenizer(), reader, recipe)
+
+
+# Recompute threshold rule, from one measurement (RTX PRO 6000, 2026-12-17): token budget 8000 with recompute above
+# 9000 padded tokens peaks at 47.7 GiB allocated (the largest micro-batch whose activations are all kept is <= 9000
+# tokens and, at that budget, about 8000 or more).
+CKPT_REF_TOKENS, CKPT_REF_PEAK_GIB, CKPT_REF_BUDGET = 9000, 47.7, 8000
+CKPT_MEMORY_SHARE = 0.75
+
+
+def default_alloc_conf():
+    """Expandable segments unless the caller chose an allocator configuration. Micro-batch shapes change every step
+    (token-budget packing), which fragments the default allocator: on a 40 GB A100 a step that peaked at 35 GB of
+    live tensors ran out of memory with 38.9 GB reserved (12-17). Must run before the first CUDA allocation."""
+    if 'PYTORCH_CUDA_ALLOC_CONF' not in os.environ and 'PYTORCH_HIP_ALLOC_CONF' not in os.environ:
+        os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+
+
+def auto_grad_ckpt_tokens(total_gib):
+    """Recompute threshold (padded tokens) for a GPU with `total_gib` GiB.
+
+    Activation memory grows with the tokens of the largest micro-batch kept in full; above the threshold only the
+    block inputs stay (and logits), a small fraction. Charging all of the measured peak to activations at the
+    smallest size that could have reached it gives a per-token cost of at most 47.7 GiB / 8000 = 6.1 MiB. Every
+    token above 9000 then costs at most that much, and the peak is kept under 75% of the card (headroom for
+    fragmentation, the tower stream's own allocator cache, the driver context and logit-heavy micro-batches).
+    Never below 9000, the measured setting (40-48 GB GPUs run at token budget 4000, where 9000 rarely binds):
+    48 GB -> 9000, 80 GB -> 10500-11000, 96 GB -> 13000, 141 GB -> 18500, 192 GB -> 25000."""
+    per_token = CKPT_REF_PEAK_GIB / CKPT_REF_BUDGET
+    extra = int((CKPT_MEMORY_SHARE * total_gib - CKPT_REF_PEAK_GIB) / per_token)
+    return CKPT_REF_TOKENS + max(0, extra) // 500 * 500
+
+
+def resolve_grad_ckpt_tokens(value, device=None):
+    """--grad-ckpt-tokens: an integer, or 'auto' = auto_grad_ckpt_tokens(this GPU) (9000 without a GPU).
+    Returns (tokens, note)."""
+    if str(value).strip().lower() != 'auto':
+        return int(value), 'set'
+    if not torch.cuda.is_available():
+        return CKPT_REF_TOKENS, 'auto, no GPU'
+    dev = device if device is not None and torch.device(device).type == 'cuda' else torch.cuda.current_device()
+    gib = torch.cuda.get_device_properties(dev).total_memory / 2**30
+    return auto_grad_ckpt_tokens(gib), f'auto for a {gib:.1f} GiB GPU'
+
+
+def accumulate(model, feed, args, samples=None):
+    """Forward and backward over micro-batches until args.batch samples: one optimizer step's gradients.
+    feed yields (items, batch, prepared) or, from TowerAhead, (items, batch, prepared, grids).
+    samples: this process's share of args.batch under data parallel (default all of it). The weights stay
+    len(micro-batch) / args.batch, so the processes' gradients and losses sum to the step's.
+    Returns (summed loss on the device, answer tokens, padded tokens): one host sync per step, not per micro-batch."""
+    total_t, got, tok, seq = None, 0, 0, 0
+    while got < (samples or args.batch):
+        items, batch, prepared, grids = with_grids(next(feed))
+        w = len(batch) / args.batch
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            loss, info = model.loss(batch, use_state=not args.no_state,
+                                    grad_ckpt='auto' if args.grad_ckpt else False,
+                                    prepared=prepared, len_power=args.len_power, grids=grids)
+        (loss * w).backward()
+        part = loss.detach().float() * w
+        total_t = part if total_t is None else total_t + part
+        got += len(items)
+        tok += info['tokens']
+        seq += info['seq_tokens']
+    return total_t, tok, seq
+
+
+def lr_at(step, total, peak, warmup):
+    """Linear warm-up, then cosine to 10% of the peak at `total`."""
+    if step < warmup:
+        return peak * (step + 1) / warmup
+    p = (step - warmup) / max(1, total - warmup)
+    return peak * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, p))))
+
+
+def grow_lora(model, opt, rank):
+    """Grow the image-position LoRA rank: trained directions kept, new A rows random, new B columns zero (the output
+    is unchanged at first); the LoRA group restarts its Adam state."""
+    old = model.reader.lora
+    grp = next(g for g in opt.param_groups if any(p is old.A_r for p in g['params']))
+    for p in grp['params']:
+        opt.state.pop(p, None)
+    r0 = old.rank
+    model.enable_lora(rank)
+    new = model.reader.lora
+    with torch.no_grad():
+        for (n, p_new), (_, p_old) in zip(new.named_parameters(), old.named_parameters()):
+            if n.startswith('A_'):
+                p_new[:, :r0] = p_old
+            elif n.startswith('B_'):
+                p_new.zero_()
+                p_new[:, :, :r0] = p_old
+            else:
+                p_new.copy_(p_old)
+    grp['params'] = list(new.parameters())
+    print(f'image-position LoRA grown from rank {r0} to {new.rank}', flush=True)
+
+
+def grow_prefix(model, opt, n):
+    """Grow the learned prefix: trained vectors kept, newline-initialised ones appended; the prefix group (always
+    the last) restarts its Adam state."""
+    grp = opt.param_groups[-1]
+    assert grp['params'][0] is model.reader.prefix
+    old = model.reader.prefix.detach().clone()
+    opt.state.pop(grp['params'][0], None)
+    model.enable_prefix(n)
+    with torch.no_grad():
+        model.reader.prefix[:old.shape[0]] = old.to(model.reader.prefix.dtype)
+    grp['params'] = [model.reader.prefix]
+    print(f'learned prefix grown from {old.shape[0]} to {n} vectors', flush=True)
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--data', required=True, help='comma-separated parquet globs, "glob@N" = sampling weight N')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--rwkv', required=True, help='official RWKV-7 .pth (or an rwkvtune model directory)')
+    ap.add_argument('--qwen', required=True, help='Qwen3.5-0.8B directory (the vision tower is taken from it)')
+    ap.add_argument('--steps', type=int, default=2000, help='length of the learning-rate schedule')
+    ap.add_argument('--stop-at', type=int, default=0, help='stop at this step (the schedule still uses --steps)')
+    ap.add_argument('--batch', type=int, default=64, help='samples per optimizer step')
+    ap.add_argument('--token-budget', type=int, default=8000, help='micro-batch size x longest sequence (est. tokens)')
+    ap.add_argument('--lr', type=float, default=2e-4)
+    ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps')
+    ap.add_argument('--wd', type=float, default=0.05)
+    ap.add_argument('--len-power', type=float, default=0.5, help='per-sample loss = sum CE / n**p')
+    ap.add_argument('--grad-ckpt', action='store_true', help='recompute RWKV blocks in backward for large micro-batches')
+    ap.add_argument('--grad-ckpt-tokens', default='auto',
+                    help='with --grad-ckpt: recompute only micro-batches above this many padded tokens; "auto" picks '
+                         'it from the GPU memory (9000 up to 48 GB, 13000 at 96 GB)')
+    ap.add_argument('--no-tower-overlap', action='store_true',
+                    help='run the vision tower in line (default with CUDA: one micro-batch ahead on a side stream)')
+    ap.add_argument('--no-state', action='store_true', help='turn the state channel off')
+    ap.add_argument('--two-look', type=int, default=144, help='tokens of the second, state-conditioned read (0 = off)')
+    ap.add_argument('--question-after', type=int, default=1, help='1: the question again after the image ("qiq")')
+    ap.add_argument('--lora-skip-second', type=int, default=1, help='1: the second look runs the original weights')
+    ap.add_argument('--lora-rank', type=int, default=0, help='image-position LoRA rank (0 = off; grows on resume)')
+    ap.add_argument('--lora-lr-mult', type=float, default=1.0)
+    ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
+    ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
+    ap.add_argument('--blind-frac', type=float, default=0.0,
+                    help='share of image samples in the image-first format, the reader not seeing the question')
+    ap.add_argument('--mc-shuffle', type=float, default=0.5, help='share of multiple-choice samples with shuffled options')
+    ap.add_argument('--dense-k', default='', help='regex on shard file names: text-dense sources, trained mostly unpooled')
+    ap.add_argument('--multi-k-cap', type=int, default=0,
+                    help='multi-image samples: 0 = one K budget shared by the images (at most one large image\'s); N > 0 = '
+                         'every image its own draw, at most N tokens (2026-12-19)')
+    ap.add_argument('--max-answer-chars', type=int, default=2000)
+    ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
+    ap.add_argument('--save-every', type=int, default=200)
+    ap.add_argument('--log-every', type=int, default=10)
+    ap.add_argument('--max-minutes', type=float, default=1e9)
+    ap.add_argument('--resume', action='store_true', help='continue from <out>/last.pt when it exists')
+    ap.add_argument('--init', default=None, help='reader weights to start from (a training checkpoint)')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--workers', type=int, default=8, help='image decoding / preprocessing threads')
+    ap.add_argument('--pp', type=int, default=1,
+                    help='pipeline stages: the frozen RWKV\'s layers split over this many GPUs (torchrun processes; '
+                         'N x pp processes also run N-way data parallel). 1 = off')
+    ap.add_argument('--pp-split', default='',
+                    help='layers per pipeline stage, e.g. "28,33" (all stages, or all but the last); default: balance '
+                         'the memory, the tower, the reader and its optimizer state counted on stage 0')
+    ap.add_argument('--pp-inflight', type=int, default=0,
+                    help='micro-batches in flight in the pipeline (0 = 2 x --pp; 1 = one at a time); with more than '
+                         'one, use --grad-ckpt: the stages before the last then recompute every micro-batch')
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    default_alloc_conf()
+    # Data parallel under torchrun (2026-12-19, parallel.py); one process never imports torch.distributed.
+    # Pipeline parallel (--pp, pipeline.py): rank / world below are this pipeline's replica index and the replica
+    # count; the later stages only serve stage 0 and return.
+    dp, rank, world, pipe = None, 0, 1, None
+    if args.pp > 1:
+        from .pipeline import Pipeline
+        pipe = Pipeline(args)
+        if pipe.stage:
+            pipe.serve(args)
+            return
+        dp, rank, world = pipe.dp, pipe.dp_rank, pipe.dp_world
+    elif int(os.environ.get('WORLD_SIZE', '1')) > 1:
+        from .parallel import DataParallel
+        dp = DataParallel()
+        rank, world = dp.rank, dp.world
+    assert args.batch % world == 0, f'--batch {args.batch} does not split over {world} processes'
+    os.makedirs(args.out, exist_ok=True)
+    t_start = time.time()
+    random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
+    torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
+    recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
+                          lora_skip_second=bool(args.lora_skip_second))
+    if pipe is None:
+        model = build(args.rwkv, args.qwen, recipe)
+    else:
+        model = pipe.attach(build(args.rwkv, args.qwen, recipe, stage=pipe.bounds[0]))
+    model.grad_ckpt_tokens, note = resolve_grad_ckpt_tokens(args.grad_ckpt_tokens, model.device)
+    print('grad-ckpt: ' + (f'recompute RWKV blocks of micro-batches above {model.grad_ckpt_tokens} padded tokens '
+                            f'({note})' if args.grad_ckpt else 'off'), flush=True)
+
+    # Optimizer groups, in this order (the checkpoint's optimizer state depends on it): reader weights with decay,
+    # reader vectors without, then the LoRA group, then the prefix group (always last).
+    params = [p for n, p in model.reader.named_parameters() if p.requires_grad and not n.startswith('lora.')]
+    decay = [p for p in params if p.ndim >= 2]
+    no_decay = [p for p in params if p.ndim < 2]
+    opt = torch.optim.AdamW([{'params': decay, 'weight_decay': args.wd}, {'params': no_decay, 'weight_decay': 0.0}],
+                            lr=args.lr, betas=(0.9, 0.95), fused=True)
+
+    def add_lora_group():
+        opt.add_param_group({'params': list(model.reader.lora.parameters()), 'weight_decay': 0.0,
+                             'lr_mult': args.lora_lr_mult})
+        print(f'image-position LoRA: rank {model.reader.lora.rank}, '
+              f'{sum(p.numel() for p in model.reader.lora.parameters()) / 1e6:.1f}M parameters', flush=True)
+
+    def add_prefix_group():
+        opt.add_param_group({'params': [model.reader.prefix], 'weight_decay': 0.0, 'lr_mult': args.prefix_lr_mult})
+        print(f'learned prefix: {model.reader.prefix.shape[0]} vectors', flush=True)
+
+    step, ck = 0, None
+    last = os.path.join(args.out, 'last.pt')
+    if args.resume and os.path.exists(last):
+        ck = load_reader(model, last, rank=args.lora_rank, ema=False)
+        if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
+            print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
+        had_lora = 'lora.A_r' in ck['reader']
+        had_prefix = 'prefix' in ck['reader']
+        if had_lora:
+            add_lora_group()
+        if had_prefix:
+            add_prefix_group()
+        opt.load_state_dict(ck['opt'])
+        if args.prefix and not had_prefix:
+            model.enable_prefix(args.prefix)
+            add_prefix_group()
+        elif had_prefix and args.prefix > model.reader.prefix.shape[0]:
+            grow_prefix(model, opt, args.prefix)
+        if had_lora and args.lora_rank > model.reader.lora.rank:
+            grow_lora(model, opt, args.lora_rank)
+        if model.reader.lora is not None and not had_lora:
+            assert not had_prefix, 'a new LoRA group after an existing prefix group would break the group order'
+            add_lora_group()
+        step = ck['step']
+        print(f'resumed from step {step}', flush=True)
+    else:
+        if args.init:
+            load_reader(model, args.init, rank=args.lora_rank)
+        elif args.lora_rank:
+            model.enable_lora(args.lora_rank)
+        if model.reader.lora is not None:
+            add_lora_group()
+        if args.prefix and model.reader.prefix is None:
+            model.enable_prefix(args.prefix)
+        if model.reader.prefix is not None:
+            add_prefix_group()
+    if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
+        dp.broadcast_(model.reader.parameters())
+
+    files = expand_mix(args.data, log=lambda m: print(m, flush=True))
+    rows = iter(ShardStream(files, seed=args.seed + step, rank=rank, world=world))
+    warmup = max(1, int(args.warmup * args.steps))
+    log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
+    model.reader.train()
+    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars)
+    feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
+                      dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap)
+    if torch.cuda.is_available() and not args.no_tower_overlap:
+        feed = TowerAhead(feed, model)
+    print('vision tower: ' + ('one micro-batch ahead on a side stream' if isinstance(feed, TowerAhead) else 'in line'),
+          flush=True)
+
+    # Moving average of the reader weights (--ema): evaluation and delivery use it. Only rank 0 saves, so only rank 0
+    # keeps it (the weights it averages are the same on every rank).
+    w_ema = None
+    if args.ema and rank == 0:
+        w_ema = {n: p.detach().clone() for n, p in model.reader.named_parameters()}
+        if ck is not None and 'reader_ema' in ck:
+            for n in w_ema:
+                if n in ck['reader_ema']:
+                    src = ck['reader_ema'][n]
+                    if src.shape != w_ema[n].shape:   # grown prefix / LoRA rank: the new part starts at the weights
+                        w_ema[n][tuple(slice(0, d) for d in src.shape)].copy_(src)
+                    else:
+                        w_ema[n].copy_(src)
+            print('moving average restored from the checkpoint', flush=True)
+        else:
+            print(f'moving average starts from the current weights (decay {args.ema})', flush=True)
+    ck = None
+
+    def save(path):
+        out = {'reader': model.reader.state_dict(), 'opt': opt.state_dict(), 'step': step, 'args': vars(args),
+               'recipe': recipe.to_dict()}
+        if w_ema is not None:
+            sd = dict(model.reader.state_dict())
+            sd.update(w_ema)
+            out['reader_ema'] = sd
+        torch.save(out, path + '.tmp')
+        os.replace(path + '.tmp', path)
+
+    running, t0, tok, seq = None, time.time(), 0, 0
+    while step < args.steps:
+        for g in opt.param_groups:
+            g['lr'] = lr_at(step, args.steps, args.lr, warmup) * g.get('lr_mult', 1.0)
+        opt.zero_grad(set_to_none=True)
+        if pipe is None:
+            total_t, n_tok, n_seq = accumulate(model, feed, args, args.batch // world)
+        else:
+            total_t, n_tok, n_seq = pipe.step(model, feed, args, args.batch // world)
+        if dp is not None:   # sum the step over the ranks: gradients, loss, token counts; agree on the time limit
+            total_t, n_tok, n_seq, late = dp.reduce_step([p for g in opt.param_groups for p in g['params']], total_t,
+                                                         n_tok, n_seq, (time.time() - t_start) / 60 > args.max_minutes)
+        tok += n_tok
+        seq += n_seq
+        total = total_t.item()
+        gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
+        if model.reader.lora is not None:
+            torch.nn.utils.clip_grad_norm_(model.reader.lora.parameters(), 1.0)
+        opt.step()
+        step += 1
+        if w_ema is not None:
+            with torch.no_grad():
+                for n, p in model.reader.named_parameters():
+                    if n in w_ema:
+                        w_ema[n].lerp_(p.detach(), 1 - args.ema)
+        running = total if running is None else 0.98 * running + 0.02 * total
+        if step % args.log_every == 0 or step == 1:
+            dt = time.time() - t0
+            rec = {'step': step, 'loss': round(total, 4), 'ema': round(running, 4), 'gn': round(gn, 3),
+                   'lr': opt.param_groups[0]['lr'],
+                   'samples_s': round(args.log_every * args.batch / dt, 2) if step > 1 else None,
+                   'seq_tok_s': round(seq / dt), 'ans_tok_s': round(tok / dt),
+                   'gates': [round(math.tanh(x), 4) for x in model.reader.refine[0].gates.tolist()],
+                   'mem_gb': round(torch.cuda.max_memory_allocated() / 2**30, 1),   # rank 0's
+                   'min': round((time.time() - t_start) / 60, 1)}
+            if pipe is not None:   # every stage's peak (stage 0 first)
+                rec['mem_gb_stages'] = [round(g, 1) for g in pipe.mem]
+            print(json.dumps(rec), flush=True)
+            if log:
+                log.write(json.dumps(rec) + '\n')
+                log.flush()
+            t0, tok, seq = time.time(), 0, 0
+        if step % args.save_every == 0:
+            if dp is not None:   # the ranks' weights and optimizer state must be identical (one sum per tensor)
+                dp.check_in_sync(model.reader, opt)
+            if rank == 0:
+                save(last)
+        if args.stop_at and step >= args.stop_at:
+            print('stop-at reached', flush=True)
+            break
+        if (late if dp is not None else (time.time() - t_start) / 60 > args.max_minutes):
+            print('time limit reached', flush=True)
+            break
+    if rank == 0:
+        save(last)
+        torch.save({'reader': model.reader.state_dict(), 'step': step, 'args': vars(args), 'recipe': recipe.to_dict()},
+                   os.path.join(args.out, f'reader-step{step}.pt'))
+    print('done', step, flush=True)
+    if pipe is not None:
+        pipe.close()
+    elif dp is not None:
+        dp.close()
+
+
+if __name__ == '__main__':
+    main()

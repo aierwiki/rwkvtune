@@ -579,7 +579,7 @@ class PretrainTrainer:
             print(f"  Falling back to weights-only save...")
             os.makedirs(output_dir, exist_ok=True)
             state_dict = {
-                k.replace("model.", ""): v
+                (k[len("model."):] if k.startswith("model.") else k): v
                 for k, v in self.lightning_module.state_dict().items()
             }
             save_path = os.path.join(output_dir, "final_model.pth")

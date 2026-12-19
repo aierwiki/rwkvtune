@@ -31,6 +31,81 @@ _cuda_operator_inference = {}
 _cuda_operator_infctx = None
 _load_lock = threading.Lock()
 
+# ============================================================================
+# Compiler flags (NVIDIA nvcc or AMD ROCm hipcc)
+# ============================================================================
+
+def _is_hip() -> bool:
+    """True on ROCm builds of PyTorch, where AMD GPUs appear as device "cuda"."""
+    import torch
+    return bool(getattr(torch.version, "hip", None))
+
+
+def _kernel_cflags(defines) -> list:
+    """Flags for the official RWKV-7 kernels.
+
+    On ROCm, torch.utils.cpp_extension hipifies the .cu sources and compiles them
+    with hipcc, which rejects nvcc-only options such as --use_fast_math and -Xptxas.
+    """
+    if _is_hip():
+        return list(defines) + ['-O3', '-ffast-math']
+    return ['-res-usage'] + list(defines) + [
+        '--use_fast_math', '-O3', '-Xptxas -O3', '--extra-device-vectorization']
+
+
+def _elementwise_cflags(defines) -> list:
+    """Flags for the fused element-wise kernels (tmix_mix6, relu2).
+
+    No fast-math: these kernels are memory-bound and must round exactly as PyTorch's eager bf16 ops (fp32 denormals
+    kept, no a*b+c contraction across a bf16 rounding)."""
+    if _is_hip():
+        return list(defines) + ['-O3']
+    return ['-res-usage'] + list(defines) + ['-O3', '-Xptxas -O3', '--extra-device-vectorization']
+
+
+def _infctx_cuda_cflags() -> list:
+    # -std and the C++ ABI are left to torch.utils.cpp_extension: recent PyTorch
+    # requires C++20 and sets its own ABI flag, so forcing -std=c++17 or
+    # -D_GLIBCXX_USE_CXX11_ABI=0 breaks the build.
+    if _is_hip():
+        return ['-O3', '-ffast-math']
+    return ['-O3', '--use_fast_math'] + [
+        f'-gencode=arch=compute_{a},code=sm_{a}' for a in (70, 75, 80, 86, 89, 90)]
+
+
+# ============================================================================
+# Extension names
+# ============================================================================
+#
+# The official kernels register fixed TORCH_LIBRARY namespaces (``wind_backstepping``, ``wkv7s_custom``) and were
+# JIT-built under fixed module names. A namespace can be registered once per process, so two head sizes could not
+# coexist, and importing rwkvtune next to other code that builds the same kernels aborted the process. Every
+# extension is therefore built under a package- and head-size-specific name, which is also its op namespace
+# (passed to the C++ side as -DRWKVTUNE_OP_NAMESPACE=<name>) and its build-cache directory.
+
+_PACKAGE_PREFIX = "rwkvtune"
+_NAMESPACE_MACRO = "RWKVTUNE_OP_NAMESPACE"
+
+
+def extension_name(kind: str, head_size=None) -> str:
+    """Module name, build-cache directory and TORCH_LIBRARY namespace of one rwkvtune kernel extension.
+
+    kind: 'wkv7' (training), 'wkv7s' (stateful inference), 'wkv7_infctx', 'tmix_mix6' (fused time-mix token
+    shift) or 'relu2' (fused channel-mix relu^2); head_size: compiled-in head size (None for kernels that take it
+    at run time or have none)."""
+    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2"):
+        raise ValueError(f"Unknown RWKV-7 kernel kind: {kind!r}")
+    name = f"{_PACKAGE_PREFIX}_{kind}"
+    if head_size is not None:
+        if isinstance(head_size, bool) or int(head_size) != head_size or head_size <= 0:
+            raise ValueError(f"head_size must be a positive integer, got {head_size!r}")
+        name += f"_h{int(head_size)}"
+    return name
+
+
+def _namespace_define(namespace: str) -> str:
+    return f"-D{_NAMESPACE_MACRO}={namespace}"
+
 
 # ============================================================================
 # Distributed Training Utilities
@@ -63,16 +138,6 @@ def _get_world_size():
     except Exception:
         return 1
     return 1
-
-def _barrier():
-    """Distributed synchronization barrier."""
-    try:
-        import torch.distributed as dist
-        if dist.is_available() and dist.is_initialized():
-            dist.barrier()
-    except:
-        pass
-
 
 # ============================================================================
 # Compilation Cache Detection
@@ -111,37 +176,68 @@ def _interprocess_build_lock(module_name: str):
         except Exception:
             pass
 
-def _check_cache_exists(module_name: str) -> bool:
-    """
-    Check if CUDA operator compilation cache exists.
-    
-    Args:
-        module_name: Module name (e.g., 'wind_backstepping')
-    
-    Returns:
-        Whether cache exists
-    """
+
+def _extension_build_dirs(module_name: str) -> list:
+    """Directories where ``torch.utils.cpp_extension.load(name=module_name)`` builds.
+
+    torch's own rule is used when available (it differs across versions, e.g. the ROCm folder name); otherwise
+    the extension root and its per-Python/accelerator sub-folders are searched."""
+    dirs = []
     try:
-        import torch
-        cache_dir = _get_cache_dir()
+        from torch.utils.cpp_extension import _get_build_directory
+        dirs.append(Path(_get_build_directory(module_name, verbose=False)))
+    except Exception:
+        pass
+    root = os.environ.get('TORCH_EXTENSIONS_DIR')
+    if root is None:
+        try:
+            from torch.utils.cpp_extension import get_default_build_root
+            root = get_default_build_root()
+        except Exception:
+            root = os.path.join(os.path.expanduser('~'), '.cache', 'torch_extensions')
+    root = Path(root)
+    for candidate in [root / module_name, *sorted(root.glob(f"*/{module_name}"))]:
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
 
-        python_version = f"py{sys.version_info.major}{sys.version_info.minor}"
-        cuda_version = torch.version.cuda.replace('.', '') if torch.version.cuda else 'cpu'
 
-        candidates = [
-            cache_dir / module_name,
-            cache_dir / f"{python_version}_cu{cuda_version}" / module_name,
-        ]
+def _check_cache_exists(module_name: str) -> bool:
+    """Whether a built library of ``module_name`` (the name passed to ``load``) is already in the cache.
 
-        for module_cache_dir in candidates:
-            if module_cache_dir.exists():
-                so_files = list(module_cache_dir.rglob('*.so')) + list(module_cache_dir.rglob('*.pyd'))
-                if len(so_files) > 0:
-                    return True
-
+    Only changes log messages ("cached" vs "compiling"); torch decides whether to rebuild."""
+    try:
+        for build_dir in _extension_build_dirs(module_name):
+            if build_dir.is_dir() and any(f.suffix in ('.so', '.pyd') for f in build_dir.iterdir()):
+                return True
         return False
-    except:
+    except Exception:
         return False
+
+
+def _load_extension(module_name: str, sources: list, *, extra_cflags=None, extra_cuda_cflags=None,
+                    is_python_module: bool = False):
+    """JIT-build or load one extension, in every process independently.
+
+    An interprocess file lock serialises builds of the same module: the first process to get it compiles, the others
+    wait for the lock and then load the cached build (torch's own build-directory lock backs this up).
+    2026-12-19: this used to be "rank 0 builds, a global ``dist.barrier()``, then the other ranks load". That only
+    works when every rank reaches its first WKV call together (data parallel). With pipeline parallelism stage 0
+    reached the barrier at its first forward while stage 1 waited for stage 0's activations: a deadlock (2 x RTX
+    5090, rwkvtune benchmarks/pp_check.py; also any rank-0-only path, e.g. an evaluation on rank 0).
+    Returns (what ``load`` returns, seconds this process spent)."""
+    from torch.utils.cpp_extension import load
+
+    def build():
+        with _interprocess_build_lock(module_name):
+            return load(name=module_name, sources=sources, extra_cflags=list(extra_cflags or []),
+                        extra_cuda_cflags=list(extra_cuda_cflags or []), is_python_module=is_python_module,
+                        verbose=False)
+
+    start_time = time.time()
+    module = build()
+    return module, time.time() - start_time
+
 
 def _should_print_compile_info() -> bool:
     """
@@ -221,15 +317,14 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
             return _cuda_operator_train[head_size]
             
         import torch
-        from torch.utils.cpp_extension import load
         from typing import cast
-        
+
         rank = _get_rank()
         world_size = _get_world_size()
-        
+
         local_cuda_dir = os.path.join(os.path.dirname(__file__), 'cuda')
-        module_name = f"wind_backstepping_h{head_size}"
-        
+        module_name = extension_name("wkv7", head_size)
+
         cache_exists = _check_cache_exists(module_name)
         
         if rank == 0:
@@ -255,53 +350,25 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
         
         CHUNK_LEN = 16
         
-        flags = [
-            '-res-usage',
-            f'-D_C_={head_size}',
-            f'-D_CHUNK_LEN_={CHUNK_LEN}',
-            '--use_fast_math',
-            '-O3',
-            '-Xptxas -O3',
-            '--extra-device-vectorization'
-        ]
-        
-        if rank == 0:
-            with _interprocess_build_lock(module_name):
-                start_time = time.time()
-                wkv_module = load(
-                    name="wind_backstepping",
-                    sources=[
-                        os.path.join(local_cuda_dir, 'wkv7_cuda.cu'),
-                        os.path.join(local_cuda_dir, 'wkv7_op.cpp')
-                    ],
-                    is_python_module=False,
-                    verbose=False,
-                    extra_cuda_cflags=flags
-                )
-                load_time = time.time() - start_time
+        namespace = _namespace_define(module_name)
+        flags = _kernel_cflags([f'-D_C_={head_size}', f'-D_CHUNK_LEN_={CHUNK_LEN}', namespace])
 
-                if cache_exists:
-                    print(f"[OK] Training operator loaded ({load_time:.2f}s)")
-                else:
-                    print(f"[OK] Training operator compiled and loaded ({load_time:.2f}s)", flush=True)
-                    print(f"     Next startup will use cache for faster loading!")
-        
-        _barrier()
-        
-        if rank > 0:
-            with _interprocess_build_lock(module_name):
-                wkv_module = load(
-                    name="wind_backstepping",
-                    sources=[
-                        os.path.join(local_cuda_dir, 'wkv7_cuda.cu'),
-                        os.path.join(local_cuda_dir, 'wkv7_op.cpp')
-                    ],
-                    is_python_module=False,
-                    verbose=False,
-                    extra_cuda_cflags=flags
-                )
+        _, load_time = _load_extension(
+            module_name,
+            [os.path.join(local_cuda_dir, 'wkv7_cuda.cu'), os.path.join(local_cuda_dir, 'wkv7_op.cpp')],
+            extra_cflags=[namespace],
+            extra_cuda_cflags=flags,
+        )
+        if rank == 0:
+            if cache_exists:
+                print(f"[OK] Training operator loaded ({load_time:.2f}s)")
+            else:
+                print(f"[OK] Training operator compiled and loaded ({load_time:.2f}s)", flush=True)
+                print(f"     Next startup will use cache for faster loading!")
+        else:
             print(f"[OK] [Rank {rank}] Training operator loaded")
-        
+        ops = getattr(torch.ops, module_name)
+
         class WindBackstepping(torch.autograd.Function):
             @staticmethod
             def forward(ctx, w, q, k, v, z, b):
@@ -316,7 +383,7 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
                 y = torch.empty_like(v)
                 s = torch.empty(B, H, T//CHUNK_LEN, C, C, dtype=torch.float32, device=w.device)
                 sa = torch.empty(B, T, H, C, dtype=torch.float32, device=w.device)
-                torch.ops.wind_backstepping.forward(w, q, k, v, z, b, y, s, sa)
+                ops.forward(w, q, k, v, z, b, y, s, sa)
                 ctx.save_for_backward(w, q, k, v, z, b, s, sa)
                 return y
             
@@ -324,10 +391,11 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
             def backward(ctx, *grad_outputs):
                 (dy,) = grad_outputs
                 assert dy.dtype == torch.bfloat16
-                assert dy.is_contiguous()
+                # Autograd may pass a non-contiguous grad (e.g. from y.sum()); the kernel needs contiguous memory.
+                dy = dy.contiguous()
                 w, q, k, v, z, b, s, sa = ctx.saved_tensors
                 dw, dq, dk, dv, dz, db = [torch.empty_like(x) for x in [w, q, k, v, z, b]]
-                torch.ops.wind_backstepping.backward(w, q, k, v, z, b, dy, s, sa, dw, dq, dk, dv, dz, db)
+                ops.backward(w, q, k, v, z, b, dy, s, sa, dw, dq, dk, dv, dz, db)
                 return dw, dq, dk, dv, dz, db
         
         def RUN_CUDA_RWKV7g(q, w, k, v, a, b):
@@ -391,13 +459,12 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
             return _cuda_operator_inference[head_size]
             
         import torch
-        from torch.utils.cpp_extension import load
-        
+
         rank = _get_rank()
         world_size = _get_world_size()
-        
+
         local_cuda_dir = os.path.join(os.path.dirname(__file__), 'cuda')
-        module_name = f"wkv7s_custom_h{head_size}"
+        module_name = extension_name("wkv7s", head_size)
         
         cache_exists = _check_cache_exists(module_name)
         
@@ -418,52 +485,25 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
             if not cache_exists:
                 print(f"[WAIT] [Rank {rank}/{world_size}] Waiting for Rank 0 to complete inference operator compilation...")
         
-        flags = [
-            '-res-usage',
-            f'-D_N_={head_size}',
-            '--use_fast_math',
-            '-O3',
-            '-Xptxas -O3',
-            '--extra-device-vectorization'
-        ]
-        
-        try:
-            if rank == 0:
-                with _interprocess_build_lock(module_name):
-                    start_time = time.time()
-                    load(
-                        name="wkv7s_custom",
-                        sources=[
-                            os.path.join(local_cuda_dir, 'wkv7s_op.cpp'),
-                            os.path.join(local_cuda_dir, 'wkv7s.cu')
-                        ],
-                        is_python_module=False,
-                        verbose=False,
-                        extra_cuda_cflags=flags
-                    )
-                    load_time = time.time() - start_time
+        namespace = _namespace_define(module_name)
+        flags = _kernel_cflags([f'-D_N_={head_size}', namespace])
 
-                    if cache_exists:
-                        print(f"[OK] Inference operator loaded ({load_time:.2f}s)")
-                    else:
-                        print(f"[OK] Inference operator compiled and loaded ({load_time:.2f}s)")
-            
-            _barrier()
-            
-            if rank > 0:
-                with _interprocess_build_lock(module_name):
-                    load(
-                        name="wkv7s_custom",
-                        sources=[
-                            os.path.join(local_cuda_dir, 'wkv7s_op.cpp'),
-                            os.path.join(local_cuda_dir, 'wkv7s.cu')
-                        ],
-                        is_python_module=False,
-                        verbose=False,
-                        extra_cuda_cflags=flags
-                    )
+        try:
+            _, load_time = _load_extension(
+                module_name,
+                [os.path.join(local_cuda_dir, 'wkv7s_op.cpp'), os.path.join(local_cuda_dir, 'wkv7s.cu')],
+                extra_cflags=[namespace],
+                extra_cuda_cflags=flags,
+            )
+            if rank == 0:
+                if cache_exists:
+                    print(f"[OK] Inference operator loaded ({load_time:.2f}s)")
+                else:
+                    print(f"[OK] Inference operator compiled and loaded ({load_time:.2f}s)")
+            else:
                 print(f"[OK] [Rank {rank}] Inference operator loaded")
-                
+            ops = getattr(torch.ops, module_name)
+
         except Exception as e:
             print(f"[WARN] CUDA operator compilation failed: {e}")
             print("       Falling back to pure PyTorch implementation (slower)")
@@ -487,11 +527,11 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
                     H = C // head_size
                     
                     if r.dtype == torch.float16:
-                        torch.ops.wkv7s_custom.forward_fp16(B, T, C, H, state, r, w, k, v, a, b, y)
+                        ops.forward_fp16(B, T, C, H, state, r, w, k, v, a, b, y)
                     elif r.dtype == torch.bfloat16:
-                        torch.ops.wkv7s_custom.forward_bf16(B, T, C, H, state, r, w, k, v, a, b, y)
+                        ops.forward_bf16(B, T, C, H, state, r, w, k, v, a, b, y)
                     elif r.dtype == torch.float32:
-                        torch.ops.wkv7s_custom.forward_fp32(B, T, C, H, state, r, w, k, v, a, b, y)
+                        ops.forward_fp32(B, T, C, H, state, r, w, k, v, a, b, y)
                     else:
                         raise RuntimeError(f"Unsupported dtype for wkv7s operator: {r.dtype}")
                     return y
@@ -503,7 +543,10 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
             # in-place. Clone here so caller-owned tensors (state caches, other
             # requests' slots) are never corrupted; CPU path is out-of-place, so this
             # also unifies CPU/CUDA mutation semantics. Return the updated clone.
-            state_work = state.clone()
+            # The kernel indexes raw pointers, assuming contiguous [B, T, C] inputs and a
+            # contiguous [B, H, N, N] state. Slices such as x[:, :n] would be misread.
+            r, w, k, v, a, b = [t.contiguous() for t in (r, w, k, v, a, b)]
+            state_work = state.clone(memory_format=torch.contiguous_format)
             y = WKV7S.apply(state_work, r, w, k, v, a, b)
             if return_state:
                 return y, state_work
@@ -515,6 +558,52 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
             print("[OK] RWKV7s CUDA inference operator loaded (with state support)")
 
         return _cuda_operator_inference[head_size]
+
+
+_cuda_operator_elementwise = {}
+_ELEMENTWISE_SOURCES = {
+    "tmix_mix6": ("tmix_mix6_op.cpp", "tmix_mix6_cuda.cu", "fused time-mix token shift"),
+    "relu2": ("relu2_op.cpp", "relu2_cuda.cu", "fused channel-mix relu^2"),
+}
+
+
+def _load_cuda_operator_elementwise(kind: str):
+    """Build (rank 0) or load one fused element-wise kernel; returns its ``torch.ops`` namespace."""
+    if kind in _cuda_operator_elementwise:
+        return _cuda_operator_elementwise[kind]
+    with _load_lock:
+        if kind in _cuda_operator_elementwise:
+            return _cuda_operator_elementwise[kind]
+        import torch
+        cpp, cu, what = _ELEMENTWISE_SOURCES[kind]
+        local_cuda_dir = os.path.join(os.path.dirname(__file__), 'cuda')
+        module_name = extension_name(kind)
+        cached = _check_cache_exists(module_name)
+        if _should_print_compile_info():
+            print(f"[INFO] {'Loading' if cached else 'Compiling'} {what} kernel ({module_name})", flush=True)
+        namespace = _namespace_define(module_name)
+        _, load_time = _load_extension(
+            module_name,
+            [os.path.join(local_cuda_dir, cpp), os.path.join(local_cuda_dir, cu)],
+            extra_cflags=[namespace, '-O3'],
+            extra_cuda_cflags=_elementwise_cflags([namespace]),
+        )
+        if _should_print_compile_info() and load_time is not None:
+            print(f"[OK] {what} kernel ready ({load_time:.2f}s)", flush=True)
+        _cuda_operator_elementwise[kind] = getattr(torch.ops, module_name)
+        return _cuda_operator_elementwise[kind]
+
+
+def load_cuda_operator_tmix_mix6():
+    """Fused time-mix token shift (``tmix_mix6_cuda.cu``): ``torch.ops`` namespace with ``forward`` / ``backward``.
+    Used by ``operators.fused_mix``."""
+    return _load_cuda_operator_elementwise("tmix_mix6")
+
+
+def load_cuda_operator_relu2():
+    """Fused channel-mix relu(h)**2 (``relu2_cuda.cu``): ``torch.ops`` namespace with ``forward`` / ``backward``.
+    Used by ``operators.fused_relu2``."""
+    return _load_cuda_operator_elementwise("relu2")
 
 
 # ============================================================================
@@ -543,14 +632,6 @@ def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_si
         >>> # CUDA inference
         >>> op = load_wkv_operator(device='cuda', for_inference=True)
     """
-    if device == 'cuda':
-        import torch
-
-        # HIP and Hygon DTK expose devices as "cuda". The NVIDIA extensions
-        # below use NVCC flags and CUDA kernels specific to NVIDIA hardware.
-        if getattr(torch.version, "hip", None):
-            return load_cpu_operator(head_size)
-
     if device in ('cpu', 'npu'):
         # This PyTorch recurrence allocates its output and state on the input device.
         return load_cpu_operator(head_size)
@@ -624,9 +705,6 @@ def load_cuda_operator_infctx():
         CUDA infctx operator module
     """
     import torch
-
-    if getattr(torch.version, "hip", None):
-        return None  # The caller uses its PyTorch recurrence.
     global _cuda_operator_infctx
     
     if _cuda_operator_infctx is not None:
@@ -636,13 +714,13 @@ def load_cuda_operator_infctx():
         if _cuda_operator_infctx is not None:
             return _cuda_operator_infctx
             
-        from torch.utils.cpp_extension import load
-        
         rank = _get_rank()
         world_size = _get_world_size()
         
         cuda_dir = Path(__file__).parent / 'cuda'
-        module_name = 'wkv7_infctx_op'
+        # A pybind11 module (no TORCH_LIBRARY namespace); the package-specific name keeps its build directory
+        # apart from other code that builds the same sources as 'wkv7_infctx_op'.
+        module_name = extension_name("wkv7_infctx")
         
         cache_exists = _check_cache_exists(module_name)
         
@@ -664,69 +742,26 @@ def load_cuda_operator_infctx():
                 print(f"[WAIT] [Rank {rank}/{world_size}] Waiting for Rank 0 to complete infctx operator compilation...")
         
         try:
+            module, load_time = _load_extension(
+                module_name,
+                [str(cuda_dir / 'wkv7_infctx_op.cpp'), str(cuda_dir / 'wkv7_infctx_cuda.cu')],
+                extra_cflags=['-O3'],
+                extra_cuda_cflags=_infctx_cuda_cflags(),
+                is_python_module=True,
+            )
             if rank == 0:
-                with _interprocess_build_lock(module_name):
-                    start_time = time.time()
-                    _cuda_operator_infctx = load(
-                        name='wkv7_infctx_op',
-                        sources=[
-                            str(cuda_dir / 'wkv7_infctx_op.cpp'),
-                            str(cuda_dir / 'wkv7_infctx_cuda.cu'),
-                        ],
-                        extra_cflags=['-O3', '-std=c++17', '-D_GLIBCXX_USE_CXX11_ABI=0'],
-                        extra_cuda_cflags=[
-                            '-O3',
-                            '--use_fast_math',
-                            '-std=c++17',
-                            '-D_GLIBCXX_USE_CXX11_ABI=0',
-                            '-gencode=arch=compute_70,code=sm_70',
-                            '-gencode=arch=compute_75,code=sm_75',
-                            '-gencode=arch=compute_80,code=sm_80',
-                            '-gencode=arch=compute_86,code=sm_86',
-                            '-gencode=arch=compute_89,code=sm_89',
-                            '-gencode=arch=compute_90,code=sm_90',
-                        ],
-                        verbose=False
-                    )
-                    load_time = time.time() - start_time
-
-                    if cache_exists:
-                        print(f"[OK] Infctx operator loaded ({load_time:.2f}s)")
-                    else:
-                        print(f"[OK] Infctx operator compiled and loaded ({load_time:.2f}s)")
-            
-            _barrier()
-            
-            if rank > 0:
-                with _interprocess_build_lock(module_name):
-                    _cuda_operator_infctx = load(
-                        name='wkv7_infctx_op',
-                        sources=[
-                            str(cuda_dir / 'wkv7_infctx_op.cpp'),
-                            str(cuda_dir / 'wkv7_infctx_cuda.cu'),
-                        ],
-                        extra_cflags=['-O3', '-std=c++17', '-D_GLIBCXX_USE_CXX11_ABI=0'],
-                        extra_cuda_cflags=[
-                            '-O3',
-                            '--use_fast_math',
-                            '-std=c++17',
-                            '-D_GLIBCXX_USE_CXX11_ABI=0',
-                            '-gencode=arch=compute_70,code=sm_70',
-                            '-gencode=arch=compute_75,code=sm_75',
-                            '-gencode=arch=compute_80,code=sm_80',
-                            '-gencode=arch=compute_86,code=sm_86',
-                            '-gencode=arch=compute_89,code=sm_89',
-                            '-gencode=arch=compute_90,code=sm_90',
-                        ],
-                        verbose=False
-                    )
+                if cache_exists:
+                    print(f"[OK] Infctx operator loaded ({load_time:.2f}s)")
+                else:
+                    print(f"[OK] Infctx operator compiled and loaded ({load_time:.2f}s)")
+            else:
                 print(f"[OK] [Rank {rank}] Infctx operator loaded")
-            
+            _cuda_operator_infctx = module
             return _cuda_operator_infctx
             
         except Exception as e:
             if rank == 0:
-                print(f"[ERROR] Failed to load wkv7_infctx_op: {e}")
+                print(f"[ERROR] Failed to load the infctx operator: {e}")
                 print("        Falling back to pure PyTorch implementation (slower)")
             _cuda_operator_infctx = None
             return None

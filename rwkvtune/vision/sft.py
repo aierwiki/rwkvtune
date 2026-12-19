@@ -1,6 +1,7 @@
 """Build the low-compute vision recipe for the normal SFT trainer."""
 
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -17,6 +18,34 @@ from rwkvtune.vision.adapter import apply_vision_adapter, read_vision_adapter
 from rwkvtune.vision.encoders import VisionEncoderRegistry
 from rwkvtune.vision.processing import VisionProcessor, official_short_answer_prefix, validate_counterpart_rows
 from rwkvtune.vision.projector import LinearProjector, VisionProjector
+
+
+class _ParkedTower(torch.nn.Module):
+    """Parameterless stand-in for the frozen tower while a recipe trains on cached tower features."""
+
+    def __init__(self, tower):
+        super().__init__()
+        self.embed_dim = tower.embed_dim
+        self.spatial_merge_size = getattr(tower, "spatial_merge_size", None)
+
+    def forward(self, *args, **kwargs):
+        raise RuntimeError("The frozen vision tower is kept off the accelerator while training on cached "
+                           "features; training batches must carry image_feats, not pixels")
+
+
+@contextmanager
+def parked_tower(model):
+    """Take the frozen tower out of the module tree for the duration of a fit on cached features.
+
+    The trainer then neither moves its weights to the accelerator nor hands them to DDP or DeepSpeed; the
+    collate still reads its feature width and merge size from the stand-in. The same tower object is put back
+    afterwards, weights untouched and where it was (``build_vision_sft`` leaves it on the host)."""
+    tower = model.vision_encoder
+    model.vision_encoder = _ParkedTower(tower)
+    try:
+        yield model
+    finally:
+        model.vision_encoder = tower
 
 
 def vision_rows(data):
@@ -221,8 +250,9 @@ def build_vision_sft(base, tower, rows, args, *, tokenizer=None, encoder_name="q
         "anchor_examples": aligned, "anchor_steps": anchor_steps if aligned else 0,
         "anchor_lr": anchor_lr if aligned else None, "anchor_ridge": anchor_ridge if aligned else None,
         "idf_anchors": idf_anchors, "seed": args.seed, "train_examples": len(dataset),
-        "unique_images": len({key for key, _ in processor.cache}),
-        "uses_image_regions": bool(processor.region_cache),
+        # From the processor's own record: the Arrow paths have emptied its caches by now.
+        "unique_images": len(processor.image_keys),
+        "uses_image_regions": processor.uses_regions,
         **reference_recipe,
         **pooling_recipe,
     }

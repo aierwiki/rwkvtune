@@ -23,7 +23,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("forward_fp32", &forward_fp32, "wkv7s_custom forward fp32");
 }
 
-TORCH_LIBRARY(wkv7s_custom, m) {
+// The extension loader passes -DRWKVTUNE_OP_NAMESPACE=<name> (package- and head-size-specific, e.g.
+// rwkvtune_wkv7_h64), so several head sizes, and other code that builds the official kernels under their stock
+// names, can share one process. TORCH_LIBRARY stringifies / token-pastes its namespace argument, which would
+// keep the macro's own name; the wrappers below expand the define first.
+#ifndef RWKVTUNE_OP_NAMESPACE
+#error "RWKVTUNE_OP_NAMESPACE must be defined (see rwkvtune/models/rwkv7/operators/wkv_loader.py)"
+#endif
+#define RWKVTUNE_TORCH_LIBRARY(ns, m) TORCH_LIBRARY(ns, m)
+#define RWKVTUNE_TORCH_LIBRARY_IMPL(ns, k, m) TORCH_LIBRARY_IMPL(ns, k, m)
+
+RWKVTUNE_TORCH_LIBRARY(RWKVTUNE_OP_NAMESPACE, m) {
     m.def("forward_fp16", forward_fp16);
     m.def("forward_bf16", forward_bf16);
     m.def("forward_fp32", forward_fp32);

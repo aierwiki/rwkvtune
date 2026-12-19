@@ -37,27 +37,26 @@ from rwkvtune.data.tokenizers import (
     RWKVTokenizer,
 )
 
-# Training imports
-from rwkvtune.training import (
-    PretrainConfig,
-    PretrainTrainer,
-    SFTConfig,
-    SFTTrainer,
-    GRPOConfig,
-    GRPOTrainer,
-)
+# Training, PEFT and utilities load on first use (PEP 562): importing the model or a sub-package such as
+# rwkvtune.vision.reader must not require Lightning, DeepSpeed or datasets.
+_LAZY = {
+    "PretrainConfig": "rwkvtune.training", "PretrainTrainer": "rwkvtune.training",
+    "SFTConfig": "rwkvtune.training", "SFTTrainer": "rwkvtune.training",
+    "GRPOConfig": "rwkvtune.training", "GRPOTrainer": "rwkvtune.training",
+    "LoraConfig": "rwkvtune.peft", "get_peft_model": "rwkvtune.peft", "is_peft_model": "rwkvtune.peft",
+    "load_peft_model": "rwkvtune.peft", "RWKV7_DEFAULT_TARGET_MODULES": "rwkvtune.peft",
+    "create_model_hub": "rwkvtune.utils",
+}
 
-# PEFT imports
-from rwkvtune.peft import (
-    LoraConfig,
-    get_peft_model,
-    is_peft_model,
-    load_peft_model,
-    RWKV7_DEFAULT_TARGET_MODULES,
-)
 
-# Utility imports
-from rwkvtune.utils import create_model_hub
+def __getattr__(name):
+    if name in _LAZY:
+        import importlib
+        value = getattr(importlib.import_module(_LAZY[name]), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'rwkvtune' has no attribute {name!r}")
+
 
 __all__ = [
     # Version info

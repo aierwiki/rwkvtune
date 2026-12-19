@@ -39,7 +39,7 @@ def save_model_with_config(
         elif hasattr(model, 'state_dict'):
             state_dict = model.state_dict()
             if any(k.startswith("model.") for k in state_dict.keys()):
-                state_dict = {k.replace("model.", ""): v for k, v in state_dict.items()}
+                state_dict = {k[len("model."):] if k.startswith("model.") else k: v for k, v in state_dict.items()}
         else:
             raise ValueError(f"Cannot get state_dict from {type(model)}")
     except Exception as e:

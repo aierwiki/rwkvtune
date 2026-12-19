@@ -128,6 +128,18 @@ class VisionProcessor:
         self.region_features = {}
         self.example_grids = []
         self.has_pool_overrides = False
+        # Recipe metadata, kept apart from the caches (the Arrow paths clear those): content hashes of every
+        # image requested, and whether any request selected a region.
+        self.image_keys = set()
+        self.uses_regions = False
+
+    def _note_images(self, rows):
+        """Record the images of rows that are not encoded here (verified Arrow reuse) for the recipe metadata."""
+        for row in rows:
+            for image in row.get("images") or ():
+                if isinstance(image, dict) and normalize_image_region(image.get("region")) is not None:
+                    self.uses_regions = True
+                self.image_keys.add(hashlib.sha256(self._image_bytes(image)).digest())
 
     @staticmethod
     def _image_bytes(image):
@@ -161,7 +173,9 @@ class VisionProcessor:
             payload = self._image_bytes(image)
             key = hashlib.sha256(payload).digest()
             requests.append((key, region))
+            self.image_keys.add(key)
             if region is not None:
+                self.uses_regions = True
                 region_keys.add(key)
                 cached = (key, requested_grid, region) in self.region_features
             else:
@@ -213,6 +227,7 @@ class VisionProcessor:
                     or not clear_image_cache_after_arrow_batch or any(row.get("vision_pool_grid") is not None for row in rows)):
                 raise ValueError("Verified Arrow reuse requires the same projector-only preparation recipe")
             dataset = self._read_feature_dataset(feature_cache_file, feature_cache_sha256, len(rows), feature_cache_dtype)
+            self._note_images(rows)
             self.cache.clear()
             self.region_cache.clear()
             self.region_features.clear()
