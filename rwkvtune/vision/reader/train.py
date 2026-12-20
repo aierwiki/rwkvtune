@@ -44,6 +44,17 @@ reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --
 at the default budget. On a card that ran close to full, lower --grad-ckpt-tokens (an unpooled 3136-feature page is
 about 3400 tokens: below it, such a page is recomputed instead of kept) and read mem_gb in the first steps.
 
+Learned image boundary (2026-12-21): --boundary trains the inputs at the positions of the image delimiters
+"\\n<image>" and "</image>" (``modules.ImageBoundary``: one vector per delimiter token, 4 + 3, the same for every image
+segment; what a vocabulary with trained vision_start / vision_end tokens would give, which the frozen RWKV cannot
+have). They start as the delimiter tokens' own embeddings, so the first step's inputs and loss are those of a run
+without the option, and they train in their own optimizer group (no weight decay, --boundary-lr-mult, as the prefix;
+the multiplier is stored with the optimizer state like the LoRA's and the prefix's, so a run resumed from a checkpoint
+that has the vectors keeps the multiplier they were started with).
+The checkpoint's reader (and its moving average) holds them as ``boundary.open`` / ``boundary.close`` and its recipe
+says ``boundary``; --resume from a checkpoint without them starts them from the embeddings, a checkpoint with them
+keeps them whether or not the option is given. The exported directory and rwkvserve use them.
+
 Thinking (2026-12-20): a row with a ``think`` column (the short reasoning that leads to its answer; vrwkv/gen_think.py)
 is trained with the think block open: "\\n\\nAssistant: <think" ">" think "</think>" answer "\\n\\n", the thinking, the
 closing tag and the answer all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are trained as before,
@@ -219,10 +230,9 @@ def grow_lora(model, opt, rank):
 
 
 def grow_prefix(model, opt, n):
-    """Grow the learned prefix: trained vectors kept, newline-initialised ones appended; the prefix group (always
-    the last) restarts its Adam state."""
-    grp = opt.param_groups[-1]
-    assert grp['params'][0] is model.reader.prefix
+    """Grow the learned prefix: trained vectors kept, newline-initialised ones appended; the prefix group restarts
+    its Adam state."""
+    grp = next(g for g in opt.param_groups if g['params'][0] is model.reader.prefix)
     old = model.reader.prefix.detach().clone()
     opt.state.pop(grp['params'][0], None)
     model.enable_prefix(n)
@@ -230,6 +240,17 @@ def grow_prefix(model, opt, n):
         model.reader.prefix[:old.shape[0]] = old.to(model.reader.prefix.dtype)
     grp['params'] = [model.reader.prefix]
     print(f'learned prefix grown from {old.shape[0]} to {n} vectors', flush=True)
+
+
+def order_groups(opt, reader):
+    """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary.
+    A checkpoint's optimizer state is matched to the groups by position, and a resumed run builds the groups its
+    checkpoint has in this order before loading it; so a group that is new on resume, added after the loaded ones,
+    moves to its place here (the optimizer's per-parameter state follows the parameters, not the positions)."""
+    heads = [None if reader.lora is None else reader.lora.A_r, reader.prefix,
+             None if reader.boundary is None else reader.boundary.open]
+    opt.param_groups[2:] = sorted(opt.param_groups[2:],
+                                  key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
 
 def parse_args(argv=None):
@@ -260,6 +281,11 @@ def parse_args(argv=None):
     ap.add_argument('--lora-lr-mult', type=float, default=1.0)
     ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
+    ap.add_argument('--boundary', action='store_true',
+                    help='learned vectors as the inputs at the image delimiters ("\\n<image>", "</image>": one per '
+                         'token, shared by all images), starting as the tokens\' embeddings; a checkpoint that has '
+                         'them keeps them')
+    ap.add_argument('--boundary-lr-mult', type=float, default=1.0)
     ap.add_argument('--blind-frac', type=float, default=0.0,
                     help='share of image samples in the image-first format, the reader not seeing the question')
     ap.add_argument('--mc-shuffle', type=float, default=0.5, help='share of multiple-choice samples with shuffled options')
@@ -326,7 +352,7 @@ def main(argv=None):
                             f'({note})' if args.grad_ckpt else 'off'), flush=True)
 
     # Optimizer groups, in this order (the checkpoint's optimizer state depends on it): reader weights with decay,
-    # reader vectors without, then the LoRA group, then the prefix group (always last).
+    # reader vectors without, then the LoRA group, the prefix group, the image boundary group (``order_groups``).
     params = [p for n, p in model.reader.named_parameters() if p.requires_grad and not n.startswith('lora.')]
     decay = [p for p in params if p.ndim >= 2]
     no_decay = [p for p in params if p.ndim < 2]
@@ -343,6 +369,11 @@ def main(argv=None):
         opt.add_param_group({'params': [model.reader.prefix], 'weight_decay': 0.0, 'lr_mult': args.prefix_lr_mult})
         print(f'learned prefix: {model.reader.prefix.shape[0]} vectors', flush=True)
 
+    def add_boundary_group():
+        b = model.reader.boundary
+        opt.add_param_group({'params': list(b.parameters()), 'weight_decay': 0.0, 'lr_mult': args.boundary_lr_mult})
+        print(f'learned image boundary: {b.open.shape[0]} + {b.close.shape[0]} vectors', flush=True)
+
     step, ck = 0, None
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
@@ -353,10 +384,13 @@ def main(argv=None):
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
         had_prefix = 'prefix' in ck['reader']
+        had_boundary = 'boundary.open' in ck['reader']
         if had_lora:
             add_lora_group()
         if had_prefix:
             add_prefix_group()
+        if had_boundary:
+            add_boundary_group()
         opt.load_state_dict(ck['opt'])
         if args.prefix and not had_prefix:
             model.enable_prefix(args.prefix)
@@ -368,6 +402,10 @@ def main(argv=None):
         if model.reader.lora is not None and not had_lora:
             assert not had_prefix, 'a new LoRA group after an existing prefix group would break the group order'
             add_lora_group()
+        if args.boundary and not had_boundary:   # new on resume: from the delimiter tokens' embeddings
+            model.enable_boundary()
+            add_boundary_group()
+        order_groups(opt, model.reader)
         step = ck['step']
         print(f'resumed from step {step}', flush=True)
     else:
@@ -381,6 +419,10 @@ def main(argv=None):
             model.enable_prefix(args.prefix)
         if model.reader.prefix is not None:
             add_prefix_group()
+        if args.boundary and model.reader.boundary is None:
+            model.enable_boundary()
+        if model.reader.boundary is not None:
+            add_boundary_group()
     if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
         dp.broadcast_(model.reader.parameters())
 

@@ -5,15 +5,15 @@ features into RWKV input embeddings after reading the question through the froze
 and an optional image-position LoRA; all of it acts at image positions only, so text-only inputs are bit-identical
 to the base model.
 
-- ``modules``: Reader, ImageLoRA
+- ``modules``: Reader, ImageLoRA, ImageBoundary (learned vectors at the image delimiters' positions)
 - ``model``: VisionReaderRWKV (sequence format, reading, loss, stateful generation), ReaderRecipe
 - ``data``: parquet shards, cleaning, weighted mixing, length-aware micro-batches
 - ``train``: the trainer (``python -m rwkvtune.vision.reader.train``)
 - ``parallel`` / ``pipeline``: data parallel and pipeline parallel (--pp, the RWKV's layers over several GPUs) for it
 - ``export``: complete model directories (``python -m rwkvtune.vision.reader.export``), loaded by rwkvserve too
 """
-from .modules import K_CHOICES, ImageLoRA, Reader
+from .modules import K_CHOICES, ImageBoundary, ImageLoRA, Reader
 from .model import ReaderRecipe, VisionReaderRWKV, clean_question, load_reader, multi_k, pick_k, sample_images
 
-__all__ = ["K_CHOICES", "ImageLoRA", "Reader", "ReaderRecipe", "VisionReaderRWKV", "clean_question",
+__all__ = ["K_CHOICES", "ImageBoundary", "ImageLoRA", "Reader", "ReaderRecipe", "VisionReaderRWKV", "clean_question",
            "load_reader", "multi_k", "pick_k", "sample_images"]

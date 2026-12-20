@@ -12,6 +12,14 @@ Image-first format (the image arrives before any question; the reader does not s
   [P] "User:" "\\n<image>" [...] "</image>" "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
 Without an image the sequence is the base model's own chat format, so text-only outputs are bit-identical.
 
+Learned image boundary (2026-12-21; the reader's ``boundary``, the trainer's --boundary): the inputs at the positions
+of "\\n<image>" and "</image>" are trained vectors instead of those tokens' embeddings, one per delimiter token (4 and
+3 with the official tokenizer), the same for every image segment of every layout here (one image, several, image
+first) and for the opener of the second-look pass. They start as the tokens' own embeddings, so every input is at first
+what it was. The sequence, its token ids and every position stay as written here; the delimiter positions are text
+positions as before (the original weights: the image-position LoRA and the state channel cover the image embeddings
+only).
+
 Thinking (2026-12-20; a sample with ``think``, the short reasoning that leads to its answer): the block is left open
 and the reasoning, the closing tag and the answer are all targets:
   ... "\\n\\nAssistant: <think" ">" think "</think>" answer "\\n\\n"
@@ -80,9 +88,13 @@ class ReaderRecipe:
     k_large: int = 1764               # inference K for large images (1344 x 1344 at most): unpooled
     min_pixels: int = 448 * 448
     max_pixels: int = 1344 * 1344     # the tower's pixel budget per image (a pixel count); see pixel_budget
+    boundary: bool = False            # the image delimiters' inputs are the reader's learned boundary vectors
 
     def to_dict(self):
-        return asdict(self)
+        d = asdict(self)
+        if not d['boundary']:   # off is not written: recipes of models without boundary vectors stay as they were
+            del d['boundary']
+        return d
 
     @property
     def largest_image_features(self):
@@ -191,8 +203,9 @@ def reader_state_dict(ck, ema=True):
 
 
 def load_reader(model, path_or_ck, rank=0, ema=True):
-    """Load reader weights from a training checkpoint (path or dict). Enables the prefix and the image-position
-    LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it has none). Returns the dict."""
+    """Load reader weights from a training checkpoint (path or dict). Enables the prefix, the image boundary vectors
+    and the image-position LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it has none).
+    Returns the dict."""
     ck = path_or_ck if isinstance(path_or_ck, dict) else torch.load(
         path_or_ck, map_location=model.device, weights_only=False)
     sd = reader_state_dict(ck, ema)
@@ -200,12 +213,15 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
         raise ValueError('Checkpoints with the experimental vocabulary head are not supported')
     if 'prefix' in sd and model.reader.prefix is None:
         model.reader.enable_prefix(sd['prefix'])
+    if 'boundary.open' in sd and model.reader.boundary is None:
+        model.enable_boundary((sd['boundary.open'], sd['boundary.close']))
     had = 'lora.A_r' in sd
     rank = sd['lora.A_r'].shape[1] if had else rank
     if rank and model.reader.lora is None:
         model.enable_lora(rank)
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix')) for k in missing), (missing[:4], unexpected[:4])
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.')) for k in missing), (
+        missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
 
@@ -227,6 +243,8 @@ class VisionReaderRWKV(nn.Module):
         enc = tokenizer.encode
         self.ids_open, self.ids_close, self.ids_asst = enc(IMG_OPEN), enc(IMG_CLOSE), enc(ASSISTANT)
         self.ids_asst_think = enc(ASSISTANT_THINK)   # the think block left open (a sample with thinking)
+        if self.reader.boundary is not None:   # a reader that came with its boundary vectors (an exported directory)
+            self._check_boundary(self.reader.boundary.open, self.reader.boundary.close)
 
     @property
     def device(self):
@@ -275,6 +293,38 @@ class VisionReaderRWKV(nn.Module):
         nl = self.tok.encode('\n')[0]
         self.reader.enable_prefix(self.embed(torch.full((n,), nl, dtype=torch.long, device=self.device)))
         return self.reader.prefix
+
+    def enable_boundary(self, init=None):
+        """Learned image boundary vectors (``modules.ImageBoundary``), one per token of "\\n<image>" and of
+        "</image>". init None: those tokens' own embeddings, so every input is what it was until they are trained;
+        else (open, close) vectors, e.g. a checkpoint's. The recipe records them."""
+        if init is None:
+            ids = lambda t: torch.tensor(t, dtype=torch.long, device=self.device)   # noqa: E731
+            init = self.embed(ids(self.ids_open)), self.embed(ids(self.ids_close))
+        self._check_boundary(*init)
+        self.reader.enable_boundary(*init)
+        self.recipe.boundary = True
+        return self.reader.boundary
+
+    def _check_boundary(self, opening, closing):
+        """One vector per delimiter token: the sequence keeps every position."""
+        got, want = (opening.shape[0], closing.shape[0]), (len(self.ids_open), len(self.ids_close))
+        if got != want:
+            raise ValueError(f'{got} image boundary vectors (open, close) for delimiters of {want} tokens')
+
+    def put_boundary(self, x, opens, closes):
+        """x [B, T, C] with the learned boundary vectors as the inputs of the image delimiters. opens / closes:
+        (row, first position) of every "\\n<image>" / "</image>" in x; all of them get the same vectors."""
+        b = self.reader.boundary
+        bi, ti, vals = [], [], []
+        for spans, vec in ((opens, b.open), (closes, b.close)):
+            n = vec.shape[0]
+            for i, s in spans:
+                bi += [i] * n
+                ti += range(s, s + n)
+            vals.append(vec.repeat(len(spans), 1))
+        index = torch.tensor(bi, device=x.device), torch.tensor(ti, device=x.device)
+        return x.index_put(index, torch.cat(vals).to(x.dtype))
 
     def enable_lora(self, rank):
         cfg = self.rwkv.config
@@ -355,8 +405,9 @@ class VisionReaderRWKV(nn.Module):
         return self.join_looks(embeds, state, e2, s2)
 
     def second_look_inputs(self, q_ids, embeds):
-        """Input of the second-look pass: (x [B, T, C] = question, image opener and the first look's embeddings
-        (detached), image-position mask [B, T], attention mask [B, T])."""
+        """Input of the second-look pass: (x [B, T, C] = question, image opener (the learned boundary vectors when
+        the reader has them, as in the answer pass) and the first look's embeddings (detached), image-position mask
+        [B, T], attention mask [B, T])."""
         dev = self.device
         seqs = [list(q) + self.ids_open for q in q_ids]
         L = [len(s) + e.shape[0] for s, e in zip(seqs, embeds)]
@@ -369,6 +420,8 @@ class VisionReaderRWKV(nn.Module):
             mask[i, :L[i]] = True
         with torch.no_grad():
             x = self.embed(idx)
+            if self.reader.boundary is not None:
+                x = self.put_boundary(x, [(i, len(q)) for i, q in enumerate(q_ids)], [])
             img = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev)
             for i, (s, e) in enumerate(zip(seqs, embeds)):
                 x[i, len(s):len(s) + e.shape[0]] = e.detach().to(x.dtype)
@@ -395,10 +448,13 @@ class VisionReaderRWKV(nn.Module):
         embeds / state: one entry per image, in order (several per item with
         n_images > 1: one "\\n<image>" ... "</image>" segment each). Returns (x [B, T, C], ImageContext or None,
         per-sample (target_start, target_len), lengths, idx); per-sample target masks in self._tgt_masks and
-        per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16."""
+        per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16.
+        With learned boundary vectors (``enable_boundary``) x has them at the delimiter positions of every segment;
+        idx keeps the delimiter tokens and no position moves."""
         dev = self.device
         C = self.rwkv.config.n_embd
         seqs, img_pos, tgt, masks = [], [], [], []
+        opens, closes = [], []   # (row, first position) of every image delimiter: where the boundary vectors go
         P = 0 if self.reader.prefix is None else self.reader.prefix.shape[0]
         j = 0
         for it in items:
@@ -408,12 +464,15 @@ class VisionReaderRWKV(nn.Module):
             if it['has_image']:
                 for m in range(it.get('n_images', 1)):
                     if m:   # "</image>" of the previous segment ("post" closes the last one)
+                        closes.append((len(seqs), len(ids)))
                         ids += self.ids_close
+                    opens.append((len(seqs), len(ids)))
                     ids += op
                     k = embeds[j].shape[0]
                     pos.append((len(ids), k))
                     ids += [0] * k
                     j += 1
+                closes.append((len(seqs), len(ids)))   # "post" starts with "</image>"
                 ids += post
             else:
                 ids += post
@@ -438,6 +497,8 @@ class VisionReaderRWKV(nn.Module):
                 bi_p = torch.tensor(rows, device=dev).repeat_interleave(P)
                 ti_p = torch.arange(P, device=dev).repeat(len(rows))
                 x = x.index_put((bi_p, ti_p), self.reader.prefix.to(x.dtype).repeat(len(rows), 1))
+        if self.reader.boundary is not None and opens:
+            x = self.put_boundary(x, opens, closes)
         ctx = None
         if any(img_pos):
             bi, ti = [], []

@@ -11,6 +11,7 @@ Interfaces (RWKV-size specific):
   state channel: per selected layer a zero-initialised Linear 1024 -> d_rwkv, added to the residual stream at
   image positions (``ImageContext.inject``);
   prefix: optional learned input vectors placed before the question of image samples;
+  boundary: optional ``ImageBoundary``, learned input vectors at the positions of every image segment's delimiters;
   lora: optional ``ImageLoRA``, low-rank additions to the frozen RWKV used at image positions only.
 Nothing here changes an RWKV parameter, and text-only inputs never touch any of it.
 """
@@ -127,9 +128,14 @@ class Reader(nn.Module):
         # question whenever an image is present. Inputs only, like the image embeddings: no RWKV parameter
         # changes, and nothing is added without an image.
         self.prefix = None
+        self.boundary = None  # optional learned image boundary vectors (ImageBoundary)
 
     def enable_prefix(self, init):
         self.prefix = nn.Parameter(init.detach().clone().float().to(self.layer_mix.device))
+
+    def enable_boundary(self, open_init, close_init):
+        self.boundary = ImageBoundary(open_init, close_init).to(self.layer_mix.device)
+        return self.boundary
 
     def enable_lora(self, n_layer, n_embd, ffn_dim, rank):
         self.lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
@@ -189,6 +195,22 @@ def _pad(seqs):
         out[i, :len(s)] = s
         mask[i, :len(s)] = True
     return out, mask
+
+
+class ImageBoundary(nn.Module):
+    """Learned image boundary vectors (2026-12-21): the inputs at the positions of an image segment's delimiters.
+    `open` [n_open, C] stands where the embeddings of the opening delimiter's tokens ("\\n<image>") stood, `close`
+    [n_close, C] where those of the closing one ("</image>") stood: one vector per delimiter token, so no position
+    moves, and the same vectors for every image segment. What other models get from trained vision_start /
+    vision_end tokens; here the vocabulary is frozen, so the vectors live with the reader. They start as the
+    delimiter tokens' own embeddings (``VisionReaderRWKV.enable_boundary``): enabling them changes no input at first.
+    Inputs only, like the prefix: no RWKV parameter changes; the positions stay text positions (the original weights,
+    no image-position LoRA, no state-channel vectors); and without an image there is no delimiter."""
+
+    def __init__(self, open_init, close_init):
+        super().__init__()
+        self.open = nn.Parameter(open_init.detach().clone().float())
+        self.close = nn.Parameter(close_init.detach().clone().float())
 
 
 class ImageLoRA(torch.nn.Module):

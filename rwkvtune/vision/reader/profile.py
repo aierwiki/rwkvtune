@@ -176,12 +176,13 @@ _MISSING = object()
 
 # ------------------------------------------------------------------------------------------------ the trainer's step
 def make_optimizer(model, args, fused=True):
-    """The trainer's optimizer groups (reader weights with decay, vectors without, then LoRA, then prefix).
+    """The trainer's optimizer groups (reader weights with decay, vectors without, then LoRA, prefix, image boundary).
 
-    train.py builds the first two groups before the prefix and the LoRA exist, so neither is in them (nor in the
-    clipped ``params``); here they may already be enabled (--init, --prefix), hence the explicit exclusion."""
+    train.py builds the first two groups before the prefix, the boundary vectors and the LoRA exist, so none of them
+    is in those (nor in the clipped ``params``); here they may already be enabled (--init, --prefix, --boundary),
+    hence the explicit exclusion."""
     params = [p for n, p in model.reader.named_parameters()
-              if p.requires_grad and not n.startswith('lora.') and n != 'prefix']
+              if p.requires_grad and not n.startswith(('lora.', 'boundary.')) and n != 'prefix']
     decay = [p for p in params if p.ndim >= 2]
     no_decay = [p for p in params if p.ndim < 2]
     opt = torch.optim.AdamW([{'params': decay, 'weight_decay': args.wd}, {'params': no_decay, 'weight_decay': 0.0}],
@@ -191,6 +192,9 @@ def make_optimizer(model, args, fused=True):
                              'lr_mult': args.lora_lr_mult})
     if model.reader.prefix is not None:
         opt.add_param_group({'params': [model.reader.prefix], 'weight_decay': 0.0, 'lr_mult': args.prefix_lr_mult})
+    if model.reader.boundary is not None:
+        opt.add_param_group({'params': list(model.reader.boundary.parameters()), 'weight_decay': 0.0,
+                             'lr_mult': args.boundary_lr_mult})
     return opt, params
 
 
@@ -465,6 +469,8 @@ def parse_args(argv=None):
     ap.add_argument('--lora-lr-mult', type=float, default=1.0)
     ap.add_argument('--prefix', type=int, default=0)
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
+    ap.add_argument('--boundary', action='store_true')
+    ap.add_argument('--boundary-lr-mult', type=float, default=1.0)
     ap.add_argument('--blind-frac', type=float, default=0.0)
     ap.add_argument('--mc-shuffle', type=float, default=0.5)
     ap.add_argument('--dense-k', default='')
@@ -547,6 +553,8 @@ def main(argv=None):
         model.enable_lora(args.lora_rank)
     if args.prefix and model.reader.prefix is None:
         model.enable_prefix(args.prefix)
+    if args.boundary and model.reader.boundary is None:
+        model.enable_boundary()
     opt, params = make_optimizer(model, args)
     model.reader.train()
     files = expand_mix(args.data, log=lambda m: print(m, flush=True))
@@ -565,6 +573,7 @@ def main(argv=None):
           f'RWKV {cfg.n_layer}x{cfg.n_embd} | reader {reader_m:.1f}M | '
           f'lora {model.reader.lora.rank if model.reader.lora is not None else 0} | '
           f'prefix {0 if model.reader.prefix is None else model.reader.prefix.shape[0]} | '
+          f'boundary {"on" if model.reader.boundary is not None else "off"} | '
           f'recipe {recipe.to_dict()} | built in {time.time() - t0:.0f}s', flush=True)
     print(f'step = {args.batch} samples, micro-batches under {args.token_budget} tokens, '
           f'grad_ckpt={"auto" if args.grad_ckpt else "off"}, state={"off" if args.no_state else "on"}; '

@@ -2,7 +2,8 @@
 
 Layout (config.json "model_type": "rwkv7_vision_reader"):
   config.json            format version, recipe (input format), reader shape, relative paths below
-  reader.safetensors     reader weights (moving average by default), incl. prefix and image-position LoRA
+  reader.safetensors     reader weights (moving average by default), incl. prefix, image boundary vectors and
+                         image-position LoRA
   text_model/model.pth   the frozen official RWKV-7 weights (copied, or the path to them with --link)
   vision_tower/          tower.safetensors (Qwen3.5 visual weights) + config.json + preprocessor_config.json
 
@@ -24,14 +25,19 @@ FORMAT_VERSION = 1
 
 
 def reader_config(sd, n_layer, d_rwkv, d_vis):
-    """Shape of a reader state dict (what Reader / ImageLoRA / prefix must be built with)."""
+    """Shape of a reader state dict (what Reader / ImageLoRA / ImageBoundary / prefix must be built with).
+    'boundary': [opening, closing] image boundary vectors, present only when the reader has them (a reader without
+    them is described exactly as before they existed)."""
     heads = sorted(int(k.split('.')[1]) for k in sd if k.startswith('state_heads.') and k.endswith('.weight'))
-    return {'rwkv_layers': n_layer, 'd_rwkv': d_rwkv, 'd_vis': d_vis, 'd': sd['vis_in.1.weight'].shape[0],
-            'n_refine': 1 + max(int(k.split('.')[1]) for k in sd if k.startswith('refine.')),
-            'n_state_heads': len(heads),
-            'prefix': int(sd['prefix'].shape[0]) if 'prefix' in sd else 0,
-            'lora_rank': int(sd['lora.A_r'].shape[1]) if 'lora.A_r' in sd else 0,
-            'ffn_dim': int(sd['lora.A_fv'].shape[2]) if 'lora.A_fv' in sd else 0}
+    cfg = {'rwkv_layers': n_layer, 'd_rwkv': d_rwkv, 'd_vis': d_vis, 'd': sd['vis_in.1.weight'].shape[0],
+           'n_refine': 1 + max(int(k.split('.')[1]) for k in sd if k.startswith('refine.')),
+           'n_state_heads': len(heads),
+           'prefix': int(sd['prefix'].shape[0]) if 'prefix' in sd else 0,
+           'lora_rank': int(sd['lora.A_r'].shape[1]) if 'lora.A_r' in sd else 0,
+           'ffn_dim': int(sd['lora.A_fv'].shape[2]) if 'lora.A_fv' in sd else 0}
+    if 'boundary.open' in sd:
+        cfg['boundary'] = [int(sd['boundary.open'].shape[0]), int(sd['boundary.close'].shape[0])]
+    return cfg
 
 
 def build_reader(cfg, state_layers):
@@ -39,6 +45,8 @@ def build_reader(cfg, state_layers):
                     state_layers=tuple(state_layers))
     if cfg['prefix']:
         reader.enable_prefix(torch.zeros(cfg['prefix'], cfg['d_rwkv']))
+    if cfg.get('boundary'):
+        reader.enable_boundary(*(torch.zeros(n, cfg['d_rwkv']) for n in cfg['boundary']))
     if cfg['lora_rank']:
         reader.enable_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['lora_rank'])
     return reader
@@ -53,6 +61,7 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
     if any(k.startswith('vocab.') for k in sd):
         raise ValueError('Checkpoints with the experimental vocabulary head are not supported')
     recipe = ReaderRecipe(**ck['recipe']) if 'recipe' in ck else ReaderRecipe(two_look_k=ck['args'].get('two_look', 0))
+    recipe.boundary = 'boundary.open' in sd   # the recipe says what the exported weights hold
     base = torch.load(rwkv_path, map_location='cpu', weights_only=True)
     n_layer = 1 + max(int(k.split('.')[1]) for k in base if k.startswith('blocks.'))
     d_rwkv = base['emb.weight'].shape[1]
@@ -113,7 +122,11 @@ def load_reader_parts(path, device='cpu'):
     cfg = read_config(path)
     reader = build_reader(cfg['reader_config'], cfg['state_layers'])
     reader.load_state_dict(load_file(resolve(path, cfg['reader'])), strict=True)
-    return (cfg, reader.to(device).eval().requires_grad_(False), ReaderRecipe(**cfg['recipe']),
+    recipe = ReaderRecipe(**cfg['recipe'])
+    if recipe.boundary != (reader.boundary is not None):   # the inputs follow the weights: no silent mismatch
+        raise ValueError(f'{path}: the recipe says boundary={recipe.boundary}, but the reader weights '
+                         f'{"have" if reader.boundary is not None else "have no"} image boundary vectors')
+    return (cfg, reader.to(device).eval().requires_grad_(False), recipe,
             resolve(path, cfg['text_model']), resolve(path, cfg['vision_tower']))
 
 
