@@ -29,6 +29,20 @@ moving average, log, checkpoints: the same layout, so runs resume across one GPU
 the other stages hold layers only. --pp-split picks the layers per stage (default: balanced memory), --pp-inflight the
 micro-batches in flight (default 2 x N; 1 = one at a time). With N x R processes, R pipelines run data parallel.
 --pp 1 (the default) is the one-GPU trainer, unchanged.
+
+Resolution (2026-12-20): --max-pixels sets the tower's pixel budget per image, the recipe's max_pixels (default 1344 x
+1344 = 1806336). It is a PIXEL COUNT, like the recipe field and vrwkv's VRWKV_MAX_PIXELS, also accepted as a product:
+``--max-pixels 3211264`` = ``--max-pixels 1792x1792``. An image then has up to max_pixels / 1024 features (1792 x 1792:
+3136 instead of 1764) and the recipe's k_large follows, so large images stay unpooled at inference. The checkpoint's
+recipe carries both; --resume without the option keeps the checkpoint's budget, with it the option wins (a note is
+printed); the exported directory and rwkvserve read the budget from the recipe. --init does not take it over from
+the initial weights' run. The stored images must be large enough to matter (vrwkv/convert_fv2.py area=1792); the
+token budget still caps micro-batches, an image above it alone is a micro-batch of one.
+Memory (an estimate, not measured on a GPU yet): the RWKV passes follow the padded tokens as before, so --token-budget
+and --grad-ckpt-tokens bound them as before; the tower and the reader take more per image (patches x 1.78, the
+reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --grad-ckpt-tokens auto rule was measured
+at the default budget. On a card that ran close to full, lower --grad-ckpt-tokens (an unpooled 3136-feature page is
+about 3400 tokens: below it, such a page is recomputed instead of kept) and read mem_gb in the first steps.
 """
 import argparse
 import glob
@@ -42,7 +56,7 @@ import time
 import torch
 
 from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, prefetcher, with_grids
-from .model import ReaderRecipe, VisionReaderRWKV, load_reader
+from .model import ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
 
@@ -137,6 +151,35 @@ def accumulate(model, feed, args, samples=None):
     return total_t, tok, seq
 
 
+def pixel_count(value):
+    """--max-pixels: a pixel count ("3211264"), or the same as a product ("1792x1792", "1792*1792")."""
+    parts = str(value).lower().replace('*', 'x').split('x')
+    try:
+        sides = [int(p) for p in parts]
+    except ValueError:
+        sides = []
+    n = math.prod(sides) if sides else 0
+    if len(sides) not in (1, 2) or n < ReaderRecipe.min_pixels:
+        raise argparse.ArgumentTypeError(
+            f'{value!r}: a pixel count is expected, e.g. 3211264 or 1792x1792 (not a side length), at least the '
+            f'tower\'s minimum of {ReaderRecipe.min_pixels} (448 x 448)')
+    return n
+
+
+def keep_checkpoint_pixels(recipe, ck_recipe, tower=None):
+    """--resume without --max-pixels: the run keeps the pixel budget its checkpoint was trained with (max_pixels and
+    the k_large that goes with it), instead of falling back to the default. Updates the recipe and the tower's
+    processor in place. Returns whether anything changed (a checkpoint at this recipe's budget: nothing)."""
+    mp = (ck_recipe or {}).get('max_pixels', recipe.max_pixels)
+    if mp == recipe.max_pixels:
+        return False
+    recipe.max_pixels = mp
+    recipe.k_large = ck_recipe.get('k_large', recipe.largest_image_features)
+    if tower is not None:
+        tower.set_pixels(recipe.min_pixels, recipe.max_pixels)
+    return True
+
+
 def lr_at(step, total, peak, warmup):
     """Linear warm-up, then cosine to 10% of the peak at `total`."""
     if step < warmup:
@@ -217,6 +260,10 @@ def parse_args(argv=None):
     ap.add_argument('--multi-k-cap', type=int, default=0,
                     help='multi-image samples: 0 = one K budget shared by the images (at most one large image\'s); N > 0 = '
                          'every image its own draw, at most N tokens (2026-12-19)')
+    ap.add_argument('--max-pixels', type=pixel_count, default=None,
+                    help='the tower\'s pixel budget per image, a pixel count as the recipe\'s max_pixels and '
+                         'VRWKV_MAX_PIXELS, or a product: 3211264 = 1792x1792 (up to 3136 features per image). Default: '
+                         '1344x1344 = 1806336 (1764 features), or with --resume the checkpoint\'s')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -262,7 +309,7 @@ def main(argv=None):
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
-                          lora_skip_second=bool(args.lora_skip_second))
+                          lora_skip_second=bool(args.lora_skip_second), **pixel_budget(args.max_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
     else:
@@ -293,6 +340,8 @@ def main(argv=None):
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
         ck = load_reader(model, last, rank=args.lora_rank, ema=False)
+        if args.max_pixels is None and keep_checkpoint_pixels(recipe, ck.get('recipe'), model.tower):
+            print(f'pixel budget of the checkpoint kept: max_pixels {recipe.max_pixels}', flush=True)
         if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
@@ -334,8 +383,12 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars)
+    if recipe.max_pixels != ReaderRecipe.max_pixels:
+        print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '
+              f'{recipe.largest_image_features} features; inference K of large images {recipe.k_large}', flush=True)
     feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
-                      dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap)
+                      dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap,
+                      largest=recipe.largest_image_features)
     if torch.cuda.is_available() and not args.no_tower_overlap:
         feed = TowerAhead(feed, model)
     print('vision tower: ' + ('one micro-batch ahead on a side stream' if isinstance(feed, TowerAhead) else 'in line'),

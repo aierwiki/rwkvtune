@@ -442,6 +442,7 @@ def ab_fused(model, opt, params, raw, args, watchdog):
 
 # ------------------------------------------------------------------------------------------------ main
 def parse_args(argv=None):
+    from .train import pixel_count
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--rwkv', required=True, help='official RWKV-7 .pth (or an rwkvtune model directory)')
     ap.add_argument('--qwen', required=True, help='Qwen3.5-0.8B directory (the vision tower is taken from it)')
@@ -468,6 +469,8 @@ def parse_args(argv=None):
     ap.add_argument('--mc-shuffle', type=float, default=0.5)
     ap.add_argument('--dense-k', default='')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
+    ap.add_argument('--max-pixels', type=pixel_count, default=None,
+                    help='the tower\'s pixel budget per image, as the trainer\'s option (a pixel count or 1792x1792)')
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--seed', type=int, default=0)
     # profiling
@@ -517,7 +520,7 @@ def main(argv=None):
     if args.batch < 1 or args.steps < 1 or args.warmup < 0 or args.settle < 0:
         sys.exit('profile: --batch and --steps must be positive, --warmup and --settle nonnegative')
     from .data import SampleFormat, ShardStream, expand_mix, prefetcher
-    from .model import ReaderRecipe, load_reader
+    from .model import ReaderRecipe, load_reader, pixel_budget
     from .train import build, resolve_grad_ckpt_tokens
 
     watchdog = Watchdog(args.timeout)
@@ -526,7 +529,7 @@ def main(argv=None):
     t0 = time.time()
     watchdog.arm('model build')
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
-                          lora_skip_second=bool(args.lora_skip_second))
+                          lora_skip_second=bool(args.lora_skip_second), **pixel_budget(args.max_pixels))
     model = build(args.rwkv, args.qwen, recipe)
     thresholds = {}   # tokens -> how it was chosen (a value given twice, or auto = a given one, runs once)
     for v in args.grad_ckpt_tokens.split(','):
@@ -552,7 +555,8 @@ def main(argv=None):
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars)
     raw = prefetcher(iter(ShardStream(files, seed=args.seed)), model.tower, fmt, args.token_budget,
                      workers=args.workers, extra_k=args.two_look,
-                     dense_re=re.compile(args.dense_k) if args.dense_k else None)
+                     dense_re=re.compile(args.dense_k) if args.dense_k else None,
+                     largest=recipe.largest_image_features)
     cfg = model.rwkv.config
     reader_m = sum(p.numel() for p in model.reader.parameters()) / 1e6
     total_gb = torch.cuda.get_device_properties(model.device).total_memory / 2**30

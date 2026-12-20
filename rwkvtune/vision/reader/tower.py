@@ -2,8 +2,9 @@
 (Ported from the vision RWKV project, ``vrwkv/tower.py``.)
 
 Resolution rule (same for training and inference, decided by the image only):
-Qwen pixel budget [448^2, 1344^2]; images inside keep their size (rounded to 32 px).
-Output per image: merged feature grid [h, w, 1024], one feature per 32x32 pixels.
+Qwen pixel budget [min_pixels, max_pixels], by default [448^2, 1344^2] (the reader recipe's values; the trainer's
+--max-pixels raises the upper one); images inside keep their size (rounded to 32 px), larger ones are scaled down to
+fit. Output per image: merged feature grid [h, w, 1024], one feature per 32x32 pixels (at most max_pixels / 1024).
 """
 import glob
 import os
@@ -34,10 +35,15 @@ class Tower(nn.Module):
         missing, unexpected = self.model.load_state_dict(sd, strict=False)
         assert not missing and not unexpected, (missing[:4], unexpected[:4])
         self.model.requires_grad_(False).eval()
-        self.min_pixels, self.max_pixels = min_pixels, max_pixels
         self.merge = cfg.vision_config.spatial_merge_size
         self.out_dim = cfg.vision_config.out_hidden_size
         self.proc = AutoImageProcessor.from_pretrained(qwen_dir)
+        self.set_pixels(min_pixels, max_pixels)
+
+    def set_pixels(self, min_pixels, max_pixels):
+        """The pixel budget per image (pixel counts) of everything prepared from now on: the processor's resize
+        range. Called by __init__, and by the trainer when a resumed checkpoint carries another max_pixels."""
+        self.min_pixels, self.max_pixels = min_pixels, max_pixels
         self.proc.size = {'shortest_edge': min_pixels, 'longest_edge': max_pixels}
         if hasattr(self.proc, 'min_pixels'):
             self.proc.min_pixels, self.proc.max_pixels = min_pixels, max_pixels

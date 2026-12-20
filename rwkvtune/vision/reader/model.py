@@ -20,8 +20,15 @@ The prefix comes once; every image is read on its own with the same question (no
 image-position LoRA covers each image's first look (``lora_skip_second``); state-channel vectors are added at all
 positions of every image. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
 training ``multi_k``: one draw of the single-image rule for the images' total feature count (capped at one largest
-image, 1764 features), split evenly, at least 64 per image (or the image's own feature count), so a sample's image
-tokens stay in the single-image range (each image's K2 second-look tokens come on top, as at inference).
+image: ``largest_image_features`` of the recipe's max_pixels, 1764 at the default 1344 x 1344), split evenly, at least
+64 per image (or the image's own feature count), so a sample's image tokens stay in the single-image range (each
+image's K2 second-look tokens come on top, as at inference).
+
+Resolution: the tower reads an image at its own size inside the recipe's pixel budget [min_pixels, max_pixels], one
+feature per 32 x 32 pixels, so one image has at most max_pixels / 1024 features (1344 x 1344: 1764; 1792 x 1792: 3136).
+Everything that counts image tokens follows the image's actual feature grid; the two places that need the largest
+possible count take it from the recipe (``multi_k``'s shared budget, and ``k_large``, which ``pixel_budget`` sets with
+max_pixels so that large images stay unpooled at inference).
 
 Passes per batch:
   1. RWKV reads "User: {q}" (no grad); every layer's output goes to the reader's question interface.
@@ -61,10 +68,15 @@ class ReaderRecipe:
     k_small: int = 400                # inference K for small images (<= 400 tower features): unpooled
     k_large: int = 1764               # inference K for large images (1344 x 1344 at most): unpooled
     min_pixels: int = 448 * 448
-    max_pixels: int = 1344 * 1344
+    max_pixels: int = 1344 * 1344     # the tower's pixel budget per image (a pixel count); see pixel_budget
 
     def to_dict(self):
         return asdict(self)
+
+    @property
+    def largest_image_features(self):
+        """Most tower features one image can have under this recipe's max_pixels."""
+        return largest_image_features(self.max_pixels)
 
 
 def clean_question(q):
@@ -88,6 +100,23 @@ def pick_k(n_features, rng=random, train=True, k_small=144, k_large=576, dense=F
 
 LARGEST_IMAGE_FEATURES = 1764   # one image at the default max_pixels (1344 x 1344), one feature per 32 x 32 pixels
 MULTI_K_MIN = 64                # training K floor per image of a multi-image sample
+FEATURE_PIXELS = 32 * 32        # pixels of one tower feature (Qwen3.5: patch 16, 2 x 2 merge)
+
+
+def largest_image_features(max_pixels):
+    """Most features the tower gives one image under the pixel budget max_pixels (``ReaderRecipe.max_pixels``): the
+    processor fits the image, sides in multiples of 32, into max_pixels, and there is one feature per 32 x 32 pixels.
+    1344 x 1344 -> 1764 (LARGEST_IMAGE_FEATURES), 1792 x 1792 -> 3136."""
+    return int(max_pixels) // FEATURE_PIXELS
+
+
+def pixel_budget(max_pixels=None):
+    """The ReaderRecipe fields of a tower pixel budget (the trainer's --max-pixels, a pixel count): max_pixels, and
+    k_large = all features of the largest image, so large images are still read unpooled at inference (the meaning
+    of the default 1764 at 1344 x 1344). None: {} (the recipe's defaults)."""
+    if max_pixels is None:
+        return {}
+    return {'max_pixels': int(max_pixels), 'k_large': largest_image_features(max_pixels)}
 
 
 def split_k(budget, n_features):
@@ -97,19 +126,20 @@ def split_k(budget, n_features):
     return [min(per, n) for n in n_features]
 
 
-def multi_k(n_features, rng=random, dense=False, per_image_cap=0):
+def multi_k(n_features, rng=random, dense=False, per_image_cap=0, largest=LARGEST_IMAGE_FEATURES):
     """Training K of each image of a multi-image sample (list of feature counts).
 
     per_image_cap 0 (the default): one ``pick_k`` draw for the images' total feature count, capped at one largest
-    image, then ``split_k``. The sample's first-look tokens stay in the range of a single image's (64 to 1764), with
-    a floor of 64 per image.
+    image, then ``split_k``. The sample's first-look tokens stay in the range of a single image's (64 to `largest`),
+    with a floor of 64 per image. largest: the features of one largest image, ``largest_image_features`` of the
+    recipe's max_pixels (default: 1764, the default 1344 x 1344 budget).
     per_image_cap > 0 (2026-12-19): every image its own ``pick_k`` draw, as a single image of that size, capped at
     per_image_cap. With the shared budget a 4-image sample saw at most 441 tokens per image, and the multi-image
     probe showed the cross-image tasks need resolution (144 -> 441 tokens per image: diff_code 11 -> 28 %) but
     gain nothing above 441 at inference (49.2 % at 400 / 1764): the reader never learned to use more."""
     if per_image_cap > 0:
         return [min(pick_k(n, rng, dense=dense), per_image_cap, n) for n in n_features]
-    return split_k(pick_k(min(sum(n_features), LARGEST_IMAGE_FEATURES), rng, dense=dense), n_features)
+    return split_k(pick_k(min(sum(n_features), largest), rng, dense=dense), n_features)
 
 
 def sample_images(b):
@@ -193,6 +223,11 @@ class VisionReaderRWKV(nn.Module):
     @property
     def two_look_k(self):
         return self.recipe.two_look_k
+
+    @property
+    def largest_image_features(self):
+        """Most tower features one image can have under the recipe's max_pixels (1764 at the default)."""
+        return self.recipe.largest_image_features
 
     def inference_k(self, n_features):
         """K asked of the first look at inference: the recipe's fixed K per size class (as rwkvserve serves it)."""
@@ -437,7 +472,7 @@ class VisionReaderRWKV(nn.Module):
             elif k:
                 Ks += split_k(k, feats)
             elif train:
-                Ks += multi_k(feats)
+                Ks += multi_k(feats, largest=self.largest_image_features)
             else:
                 Ks += [self.inference_k(f) for f in feats]
         return Ks

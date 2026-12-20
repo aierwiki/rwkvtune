@@ -21,7 +21,7 @@ import time
 import torch
 from PIL import Image
 
-from .model import multi_k, pick_k
+from .model import LARGEST_IMAGE_FEATURES, multi_k, pick_k
 
 
 MC_SUFFIX = "\nAnswer with the option's letter from the given choices directly."
@@ -184,13 +184,19 @@ class SampleFormat:
         return item
 
 
-def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0):
+def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0,
+               largest=LARGEST_IMAGE_FEATURES):
     """Length-aware micro-batches.
 
     Worker threads decode each image, run the Qwen preprocessing per sample (all its images) and pick K
     (``pick_k``, or ``multi_k`` per image of a multi-image sample; so the sequence length is known before
     batching). The main thread keeps a pool of samples, sorts it by estimated tokens and cuts
     micro-batches under a token budget (B * max_len), which removes most of the padding and keeps memory steady.
+    A sample above the budget on its own (one unpooled image at a raised max_pixels has up to 3136 + 144 image tokens
+    at 1792 x 1792) is a micro-batch of one.
+    largest: the features of one largest image under the tower's pixel budget (``largest_image_features`` of the
+    recipe's max_pixels), the cap of ``multi_k``'s shared budget; K and the token estimate otherwise come from each
+    image's own grid as the tower prepared it, so they follow the budget by themselves.
     Yields (items, batch, prepared)."""
     q = queue.Queue(maxsize=pool * 2)
     lock = threading.Lock()
@@ -208,7 +214,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
             prep = tower.prepare(ims)
             feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
             item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
-                         else multi_k(feats, dense=dense, per_image_cap=multi_k_cap))   # cap 0: shared budget
+                         else multi_k(feats, dense=dense, per_image_cap=multi_k_cap,   # cap 0: shared budget
+                                      largest=largest))
             item['prep'] = prep
             turns = item.get('turns') or []
             k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
