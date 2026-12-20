@@ -43,6 +43,13 @@ and --grad-ckpt-tokens bound them as before; the tower and the reader take more 
 reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --grad-ckpt-tokens auto rule was measured
 at the default budget. On a card that ran close to full, lower --grad-ckpt-tokens (an unpooled 3136-feature page is
 about 3400 tokens: below it, such a page is recomputed instead of kept) and read mem_gb in the first steps.
+
+Thinking (2026-12-20): a row with a ``think`` column (the short reasoning that leads to its answer; vrwkv/gen_think.py)
+is trained with the think block open: "\\n\\nAssistant: <think" ">" think "</think>" answer "\\n\\n", the thinking, the
+closing tag and the answer all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are trained as before,
+with the closed empty block, so there is no option: mix such shards in with --data
+(".../mix/*.parquet,/data/think/*-think-*.parquet@2"). A thinking adds its tokens (up to about 120) to the row's
+sequence and to its loss (sum over the targets / n ** --len-power).
 """
 import argparse
 import glob

@@ -12,6 +12,16 @@ Image-first format (the image arrives before any question; the reader does not s
   [P] "User:" "\\n<image>" [...] "</image>" "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
 Without an image the sequence is the base model's own chat format, so text-only outputs are bit-identical.
 
+Thinking (2026-12-20; a sample with ``think``, the short reasoning that leads to its answer): the block is left open
+and the reasoning, the closing tag and the answer are all targets:
+  ... "\\n\\nAssistant: <think" ">" think "</think>" answer "\\n\\n"
+(``target_ids``: the forced ">" on its own; the thinking with its closing tag as one string, the base model's own
+tokenization of it; the answer and the stop on their own, the direct format's tokens after its ">"). This is the
+prompt rwkvserve renders for a request with thinking on (``ReaderRunner.render(think=True)``), followed by what the
+model is to write. A sample without ``think`` keeps the closed, empty block: nothing changes for it. In a multi-turn
+sample the thinking belongs to the last answer; the earlier turns stay direct, as a served conversation carries its
+earlier replies without their thinking.
+
 Several images in one user message (a sample with ``images``, e.g. an agent's 2-4 screenshots), exactly as
 rwkvserve's ``ReaderRunner.render`` serves them:
   [P] "User: {q}" ("\\n<image>" [K_i first look][K2 second look] "</image>") x n "\\n{q}" "\\n\\nAssistant: ..."
@@ -54,6 +64,7 @@ CHUNK = 16
 IMG_OPEN, IMG_CLOSE = '\n<image>', '</image>'
 ASSISTANT = '\n\nAssistant: <think></think'
 ASSISTANT_THINK = '\n\nAssistant: <think'
+THINK_CLOSE = '</think>'
 STOP = '\n\n'
 SMALL_IMAGE_FEATURES = 400
 
@@ -215,6 +226,7 @@ class VisionReaderRWKV(nn.Module):
         self.grad_ckpt_tokens = 9000
         enc = tokenizer.encode
         self.ids_open, self.ids_close, self.ids_asst = enc(IMG_OPEN), enc(IMG_CLOSE), enc(ASSISTANT)
+        self.ids_asst_think = enc(ASSISTANT_THINK)   # the think block left open (a sample with thinking)
 
     @property
     def device(self):
@@ -269,25 +281,35 @@ class VisionReaderRWKV(nn.Module):
         return self.reader.enable_lora(cfg.n_layer, cfg.n_embd, self.rwkv.blocks[0].ffn.key.weight.shape[0], rank)
 
     # ---------------------------------------------------------------- sequences
-    def prompt_parts(self, question, has_image, fmt=None):
+    def prompt_parts(self, question, has_image, fmt=None, think=False):
         """(before the image, image opener, after the image) token ids; fmt: None (recipe default), 'qiq',
-        'image_first' or 'plain' (question only before the image)."""
+        'image_first' or 'plain' (question only before the image). think: the assistant marker leaves the think
+        block open ("\\n\\nAssistant: <think") instead of closing it empty."""
         q = self.tok.encode('User: ' + clean_question(question))
+        asst = self.ids_asst_think if think else self.ids_asst
         if not has_image:
-            return q, None, self.ids_asst
+            return q, None, asst
         if fmt is None:
             fmt = 'qiq' if self.recipe.question_after else 'plain'
         if fmt == 'image_first':
             return (self.tok.encode('User:'), self.ids_open,
-                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + self.ids_asst)
+                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + asst)
         if fmt == 'qiq':
             return (q, self.ids_open,
-                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + self.ids_asst)
-        return q, self.ids_open, self.ids_close + self.ids_asst
+                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + asst)
+        return q, self.ids_open, self.ids_close + asst
 
-    def target_ids(self, answer):
+    def target_ids(self, answer, think=None):
+        """Target token ids of an answer: the forced prefix, the answer and the stop. think (a nonempty text; the
+        assistant marker is then the open one): the thinking with its closing tag goes in between, as one string
+        (the base model's own tokenization: "... 27." + "</think>" is ".</" "think" ">"). The answer and the stop
+        are encoded on their own in both cases, so they are the same tokens after the ">" of "</think>" as after
+        the forced ">" of the direct format (an answer like "-5" is not merged into the tag as ">-" "5")."""
         # prefix encoded on its own, exactly as generation forces it
-        return self.tok.encode(self.recipe.answer_prefix) + self.tok.encode(answer + STOP)
+        prefix = self.tok.encode(self.recipe.answer_prefix)
+        if think:
+            prefix = prefix + self.tok.encode(think + THINK_CLOSE)
+        return prefix + self.tok.encode(answer + STOP)
 
     # ---------------------------------------------------------------- reader
     def _question_ids(self, questions):
@@ -369,7 +391,8 @@ class VisionReaderRWKV(nn.Module):
     # ---------------------------------------------------------------- batch assembly
     def assemble(self, items, embeds, state, pad=True):
         """items: dicts with 'question', 'has_image', optional 'n_images' (default 1), 'fmt', 'target' ids,
-        multi-turn 'cont' / 'cont_mask'. embeds / state: one entry per image, in order (several per item with
+        'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask'.
+        embeds / state: one entry per image, in order (several per item with
         n_images > 1: one "\\n<image>" ... "</image>" segment each). Returns (x [B, T, C], ImageContext or None,
         per-sample (target_start, target_len), lengths, idx); per-sample target masks in self._tgt_masks and
         per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16."""
@@ -379,7 +402,7 @@ class VisionReaderRWKV(nn.Module):
         P = 0 if self.reader.prefix is None else self.reader.prefix.shape[0]
         j = 0
         for it in items:
-            pre, op, post = self.prompt_parts(it['question'], it['has_image'], it.get('fmt'))
+            pre, op, post = self.prompt_parts(it['question'], it['has_image'], it.get('fmt'), bool(it.get('think')))
             ids = ([0] * P if it['has_image'] else []) + list(pre)
             pos = []
             if it['has_image']:
@@ -494,23 +517,35 @@ class VisionReaderRWKV(nn.Module):
 
     def loss_items(self, batch):
         """``assemble`` items of a training batch: question, image count, answer target ids, format, and the later
-        turns of multi-turn samples (text positions only; only their assistant tokens count)."""
-        items = [{'question': b['question'], 'has_image': bool(sample_images(b)), 'n_images': len(sample_images(b)),
-                  'target': self.target_ids(b['answer']), 'fmt': b.get('fmt')} for b in batch]
-        for it, b in zip(items, batch):   # multi-turn: later turns follow the first answer, text positions only
-            if b.get('turns'):
+        turns of multi-turn samples (text positions only; only their assistant tokens count).
+        A sample with 'think' (the reasoning that leads to its answer): the think block of its last answer is left
+        open and the target is the thinking, the closing tag, the answer and the stop, all counted (``target_ids``);
+        the earlier answers of a multi-turn sample stay direct."""
+        items = []
+        for b in batch:
+            turns = b.get('turns') or []
+            think = b.get('think') or None
+            first = None if turns else think   # the thinking belongs to the sample's last answer
+            it = {'question': b['question'], 'has_image': bool(sample_images(b)), 'n_images': len(sample_images(b)),
+                  'target': self.target_ids(b['answer'], first), 'fmt': b.get('fmt')}
+            if first:
+                it['think'] = True
+            if turns:   # multi-turn: later turns follow the first answer, text positions only
                 cont, cmask = [], []
-                for q2, a2 in b['turns']:
-                    u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst)
-                    a = self.target_ids(a2)
+                for n, (q2, a2) in enumerate(turns):
+                    th = think if n == len(turns) - 1 else None
+                    u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst_think if th
+                                                                             else self.ids_asst)
+                    a = self.target_ids(a2, th)
                     cont += u + a
                     cmask += [0] * len(u) + [1] * len(a)
                 it['cont'], it['cont_mask'] = cont, cmask
+            items.append(it)
         return items
 
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns}.
+        message), answer, optional K, fmt, turns, think (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power; mean over the batch."""
         imgs = [b for b in batch if sample_images(b)]
@@ -533,8 +568,9 @@ class VisionReaderRWKV(nn.Module):
     @torch.no_grad()
     def prefill(self, item, embeds=None, state=None):
         """Stateful prefill of one sample (no right padding). item: {'question', 'has_image', optional 'n_images',
-        'fmt', 'target' (forced tokens, e.g. the answer prefix)}. embeds: one image's [K (+K2), C], or a list of
-        them (one per image); state: per state layer one image's vectors, or a list of them per image.
+        'fmt', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer prefix)}.
+        embeds: one image's [K (+K2), C], or a list of them (one per image); state: per state layer one image's
+        vectors, or a list of them per image.
         Returns (logits of the last position [V], RWKV state)."""
         several = isinstance(embeds, (list, tuple))
         if several:
@@ -560,25 +596,20 @@ class VisionReaderRWKV(nn.Module):
                 embeds, state = self.read_samples(imgs, grids, train=False)
             if not use_state:
                 state = None
-        asst = self.ids_asst
-        if think:   # leave the think block open: the frozen RWKV reasons in text first
-            self.ids_asst = self.tok.encode(ASSISTANT_THINK)
-        try:
-            forced = self.tok.encode(self.recipe.answer_prefix)   # '>' closes '<think></think' (or '<think')
-            logits, states, j = [], [], 0
-            for b in batch:
-                n = len(sample_images(b))
-                has = n > 0
-                e = None if not has else embeds[j] if n == 1 else embeds[j:j + n]
-                st = None if (not has or state is None) else \
-                    [layer[j] if n == 1 else layer[j:j + n] for layer in state]
-                lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'),
-                                      'target': forced}, e, st)
-                j += n
-                logits.append(lg)
-                states.append(s)
-        finally:
-            self.ids_asst = asst
+        forced = self.tok.encode(self.recipe.answer_prefix)   # '>' closes '<think></think' (or '<think')
+        logits, states, j = [], [], 0
+        for b in batch:
+            n = len(sample_images(b))
+            has = n > 0
+            e = None if not has else embeds[j] if n == 1 else embeds[j:j + n]
+            st = None if (not has or state is None) else \
+                [layer[j] if n == 1 else layer[j:j + n] for layer in state]
+            # think: leave the think block open: the frozen RWKV reasons in text first
+            lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'),
+                                  'think': think, 'target': forced}, e, st)
+            j += n
+            logits.append(lg)
+            states.append(s)
         return self._decode(logits, states, think_new if think else max_new, think)
 
     def _decode(self, logits, states, max_new, think):

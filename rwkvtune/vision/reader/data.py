@@ -6,6 +6,10 @@ kind ('mc' | 'short' | 'long'), optional turns (JSON list of [question, answer] 
 Several images in one user message (agent screenshots, ``vrwkv/gen_multi.py``): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
+Thinking (2026-12-20, ``vrwkv/gen_think.py``): optional column think (str; empty or null: none), the short reasoning
+that leads to the row's answer (of its last answer when it has turns). Such a row is trained with the think block
+open: thinking, closing tag and answer are all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are
+trained as before, with the closed empty block.
 """
 import contextlib
 import glob
@@ -168,8 +172,9 @@ class SampleFormat:
             return None
         im = ims[0]
         q, a = reclean(r['question']), r['answer'][:self.max_answer_chars]
+        think = (r.get('think') or '').strip()[:self.max_answer_chars]
         if r.get('kind') == 'mc':
-            if rng.random() < self.mc_shuffle:
+            if not think and rng.random() < self.mc_shuffle:   # a thinking text names the options as they stand
                 q, a = shuffle_options(q, a)
             if rng.random() < 0.3:
                 q = inline_options(q)
@@ -179,6 +184,8 @@ class SampleFormat:
             item['images'] = ims
         if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
             item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
+        if think:   # the reasoning before the (last) answer: trained with the think block open
+            item['think'] = think
         if self.blind_frac and rng.random() < self.blind_frac:
             item['fmt'] = 'image_first'   # the image arrives before the question; the reader does not see it
         return item
@@ -220,7 +227,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
             turns = item.get('turns') or []
             k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
             item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
-                           + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns))
+                           + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
+                           + len(item.get('think', '')) // 3)
             q.put(item)
     for _ in range(workers):
         threading.Thread(target=work, daemon=True).start()
