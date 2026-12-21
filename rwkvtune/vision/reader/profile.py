@@ -473,6 +473,7 @@ def parse_args(argv=None):
     ap.add_argument('--boundary-lr-mult', type=float, default=1.0)
     ap.add_argument('--blind-frac', type=float, default=0.0)
     ap.add_argument('--reread-frac', type=float, default=0.0)
+    ap.add_argument('--reread-strip', type=int, default=0)
     ap.add_argument('--mc-shuffle', type=float, default=0.5)
     ap.add_argument('--dense-k', default='')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
@@ -536,7 +537,8 @@ def main(argv=None):
     t0 = time.time()
     watchdog.arm('model build')
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
-                          lora_skip_second=bool(args.lora_skip_second), **pixel_budget(args.max_pixels))
+                          lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip,
+                          **pixel_budget(args.max_pixels))
     model = build(args.rwkv, args.qwen, recipe)
     thresholds = {}   # tokens -> how it was chosen (a value given twice, or auto = a given one, runs once)
     for v in args.grad_ckpt_tokens.split(','):

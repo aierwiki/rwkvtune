@@ -39,6 +39,19 @@ def look_tokens(K, h, w):
     return gh * gw
 
 
+def strip_order(gh, gw, W, device=None):
+    """Reading order of a gh x gw token grid in vertical strips of W columns: strips left to right, in a strip the rows
+    top to bottom, in a row left to right; the last strip has the columns that are left. Returns the row-major indices
+    in that order [gh * gw], or None where it is the row-major order itself (W 0 = off, or one strip: W >= gw).
+    W = 1 reads column by column."""
+    if W < 0:
+        raise ValueError(f'a strip of {W} columns')
+    if not W or W >= gw:
+        return None
+    cells = torch.arange(gh * gw, device=device).view(gh, gw)
+    return torch.cat([cells[:, c:c + W].reshape(-1) for c in range(0, gw, W)])
+
+
 def sincos_2d(gh, gw, dim, device):
     """Fixed 2D position code on normalised cell centres, so pooled and full grids align."""
     ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh

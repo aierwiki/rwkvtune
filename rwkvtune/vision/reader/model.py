@@ -19,6 +19,13 @@ The tower runs once per image, the reader twice (blind, then with q), both readi
 inference reads both with the recipe's K); every image segment is a segment as in the other formats (boundary vectors,
 LoRA on its first look, state-channel vectors at all its positions). Several images: every image blind, "\\n{q}", every
 image with q, "\\n{q}" (``read_args`` lists the readings, ``assemble`` lays them out in that order).
+Strip order (2026-12-22; the recipe's ``reread_strip`` W, the trainer's --reread-strip): RWKV reads an image row by row,
+so the cells of one column (a table's, a chart's axis) are a whole row of tokens apart. With W > 0 the second reading
+of the re-read format is laid out in vertical strips of W columns instead (``modules.strip_order``: strips left to
+right, each row by row; W = 1: column by column), so the two readings of an image give both neighbourhoods. Only the
+order changes: the reader's passes are the same and every first-look embedding moves together with its state-channel
+vectors (``strip_readings``). The second look of that reading, a coarse overview at the end of its segment, stays row by
+row, as do the blind reading and every other format. 0 (the default): nothing is reordered.
 Without an image the sequence is the base model's own chat format, so text-only outputs are bit-identical.
 
 Learned image boundary (2026-12-21; the reader's ``boundary``, the trainer's --boundary): the inputs at the positions
@@ -75,7 +82,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
-from .modules import K_CHOICES, Reader, look_tokens
+from .modules import K_CHOICES, Reader, grid_for, look_tokens, strip_order
 
 CHUNK = 16
 IMG_OPEN, IMG_CLOSE = '\n<image>', '</image>'
@@ -99,11 +106,13 @@ class ReaderRecipe:
     min_pixels: int = 448 * 448
     max_pixels: int = 1344 * 1344     # the tower's pixel budget per image (a pixel count); see pixel_budget
     boundary: bool = False            # the image delimiters' inputs are the reader's learned boundary vectors
+    reread_strip: int = 0             # columns per strip of a re-read's second reading (0 = row by row)
 
     def to_dict(self):
         d = asdict(self)
-        if not d['boundary']:   # off is not written: recipes of models without boundary vectors stay as they were
-            del d['boundary']
+        for k in ('boundary', 'reread_strip'):   # off is not written: recipes without the option stay as they were
+            if not d[k]:
+                del d[k]
         return d
 
     @property
@@ -390,9 +399,10 @@ class VisionReaderRWKV(nn.Module):
     def _question_ids(self, questions):
         return [self.tok.encode('User: ' + clean_question(q)) for q in questions]
 
-    def read_images(self, questions, grids, Ks, blind=None):
+    def read_images(self, questions, grids, Ks, blind=None, strips=None):
         """Passes 1-3. Returns (embeds list [K_i (+K2), C], state list per state layer of lists [K_i, C]).
-        blind: per-image flags; True = the reader does not see the question (the image came first)."""
+        blind: per-image flags; True = the reader does not see the question (the image came first).
+        strips: per-image strip widths (``strip_readings``; None: every reading row by row)."""
         if blind:
             questions = ['' if b else q for q, b in zip(questions, blind)]
         q_ids = self._question_ids(questions)
@@ -404,6 +414,28 @@ class VisionReaderRWKV(nn.Module):
         embeds, state = self.reader(grids, Ks, q, q_mask)
         if self.two_look_k:
             embeds, state = self._second_look(q_ids, embeds, state, grids)
+        return self.strip_readings(embeds, state, grids, Ks, strips) if strips else (embeds, state)
+
+    def strip_readings(self, embeds, state, grids, Ks, strips):
+        """The readings (``read_images``' results) with the first look of reading i in strips of strips[i] columns
+        (``modules.strip_order`` over the grid the reader pooled K to; 0: the reading as it is): the embeddings and,
+        in the same order, the state-channel vectors of every layer. The second look keeps its place and its own
+        row-by-row order."""
+        embeds, state = list(embeds), [list(layer) for layer in state]
+        for i, (g, K, W) in enumerate(zip(grids, Ks, strips)):
+            e = embeds[i]
+            order = strip_order(*grid_for(K, g.shape[0], g.shape[1]), W, device=e.device)
+            if order is None:
+                continue
+            k2 = getattr(e, 'k2', 0)
+            n = order.shape[0]
+            assert n + k2 == e.shape[0], (n, k2, e.shape[0])
+            order = torch.cat([order, torch.arange(n, n + k2, device=order.device)])
+            embeds[i] = e.index_select(0, order)
+            if hasattr(e, 'k2'):
+                embeds[i].k2 = k2   # ``assemble`` takes the LoRA's end from it
+            for layer in state:
+                layer[i] = layer[i].index_select(0, order)
         return embeds, state
 
     def question_batch(self, q_ids):
@@ -611,11 +643,21 @@ class VisionReaderRWKV(nn.Module):
             g += n
         return out_q, out_k, out_b, out_g
 
+    def sample_strips(self, samples):
+        """``read_images``' strips for the readings of `samples` (``read_args``' order): the recipe's reread_strip for
+        every reading with the question of a re-read sample, 0 for all others. None: none is in strips."""
+        W, out = self.recipe.reread_strip, []
+        for b in samples:
+            n = len(sample_images(b))
+            out += [0] * n + [W] * n if b.get('fmt') == REREAD else [0] * n
+        return out if any(out) else None
+
     def read_samples(self, samples, grids, train=True):
         """``read_images`` for every image reading of `samples` (``read_args``), each read with its sample's question
         and format. Returns (embeds, state), one entry per reading in order."""
         questions, Ks, blind, grids = self.read_args(samples, grids, train)
-        return self.read_images(questions, grids, Ks, blind=blind)
+        strips = self.sample_strips(samples)
+        return self.read_images(questions, grids, Ks, blind=blind, **({'strips': strips} if strips else {}))
 
     def loss_items(self, batch):
         """``assemble`` items of a training batch: question, image count, answer target ids, format, and the later

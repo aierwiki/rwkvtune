@@ -72,6 +72,11 @@ Cost per re-read sample: its image tokens (and image delimiters) twice in the an
 a second question pass and second-look pass per image; the token budget counts all of it (``data.prefetcher``).
 --blind-frac 0.4 --reread-frac 0.5: 20% of image samples are re-read, 20% image first, 60% question first. 0 (the
 default) draws nothing more: the sample stream is the one without the option.
+Strip order (2026-12-22): --reread-strip W lays the second reading of every re-read sample out in vertical strips of W
+columns instead of row by row (``modules.strip_order``; W = 1: column by column; each image of a several-image sample
+on its own grid), the reader's vectors and the sequence length unchanged. The checkpoint's recipe carries it
+(``reread_strip``), so the exported directory and rwkvserve re-read the same way. --resume without the option keeps the
+checkpoint's, with it the option wins (0 turns it off); --init does not take it over from the initial weights' run.
 """
 import argparse
 import glob
@@ -304,6 +309,10 @@ def parse_args(argv=None):
                          'image(s) read blind, the question, the image(s) read again with it, the question again '
                          '(rwkvserve\'s render(reread=True)); --blind-frac 0.4 --reread-frac 0.5: 20%% of image '
                          'samples')
+    ap.add_argument('--reread-strip', type=int, default=None, metavar='W',
+                    help='the second reading of the re-read samples in vertical strips of W columns, each strip row by '
+                         'row (1: column by column). Default: 0 = off, row by row as every other reading, or with '
+                         '--resume the checkpoint\'s')
     ap.add_argument('--mc-shuffle', type=float, default=0.5, help='share of multiple-choice samples with shuffled options')
     ap.add_argument('--dense-k', default='', help='regex on shard file names: text-dense sources, trained mostly unpooled')
     ap.add_argument('--multi-k-cap', type=int, default=0,
@@ -336,6 +345,10 @@ def parse_args(argv=None):
         ap.error('--reread-frac is a share, between 0 and 1')
     if args.reread_frac and not args.blind_frac:
         ap.error('--reread-frac re-reads image-first samples: it needs --blind-frac')
+    if args.reread_strip is not None and args.reread_strip < 0:
+        ap.error('--reread-strip is a number of columns, 0 (off) or more')
+    if args.reread_strip and not args.reread_frac:
+        ap.error('--reread-strip orders the second reading of the re-read samples: it needs --reread-frac')
     return args
 
 
@@ -345,6 +358,8 @@ def format_note(args):
             f'samples | reread {args.reread_frac:g} of those')
     if args.reread_frac:
         note += f' ({args.blind_frac * args.reread_frac:.1%} of image samples; both readings of an image use its one K)'
+        if args.reread_strip:
+            note += f' | second reading in strips of {args.reread_strip} columns'
     return note
 
 
@@ -372,7 +387,8 @@ def main(argv=None):
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
-                          lora_skip_second=bool(args.lora_skip_second), **pixel_budget(args.max_pixels))
+                          lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
+                          **pixel_budget(args.max_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
     else:
@@ -410,6 +426,9 @@ def main(argv=None):
         ck = load_reader(model, last, rank=args.lora_rank, ema=False)
         if args.max_pixels is None and keep_checkpoint_pixels(recipe, ck.get('recipe'), model.tower):
             print(f'pixel budget of the checkpoint kept: max_pixels {recipe.max_pixels}', flush=True)
+        if args.reread_strip is None and (ck.get('recipe') or {}).get('reread_strip'):
+            recipe.reread_strip = ck['recipe']['reread_strip']
+            print(f'strip order of the checkpoint kept: reread_strip {recipe.reread_strip}', flush=True)
         if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
@@ -462,6 +481,7 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
+    args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '

@@ -806,6 +806,9 @@ class Pipeline:
                 h = yield from self._mix_pass(m, 's', model, x, img, rec)
                 e2, s2 = reader(grids, model.second_look_ks(grids), reader.q_in(h), mask)
                 embeds, state = model.join_looks(embeds, state, e2, s2)
+            strips = model.sample_strips(imgs)
+            if strips:
+                embeds, state = model.strip_readings(embeds, state, grids, Ks, strips)
             if args.no_state:
                 state = None
         x, ctx, tgt, _, idx = model.assemble(model.loss_items(batch), embeds, state)
