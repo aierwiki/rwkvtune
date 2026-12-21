@@ -61,6 +61,17 @@ closing tag and the answer all targets (``model.VisionReaderRWKV.loss_items``). 
 with the closed empty block, so there is no option: mix such shards in with --data
 (".../mix/*.parquet,/data/think/*-think-*.parquet@2"). A thinking adds its tokens (up to about 120) to the row's
 sequence and to its loss (sum over the targets / n ** --len-power).
+
+Re-read (2026-12-21): --reread-frac F lays a share F of the image-first samples (--blind-frac) out in the re-read
+format, the layout rwkvserve serves with ``ReaderRunner.render(reread=True)`` for an image that came before its
+question: "User:" (image read blind) "\\n{q}" (the same image read again, with q) "\\n{q}" "\\n\\nAssistant: ..." (every
+image blind, then every image again, for a sample with several; with --question-after 0 no "\\n{q}" at the end). The
+tower runs once per image and the reader twice, both readings with the image's one K (the sample's K without the
+option: --dense-k / --multi-k-cap apply as before). The targets are the answer's (and the thinking's) as in any format.
+Cost per re-read sample: its image tokens (and image delimiters) twice in the answer pass, the question once more, and
+a second question pass and second-look pass per image; the token budget counts all of it (``data.prefetcher``).
+--blind-frac 0.4 --reread-frac 0.5: 20% of image samples are re-read, 20% image first, 60% question first. 0 (the
+default) draws nothing more: the sample stream is the one without the option.
 """
 import argparse
 import glob
@@ -288,6 +299,11 @@ def parse_args(argv=None):
     ap.add_argument('--boundary-lr-mult', type=float, default=1.0)
     ap.add_argument('--blind-frac', type=float, default=0.0,
                     help='share of image samples in the image-first format, the reader not seeing the question')
+    ap.add_argument('--reread-frac', type=float, default=0.0,
+                    help='share of the image-first samples (--blind-frac) laid out in the re-read format instead: the '
+                         'image(s) read blind, the question, the image(s) read again with it, the question again '
+                         '(rwkvserve\'s render(reread=True)); --blind-frac 0.4 --reread-frac 0.5: 20%% of image '
+                         'samples')
     ap.add_argument('--mc-shuffle', type=float, default=0.5, help='share of multiple-choice samples with shuffled options')
     ap.add_argument('--dense-k', default='', help='regex on shard file names: text-dense sources, trained mostly unpooled')
     ap.add_argument('--multi-k-cap', type=int, default=0,
@@ -315,7 +331,21 @@ def parse_args(argv=None):
     ap.add_argument('--pp-inflight', type=int, default=0,
                     help='micro-batches in flight in the pipeline (0 = 2 x --pp; 1 = one at a time); with more than '
                          'one, use --grad-ckpt: the stages before the last then recompute every micro-batch')
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if not 0 <= args.reread_frac <= 1:
+        ap.error('--reread-frac is a share, between 0 and 1')
+    if args.reread_frac and not args.blind_frac:
+        ap.error('--reread-frac re-reads image-first samples: it needs --blind-frac')
+    return args
+
+
+def format_note(args):
+    """The log line of the per-sample format choices (``data.SampleFormat``)."""
+    note = (f'sample formats: mc-shuffle {args.mc_shuffle:g} | image first (reader blind) {args.blind_frac:g} of image '
+            f'samples | reread {args.reread_frac:g} of those')
+    if args.reread_frac:
+        note += f' ({args.blind_frac * args.reread_frac:.1%} of image samples; both readings of an image use its one K)'
+    return note
 
 
 def main(argv=None):
@@ -431,7 +461,8 @@ def main(argv=None):
     warmup = max(1, int(args.warmup * args.steps))
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
-    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars)
+    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
+    print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '
               f'{recipe.largest_image_features} features; inference K of large images {recipe.k_large}', flush=True)

@@ -10,6 +10,13 @@ Thinking (2026-12-20, ``vrwkv/gen_think.py``): optional column think (str; empty
 that leads to the row's answer (of its last answer when it has turns). Such a row is trained with the think block
 open: thinking, closing tag and answer are all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are
 trained as before, with the closed empty block.
+Re-read (2026-12-21, the trainer's --reread-frac): a share of the image-first samples (--blind-frac) is laid out in the
+re-read format instead (``model`` docstring; rwkvserve's ``ReaderRunner.render(reread=True)``): the images read blind,
+the question, the same images read again with the question, the question again. Any image-first sample can be: one
+image or several (at most REREAD_MAX_IMAGES: rwkvserve serves 16 image segments a conversation), with turns or
+thinking; not one whose question is empty (rwkvserve re-reads only a message with text). Its K per image is the one the
+sample has without the option (``pick_k``; ``multi_k`` over its images when it has several), the same for both
+readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
 """
 import contextlib
 import glob
@@ -25,7 +32,7 @@ import time
 import torch
 from PIL import Image
 
-from .model import LARGEST_IMAGE_FEATURES, multi_k, pick_k
+from .model import LARGEST_IMAGE_FEATURES, REREAD, clean_question, multi_k, pick_k, readings
 
 
 MC_SUFFIX = "\nAnswer with the option's letter from the given choices directly."
@@ -156,11 +163,17 @@ def expand_mix(spec, log=print):
     return files
 
 
-class SampleFormat:
-    """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac)."""
+REREAD_MAX_IMAGES = 8   # rwkvserve's ReaderRunner.max_images (16 image segments a conversation) / 2 readings
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000):
+
+class SampleFormat:
+    """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
+    reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
+    image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it)."""
+
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0):
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
+        self.reread_frac = reread_frac
 
     def __call__(self, r, rng=random):
         """One parquet row -> one training item, or None if an image does not decode. Rows with several images
@@ -188,6 +201,9 @@ class SampleFormat:
             item['think'] = think
         if self.blind_frac and rng.random() < self.blind_frac:
             item['fmt'] = 'image_first'   # the image arrives before the question; the reader does not see it
+            if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
+                    and clean_question(q):
+                item['fmt'] = REREAD      # ... and is read again once the question is known
         return item
 
 
@@ -197,7 +213,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
 
     Worker threads decode each image, run the Qwen preprocessing per sample (all its images) and pick K
     (``pick_k``, or ``multi_k`` per image of a multi-image sample; so the sequence length is known before
-    batching). The main thread keeps a pool of samples, sorts it by estimated tokens and cuts
+    batching; a re-read sample's estimate counts both readings of its images). The main thread keeps a pool of
+    samples, sorts it by estimated tokens and cuts
     micro-batches under a token budget (B * max_len), which removes most of the padding and keeps memory steady.
     A sample above the budget on its own (one unpooled image at a raised max_pixels has up to 3136 + 144 image tokens
     at 1792 x 1792) is a micro-batch of one.
@@ -229,6 +246,11 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
             item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
                            + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
                            + len(item.get('think', '')) // 3)
+            # re-read: every image segment once more (its K, the second look, "\n<image>" + "</image>": 7 tokens)
+            # and the question once more
+            item['est'] += (readings(item.get('fmt')) - 1) * (
+                (item['K'] if len(ims) == 1 else sum(item['K'])) + (extra_k + 7) * len(ims)
+                + len(item['question']) // 3)
             q.put(item)
     for _ in range(workers):
         threading.Thread(target=work, daemon=True).start()

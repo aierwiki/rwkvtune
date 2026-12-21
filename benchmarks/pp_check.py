@@ -72,8 +72,9 @@ from rwkvtune.vision.reader.modules import Reader   # noqa: E402
 from rwkvtune.vision.reader.profile import make_optimizer   # noqa: E402
 
 # Trainer arguments a checkpoint fixes (its data format and loss), taken from it with --init.
-CKPT_ARGS = ('len_power', 'no_state', 'mc_shuffle', 'blind_frac', 'max_answer_chars', 'multi_k_cap', 'dense_k',
-             'two_look', 'question_after', 'lora_skip_second', 'lora_lr_mult', 'prefix_lr_mult', 'boundary_lr_mult')
+CKPT_ARGS = ('len_power', 'no_state', 'mc_shuffle', 'blind_frac', 'reread_frac', 'max_answer_chars', 'multi_k_cap',
+             'dense_k', 'two_look', 'question_after', 'lora_skip_second', 'lora_lr_mult', 'prefix_lr_mult',
+             'boundary_lr_mult')
 
 
 def parse(argv=None):
@@ -325,7 +326,7 @@ def fixed_steps(a, args, tower):
             if done:
                 threading.Event().wait()
             yield r
-    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars)
+    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
     feed = prefetcher(rows(), CpuPrep(tower), fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
                       dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap)
     steps = []

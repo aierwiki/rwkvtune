@@ -792,7 +792,7 @@ class Pipeline:
         if imgs:   # read_samples / read_images / _second_look
             if grids is None:
                 grids = model.tower_grids(batch, prepared)
-            questions, Ks, blind = model.read_args(imgs, grids)
+            questions, Ks, blind, grids = model.read_args(imgs, grids)   # per reading (re-read: two per image)
             if blind:
                 questions = ['' if b else q for q, b in zip(questions, blind)]
             q_ids = model._question_ids(questions)

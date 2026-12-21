@@ -74,13 +74,16 @@ def launch(fn, world, *args, timeout=600):
 
 # ---------------------------------------------------------------- the trainer's main() on a tiny model
 def plan(step, n_micro):
-    """A step's first n_micro (2 or 4) micro-batches of two samples each: the same whatever the number of processes."""
+    """A step's first n_micro (2 or 4) micro-batches of two samples each: the same whatever the number of processes.
+    The third micro-batch has a re-read sample with two images (--reread-frac; 2026-12-21: pipeline.py reads the
+    images with its own copy of the read logic, which test_vision_reader_pp holds to one process's)."""
     return [[{'question': f'How many? {step}', 'image': 0, 'answer': str(3 + step), 'K': 16},
              {'question': 'Read it.', 'image': 1, 'answer': 'B', 'K': 9, 'fmt': 'image_first',
               'turns': [('And the colour?', 'red')]}],
             [{'question': 'Text only', 'image': None, 'answer': 'yes'},
              {'question': f'Where is it? {step}', 'image': 1, 'answer': 'left', 'K': 25}],
-            [{'question': 'Describe.', 'image': 1, 'answer': 'a grid of dots' if step % 2 else 'dots', 'K': 25},
+            [{'question': 'Describe.', 'images': [1, 0], 'answer': 'a grid of dots' if step % 2 else 'dots',
+              'K': [25, 16], 'fmt': 'reread'},
              {'question': f'Count {step}', 'image': 0, 'answer': 'many', 'K': 48}],
             [{'question': 'Colour?', 'image': 0, 'answer': 'blue' if step % 2 else 'green', 'K': 16,
               'fmt': 'image_first'},

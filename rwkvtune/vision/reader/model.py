@@ -10,6 +10,15 @@ A look asked for K tokens yields ``look_tokens(K, h, w)`` embeddings (the reader
 cells), so image positions are counted with ``image_tokens``, never with K itself.
 Image-first format (the image arrives before any question; the reader does not see the question):
   [P] "User:" "\\n<image>" [...] "</image>" "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
+Re-read format (fmt 'reread', 2026-12-21; the trainer's --reread-frac, rwkvserve's ``render(reread=True)``): the
+image-first sequence, then what the question-first format puts after "User: {q}": the image once more, this time read
+with the question, and the question again (not with the recipe's question_after off):
+  [P] "User:" "\\n<image>" [blind read] "</image>" "\\n{q}" "\\n<image>" [read with q] "</image>" "\\n{q}"
+  "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
+The tower runs once per image, the reader twice (blind, then with q), both readings with the image's one K (as
+inference reads both with the recipe's K); every image segment is a segment as in the other formats (boundary vectors,
+LoRA on its first look, state-channel vectors at all its positions). Several images: every image blind, "\\n{q}", every
+image with q, "\\n{q}" (``read_args`` lists the readings, ``assemble`` lays them out in that order).
 Without an image the sequence is the base model's own chat format, so text-only outputs are bit-identical.
 
 Learned image boundary (2026-12-21; the reader's ``boundary``, the trainer's --boundary): the inputs at the positions
@@ -75,6 +84,7 @@ ASSISTANT_THINK = '\n\nAssistant: <think'
 THINK_CLOSE = '</think>'
 STOP = '\n\n'
 SMALL_IMAGE_FEATURES = 400
+REREAD = 'reread'   # the re-read format: image first (read blind), then the image(s) once more, read with the question
 
 
 @dataclass
@@ -171,6 +181,12 @@ def sample_images(b):
     if ims:
         return list(ims)
     return [] if b.get('image') is None else [b['image']]
+
+
+def readings(fmt):
+    """How often the format reads every image of a sample: 2 for the re-read format (blind, then with the question),
+    else 1."""
+    return 2 if fmt == REREAD else 1
 
 
 def target_tokens(n, tmask):
@@ -333,12 +349,16 @@ class VisionReaderRWKV(nn.Module):
     # ---------------------------------------------------------------- sequences
     def prompt_parts(self, question, has_image, fmt=None, think=False):
         """(before the image, image opener, after the image) token ids; fmt: None (recipe default), 'qiq',
-        'image_first' or 'plain' (question only before the image). think: the assistant marker leaves the think
-        block open ("\\n\\nAssistant: <think") instead of closing it empty."""
+        'image_first', 'plain' (question only before the image) or 'reread' (image_first's part before the first
+        reading, the recipe default's part after the second one; ``reread_middle`` goes between the readings).
+        think: the assistant marker leaves the think block open ("\\n\\nAssistant: <think") instead of closing it
+        empty."""
         q = self.tok.encode('User: ' + clean_question(question))
         asst = self.ids_asst_think if think else self.ids_asst
         if not has_image:
             return q, None, asst
+        if fmt == REREAD:
+            return self.tok.encode('User:'), self.ids_open, self.prompt_parts(question, True, None, think)[2]
         if fmt is None:
             fmt = 'qiq' if self.recipe.question_after else 'plain'
         if fmt == 'image_first':
@@ -348,6 +368,11 @@ class VisionReaderRWKV(nn.Module):
             return (q, self.ids_open,
                     self.ids_close + self.tok.encode('\n' + clean_question(question)) + asst)
         return q, self.ids_open, self.ids_close + asst
+
+    def reread_middle(self, question):
+        """Token ids between the two readings of the re-read format: the end of the blind reading's last segment and
+        the question ("</image>" "\\n{q}", as image_first has them after its image)."""
+        return self.ids_close + self.tok.encode('\n' + clean_question(question))
 
     def target_ids(self, answer, think=None):
         """Target token ids of an answer: the forced prefix, the answer and the stop. think (a nonempty text; the
@@ -445,8 +470,9 @@ class VisionReaderRWKV(nn.Module):
     def assemble(self, items, embeds, state, pad=True):
         """items: dicts with 'question', 'has_image', optional 'n_images' (default 1), 'fmt', 'target' ids,
         'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask'.
-        embeds / state: one entry per image, in order (several per item with
-        n_images > 1: one "\\n<image>" ... "</image>" segment each). Returns (x [B, T, C], ImageContext or None,
+        embeds / state: one entry per image reading, in order (several per item with
+        n_images > 1: one "\\n<image>" ... "</image>" segment each; fmt 'reread': 2 x n_images, every image blind,
+        then every image read with the question). Returns (x [B, T, C], ImageContext or None,
         per-sample (target_start, target_len), lengths, idx); per-sample target masks in self._tgt_masks and
         per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16.
         With learned boundary vectors (``enable_boundary``) x has them at the delimiter positions of every segment;
@@ -462,16 +488,20 @@ class VisionReaderRWKV(nn.Module):
             ids = ([0] * P if it['has_image'] else []) + list(pre)
             pos = []
             if it['has_image']:
-                for m in range(it.get('n_images', 1)):
-                    if m:   # "</image>" of the previous segment ("post" closes the last one)
+                for reading in range(readings(it.get('fmt'))):
+                    if reading:   # re-read: the blind reading ends with "</image>" "\n{q}"; the images once more
                         closes.append((len(seqs), len(ids)))
-                        ids += self.ids_close
-                    opens.append((len(seqs), len(ids)))
-                    ids += op
-                    k = embeds[j].shape[0]
-                    pos.append((len(ids), k))
-                    ids += [0] * k
-                    j += 1
+                        ids += self.reread_middle(it['question'])
+                    for m in range(it.get('n_images', 1)):
+                        if m:   # "</image>" of the previous segment ("post" closes the last one)
+                            closes.append((len(seqs), len(ids)))
+                            ids += self.ids_close
+                        opens.append((len(seqs), len(ids)))
+                        ids += op
+                        k = embeds[j].shape[0]
+                        pos.append((len(ids), k))
+                        ids += [0] * k
+                        j += 1
                 closes.append((len(seqs), len(ids)))   # "post" starts with "</image>"
                 ids += post
             else:
@@ -562,23 +592,35 @@ class VisionReaderRWKV(nn.Module):
         return Ks
 
     def read_args(self, samples, grids, train=True):
-        """``read_images``' arguments for every image of `samples`: (questions, Ks, blind), one entry per image,
-        each image read with its sample's question and format."""
+        """``read_images``' arguments for every image reading of `samples`: (questions, Ks, blind, grids), one entry
+        per reading, each image read with its sample's question and format. One reading per image, in order; a
+        re-read sample has two of each of its images (all blind, then all with the question), both with the image's
+        one K and its one grid (`grids`: one per image, as the tower made them)."""
         reps = [len(sample_images(b)) for b in samples]
         assert len(grids) == sum(reps), (len(grids), sum(reps))
-        rep = lambda vals: [v for v, n in zip(vals, reps) for _ in range(n)]
-        return (rep([b['question'] for b in samples]), self.image_ks(samples, grids, train),
-                rep([b.get('fmt') == 'image_first' for b in samples]))
+        Ks = self.image_ks(samples, grids, train)
+        out_q, out_k, out_b, out_g = [], [], [], []
+        g = 0
+        for b, n in zip(samples, reps):
+            fmt = b.get('fmt')
+            for blind in ((True, False) if fmt == REREAD else (fmt == 'image_first',)):
+                out_q += [b['question']] * n
+                out_k += Ks[g:g + n]
+                out_b += [blind] * n
+                out_g += grids[g:g + n]
+            g += n
+        return out_q, out_k, out_b, out_g
 
     def read_samples(self, samples, grids, train=True):
-        """``read_images`` for every image of `samples`, each read with its sample's question and format.
-        Returns (embeds, state), one entry per image in order."""
-        questions, Ks, blind = self.read_args(samples, grids, train)
+        """``read_images`` for every image reading of `samples` (``read_args``), each read with its sample's question
+        and format. Returns (embeds, state), one entry per reading in order."""
+        questions, Ks, blind, grids = self.read_args(samples, grids, train)
         return self.read_images(questions, grids, Ks, blind=blind)
 
     def loss_items(self, batch):
         """``assemble`` items of a training batch: question, image count, answer target ids, format, and the later
-        turns of multi-turn samples (text positions only; only their assistant tokens count).
+        turns of multi-turn samples (text positions only; only their assistant tokens count). The targets do not
+        depend on the format (a re-read sample's are its answer's, and its thinking's, as in any other format).
         A sample with 'think' (the reasoning that leads to its answer): the think block of its last answer is left
         open and the target is the thinking, the closing tag, the answer and the stop, all counted (``target_ids``);
         the earlier answers of a multi-turn sample stay direct."""
@@ -630,12 +672,12 @@ class VisionReaderRWKV(nn.Module):
     def prefill(self, item, embeds=None, state=None):
         """Stateful prefill of one sample (no right padding). item: {'question', 'has_image', optional 'n_images',
         'fmt', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer prefix)}.
-        embeds: one image's [K (+K2), C], or a list of them (one per image); state: per state layer one image's
-        vectors, or a list of them per image.
+        embeds: one image's [K (+K2), C], or a list of them (one per image reading: two per image when fmt is
+        'reread'); state: per state layer one image's vectors, or a list of them per reading.
         Returns (logits of the last position [V], RWKV state)."""
         several = isinstance(embeds, (list, tuple))
         if several:
-            item = {**item, 'n_images': len(embeds)}
+            item = {**item, 'n_images': len(embeds) // readings(item.get('fmt'))}
         x, ctx, _, lens, _ = self.assemble(
             [item], (list(embeds) if several else [embeds]) if embeds is not None else [],
             None if state is None else [list(v) if several else [v] for v in state], pad=False)
@@ -660,7 +702,7 @@ class VisionReaderRWKV(nn.Module):
         forced = self.tok.encode(self.recipe.answer_prefix)   # '>' closes '<think></think' (or '<think')
         logits, states, j = [], [], 0
         for b in batch:
-            n = len(sample_images(b))
+            n = len(sample_images(b)) * readings(b.get('fmt'))   # this sample's readings (``read_samples``' order)
             has = n > 0
             e = None if not has else embeds[j] if n == 1 else embeds[j:j + n]
             st = None if (not has or state is None) else \

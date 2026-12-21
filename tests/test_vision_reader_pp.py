@@ -1,6 +1,7 @@
 """Pipeline-parallel reader training (rwkvtune.vision.reader.pipeline), CPU and gloo, on the tiny random RWKV-7 of
 test_vision_reader (3 layers, state-channel layers 1 and 2, LoRA, prefix, second look, moving average; micro-batches
-with a text-only sample, an image-first sample and a multi-turn sample, test_vision_reader_dp.plan).
+with a text-only sample, an image-first sample, a multi-turn sample and, in the 4-micro-batch runs, a re-read sample
+with two images, test_vision_reader_dp.plan).
 
 The trainer's own main() runs with the model and the data swapped for tiny ones. Findings this pins down:
 
