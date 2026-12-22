@@ -228,6 +228,26 @@ def test_mirror_for_the_later_layers_of_a_split_model():
     assert {t.device.type for t in held} == {'meta'}
 
 
+def test_placed_adapters_are_all_that_is_added():
+    """What another package's fused blocks take from a context: with it alone they give what linear and offset give."""
+    a, b = adapter(4, 1), adapter(2, 2, 0.5)
+    m1, m2 = positions()
+    x = torch.randn(3, 32, C, generator=torch.Generator().manual_seed(0))
+    y = torch.randn(3, 32, C, generator=torch.Generator().manual_seed(1))
+    for masks, loras in (((m1, m2), (a, b)), ((None, m2), (None, b)), ((m1, None), (a, None)), ((None, None), (None, None))):
+        ctx = ImageContext(mask=masks[0], lora=loras[0], mask2=masks[1], lora2=loras[1])
+        placed = ctx.placed_adapters()
+        assert [lora for lora, _, _ in placed] == [lora for lora in loras if lora is not None]
+        with torch.no_grad():
+            linear, offset = y.flatten(0, 1).clone(), y.flatten(0, 1).clone()
+            for (lora, rows, runs), mask in zip(placed, [m for m in masks if m is not None]):
+                assert torch.equal(rows, mask.flatten().nonzero()[:, 0]) and runs == stretches(rows)
+                linear[rows] += lora.delta('k', 1, x.flatten(0, 1)[rows])
+                offset[rows] += lora.scale * lora.w0[1]
+            assert torch.equal(ctx.linear('k', 1, x, y.clone()).flatten(0, 1), linear)
+            assert torch.equal(ctx.offset('w0', 1, y.clone()).flatten(0, 1), offset)
+
+
 @pytest.mark.parametrize('device,dtype', [('cpu', torch.float32)] + [('cuda', torch.bfloat16)] * GPU)
 def test_composed_map_without_autograd(device, dtype):
     """Slices for long stretches of neighbouring rows, index operations for scattered ones: the same bits, in place."""

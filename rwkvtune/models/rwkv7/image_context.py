@@ -222,6 +222,11 @@ class ImageContext:
         out.inject = {layer: move(t) for layer, t in self.inject.items() if layer in layers}
         return out
 
+    def placed_adapters(self):
+        """[(adapter, its rows of [B * T, C], their ``stretches``)]: all that ``linear`` and ``offset`` add, for a package
+        that runs whole blocks in its own way (rwkvserve's ``fused_block``)."""
+        return [(stacks.lora, rows, runs) for (stacks, _, rows), runs in zip(self.adapters, self.runs)]
+
     @property
     def slot(self):
         """[B * T] int32: a position's place in ``rows``, -1 without an adapter (None if there is none at all)."""
