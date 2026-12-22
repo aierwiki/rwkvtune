@@ -46,6 +46,7 @@ def losses(directory):
 @pytest.mark.parametrize('kind', TRAINERS)
 @pytest.mark.parametrize('options, at, end', [
     (dict(epoch_save=1), 'rwkv7-epoch1', 'rwkv7-epoch2'),
+    (dict(epoch_save=1, background_save=True), 'rwkv7-epoch1', 'rwkv7-epoch2'),
     (dict(epoch_save=1, accumulate_grad_batches=2), 'rwkv7-epoch1', 'rwkv7-epoch2'),
     (dict(epoch_save=0, save_every_n_batches=4), 'rwkv7-batch4', 'rwkv7-batch12'),     # inside the first epoch
     (dict(epoch_save=1, save_every_n_batches=3), 'rwkv7-batch6', 'rwkv7-epoch2'),      # a batch's name for the epoch's end

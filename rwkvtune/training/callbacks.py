@@ -9,9 +9,23 @@ import shutil
 import torch
 from typing import Optional, Any
 from lightning.pytorch.callbacks import Callback
+from lightning.pytorch.plugins.io import TorchCheckpointIO
+from lightning.pytorch.strategies import Strategy
 
 from rwkvtune.models.rwkv7.config import SimpleTrainConfig
 from rwkvtune.training.resume import nothing_trained_since_resume
+from rwkvtune.utils.background_save import BackgroundSaver
+
+
+class _HandOver(TorchCheckpointIO):
+    """Gives the checkpoint a trainer is about to write to ``add(checkpoint, path)``."""
+
+    def __init__(self, add):
+        super().__init__()
+        self.add = add
+
+    def save_checkpoint(self, checkpoint, path, storage_options=None):
+        self.add(checkpoint, path)
 
 
 class TrainingCallback(Callback):
@@ -44,6 +58,7 @@ class TrainingCallback(Callback):
         
         self.logger = None
         self.saved_checkpoints_queue = []
+        self.saver = BackgroundSaver() if getattr(config, "background_save", False) else None
     
     def _init_logger(self):
         """Initialize logger"""
@@ -369,6 +384,21 @@ class TrainingCallback(Callback):
             tmp_path = f"{ckpt_path}.tmp"
             
             save_optimizer_state = getattr(config, 'save_optimizer_state', True)
+            if self._writes_in_background(trainer):
+                self._save_in_background(trainer, ckpt_path, not save_optimizer_state, lambda save: save_checkpoint_with_lora_support(
+                    lightning_module=pl_module,
+                    save_directory=config.proj_dir,
+                    checkpoint_name=checkpoint_name,
+                    tokenizer=self.tokenizer,
+                    model_path=self.model_path,
+                    use_lora=use_lora,
+                    lora_save_mode=lora_save_mode,
+                    lora_config=lora_config,
+                    is_main_process=trainer.is_global_zero,
+                    save=save,
+                ))
+                return
+
             if trainer.is_global_zero:
                 print(f"Saving training state: {ckpt_path} (tmp: {tmp_path})")
                 print(f"   Save optimizer state: {save_optimizer_state}")
@@ -466,6 +496,59 @@ class TrainingCallback(Callback):
                 pass
             raise
     
+    def _writes_in_background(self, trainer):
+        """Whether the thread writes this run's checkpoints: asked for, and the strategy leaves writing to its CheckpointIO
+        (DeepSpeed and FSDP write files of their own, on every rank)."""
+        if self.saver is None:
+            return False
+        if type(trainer.strategy).save_checkpoint is Strategy.save_checkpoint:
+            return True
+        if trainer.is_global_zero:
+            print(f"background_save: {type(trainer.strategy).__name__} writes its checkpoints itself; training waits for them")
+        return False
+
+    def _save_in_background(self, trainer, ckpt_path, weights_only, save_weights):
+        """One checkpoint, written by the thread: training goes on once its tensors are copied (queued on a GPU).
+
+        ckpt_path, which resuming looks for, is there only once the checkpoint's other files are, and only then do older
+        checkpoints go. save_weights(save): writes the model's files with ``save(obj, path)``."""
+        def done():
+            print(f"Checkpoint saved: {ckpt_path}")
+            self._rotate_checkpoints(os.path.dirname(ckpt_path))
+
+        strategy = trainer.strategy
+        with self.saver.files(done if trainer.is_global_zero else None) as add:
+            if trainer.is_global_zero and os.path.exists(ckpt_path):   # an earlier run's
+                shutil.rmtree(ckpt_path) if os.path.isdir(ckpt_path) else os.remove(ckpt_path)
+            checkpoint_io, strategy.checkpoint_io = strategy.checkpoint_io, _HandOver(add)
+            try:
+                trainer.save_checkpoint(ckpt_path, weights_only=weights_only)   # all ranks call it, rank 0 gets the checkpoint
+            finally:
+                strategy.checkpoint_io = checkpoint_io
+            save_weights(add)
+
+    def _finish_saving(self, trainer):
+        """The last checkpoint is there when training returns, on every rank, or its error is raised."""
+        if self.saver is None:
+            return
+        error = None
+        try:
+            self.saver.wait()
+        except Exception as e:
+            error = e
+            print(f"Save failed: {e}")
+        trainer.strategy.barrier()
+        if error is not None:
+            raise error
+
+    def on_exception(self, trainer, pl_module, exception):
+        """Training failed: finish the checkpoint that is being written, and leave the error that counts alone."""
+        if self.saver is not None:
+            try:
+                self.saver.wait()
+            except Exception as e:
+                print(f"Save failed: {e}")
+
     def _rotate_checkpoints(self, new_ckpt_path):
         """Manage checkpoint count, delete old checkpoints"""
         limit = getattr(self.config, 'save_total_limit', 0)
@@ -540,4 +623,5 @@ class TrainingCallback(Callback):
                 print("TensorBoard logger closed")
             elif self.config.report_to.lower() == "swanlab":
                 print("SwanLab logs saved")
+        self._finish_saving(trainer)
 

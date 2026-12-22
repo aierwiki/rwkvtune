@@ -338,6 +338,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `epoch_save` | int | 1 | epoch 保存间隔 |
 | `save_every_n_batches` | int | 0 | batch 保存间隔 |
 | `save_total_limit` | int | 2 | 最大 checkpoint 数 |
+| `background_save` | bool | False | 由后台线程写 checkpoint（预训练同样可用）：训练只等拷到内存这一步，内存要放得下一份 checkpoint。新的写完整之后才删旧的。DeepSpeed 自己写盘，不受影响 |
 | `lr_init` | float | 3e-4 | 初始学习率 |
 | `lr_final` | float | 1e-5 | 最终学习率 |
 | `warmup_steps` | int | 50 | 预热步数 |

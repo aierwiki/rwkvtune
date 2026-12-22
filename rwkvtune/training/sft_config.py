@@ -88,6 +88,7 @@ class SFTConfig:
     save_every_n_batches: int = 0  # Save interval by batch (0=disabled)
     save_total_limit: int = 2  # Max checkpoints to keep (0=no limit)
     save_optimizer_state: bool = True  # Save optimizer state (False saves only weights)
+    background_save: bool = False  # Write checkpoints in a thread: training waits for the copies to host memory, not for the disk
     resume_from_checkpoint: Optional[str] = None  # Resume checkpoint path (.ckpt file)
     accumulate_grad_batches: int = 1  # Gradient accumulation
     

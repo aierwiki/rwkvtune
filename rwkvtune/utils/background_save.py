@@ -2,6 +2,7 @@
 import copy
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import torch
 
@@ -41,24 +42,36 @@ def snapshot(obj, copies=None, streams=None):
 class BackgroundSaver:
     """``save(obj, path)`` writes what ``obj`` holds now; the caller may change its tensors as soon as the call returns.
 
-    One file at a time: a call first waits for the write before it. Host memory: the size of the checkpoint, kept for the
-    next one if its tensors are on a GPU. An error of a write is raised by the next ``save`` or ``wait``; call ``wait``
-    before the file is used and at the end (a normal exit of the interpreter waits as well)."""
+    One checkpoint at a time: a call first waits for the write before it. Host memory: the size of the checkpoint, kept
+    for the next one if its tensors are on a GPU. An error of a write is raised by the next ``save`` or ``wait``; call
+    ``wait`` before the file is used and at the end (a normal exit of the interpreter waits as well)."""
 
     def __init__(self):
         self._pool, self._last = ThreadPoolExecutor(1, thread_name_prefix='checkpoint'), None
 
     def save(self, obj, path):
+        with self.files() as add:
+            add(obj, path)
+
+    @contextmanager
+    def files(self, done=None):
+        """``with saver.files(done) as add: add(obj, path); ...``: the files of one checkpoint. Each ``add`` takes what ``obj``
+        holds at that moment. The thread writes the last one first and calls ``done()`` after the first one: a file added
+        first, there only once all others are, marks the checkpoint as whole. If the block raises, nothing is written; an
+        error of a write leaves out what comes after it, ``done`` included."""
         self.wait()
-        streams = set()
-        copies = snapshot(obj, streams=streams)
-        self._last = self._pool.submit(self._write, copies, [s.record_event() for s in streams], path)
+        streams, parts = set(), []
+        yield lambda obj, path: parts.append((snapshot(obj, streams=streams), path))
+        self._last = self._pool.submit(self._write, parts, [s.record_event() for s in streams], done)
 
     @staticmethod
-    def _write(copies, events, path):
+    def _write(parts, events, done):
         for e in events:
             e.synchronize()
-        save_whole(copies, path)
+        while parts:
+            save_whole(*parts.pop())   # (its copies are freed before the next file)
+        if done is not None:
+            done()
 
     def wait(self):
         last, self._last = self._last, None

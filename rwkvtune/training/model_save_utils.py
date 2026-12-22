@@ -31,8 +31,11 @@ def save_model_with_config(
     model_config_obj: Optional[Any] = None,
     save_format: str = "pth",
     is_main_process: bool = True,
+    save=None,
 ):
-    """Save complete model structure (config.json, weights, tokenizer)."""
+    """Save complete model structure (config.json, weights, tokenizer).
+
+    save: what writes the .pth file, called like ``torch.save`` (a ``BackgroundSaver``'s, say); None: ``torch.save``."""
     try:
         if isinstance(model, dict):
             state_dict = model
@@ -94,8 +97,8 @@ def save_model_with_config(
                 torch.save(state_dict, str(weight_file))
         else:
             weight_file = save_path / f"{model_name}.pth"
-            torch.save(state_dict, str(weight_file))
-        print(f"Weights saved: {weight_file}")
+            (save or torch.save)(state_dict, str(weight_file))
+        print(f"Weights {'queued' if save else 'saved'}: {weight_file}")
     except Exception as e:
         print(f"Error: Failed to save weights: {e}")
         raise
@@ -159,8 +162,9 @@ def save_lora_checkpoint(
     tokenizer: Optional[Any] = None,
     safe_serialization: bool = False,
     is_main_process: bool = True,
+    save=None,
 ):
-    """Save LoRA weights and config."""
+    """Save LoRA weights and config (``save``: see ``save_model_with_config``)."""
     try:
         lora_state_dict = get_lora_state_dict(model)
     except Exception as e:
@@ -192,10 +196,10 @@ def save_lora_checkpoint(
             torch.save(lora_state_dict, str(weight_file))
     else:
         weight_file = save_path / ADAPTER_WEIGHTS_NAME
-        torch.save(lora_state_dict, str(weight_file))
+        (save or torch.save)(lora_state_dict, str(weight_file))
 
-    file_size_mb = weight_file.stat().st_size / (1024 * 1024)
-    print(f"LoRA weights saved: {weight_file} ({file_size_mb:.1f} MB)")
+    size_mb = sum(p.numel() * p.element_size() for p in lora_state_dict.values()) / (1024 * 1024)
+    print(f"LoRA weights {'queued' if save else 'saved'}: {weight_file} ({size_mb:.1f} MB)")
 
     # Save config
     adapter_config = {
@@ -247,9 +251,10 @@ def save_checkpoint_with_lora_support(
     lora_save_mode: str = "lora_only",
     lora_config: Optional[Dict] = None,
     is_main_process: bool = True,
+    save=None,
 ):
     """
-    Save checkpoint with LoRA support.
+    Save checkpoint with LoRA support (``save``: see ``save_model_with_config``).
     
     lora_save_mode options:
     - lora_only: Only LoRA weights (recommended)
@@ -272,6 +277,7 @@ def save_checkpoint_with_lora_support(
                 base_model_path=model_path,
                 tokenizer=tokenizer if lora_save_mode == "lora_only" else None,
                 is_main_process=is_main_process,
+                save=save,
             )
             if lora_file:
                 saved_files.append(lora_file)
@@ -291,6 +297,7 @@ def save_checkpoint_with_lora_support(
                 tokenizer=tokenizer,
                 model_config_obj=model_config_obj,
                 is_main_process=is_main_process,
+                save=save,
             )
             saved_files.append(weight_file)
 
@@ -305,6 +312,7 @@ def save_checkpoint_with_lora_support(
             tokenizer=tokenizer,
             model_config_obj=model_config_obj,
             is_main_process=is_main_process,
+            save=save,
         )
         saved_files.append(weight_file)
 

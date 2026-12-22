@@ -1,7 +1,11 @@
 """Checkpoints written by a thread (utils/background_save.py): what the file holds, when, and what an error does."""
 import collections
 import os
+import signal
+import subprocess
+import sys
 import threading
+import types
 
 import pytest
 import torch
@@ -95,6 +99,148 @@ def test_an_error_reaches_the_trainer(tmp_path):
     saver.save({'x': torch.ones(1)}, tmp_path / 'last.pt')
     saver.wait()
     assert load(tmp_path / 'last.pt')['x'] == 1
+
+
+def test_files_of_one_checkpoint(tmp_path, monkeypatch):
+    """Taken in the order of the calls, written the other way round, then done(); an error leaves out the rest."""
+    written, x = [], torch.zeros(3)
+    monkeypatch.setattr(background_save, 'save_whole', lambda obj, path: (written.append(path), save_whole(obj, path)))
+    saver = BackgroundSaver()
+    with saver.files(lambda: written.append('done')) as add:
+        add({'x': x}, tmp_path / 'marker.pt')
+        x += 1   # the second file holds something else than the first
+        add({'x': x}, tmp_path / 'weights.pt')
+        x += 1
+    saver.wait()
+    assert written == [tmp_path / 'weights.pt', tmp_path / 'marker.pt', 'done']
+    assert load(tmp_path / 'marker.pt')['x'].tolist() == [0] * 3 and load(tmp_path / 'weights.pt')['x'].tolist() == [1] * 3
+    with pytest.raises(KeyError):
+        with saver.files(lambda: written.append('done')) as add:
+            add({'x': x}, tmp_path / 'never.pt')
+            raise KeyError('x')
+    saver.wait()
+    with saver.files(lambda: written.append('done')) as add:
+        add({'x': x}, tmp_path / 'marker2.pt')
+        add({'x': x}, tmp_path / 'missing' / 'weights.pt')
+    with pytest.raises((RuntimeError, OSError)):
+        saver.wait()
+    assert written.count('done') == 1 and sorted(os.listdir(tmp_path)) == ['marker.pt', 'weights.pt']
+
+
+# ---------------------------------------------------------------------------------------- the text trainers' checkpoints
+def fit(out, background, lora=False, epochs=3, limit=2, resume=None, callbacks=()):
+    """A tiny SFT run on the CPU that saves after every epoch."""
+    from datasets import Dataset
+    from test_training_fixes import tiny_rwkv, token_rows
+    from rwkvtune.training.sft_config import SFTConfig
+    from rwkvtune.training.sft_trainer import SFTTrainer
+
+    config = SFTConfig(accelerator='cpu', precision='fp32', ctx_len=16, micro_bsz=1, epoch_count=epochs, lr_init=1e-3, lr_final=1e-4,
+                       warmup_steps=0, grad_cp=0, dataloader_shuffle=False, epoch_save=1, save_total_limit=limit,
+                       proj_dir=str(out), background_save=background, resume_from_checkpoint=resume)
+    model = tiny_rwkv()
+    if lora:
+        from rwkvtune import LoraConfig, get_peft_model
+        torch.manual_seed(0)
+        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=['receptance', 'key', 'value', 'output']))
+        config.use_lora, config.lora_save_mode = True, 'both'
+    trainer = SFTTrainer(model=model, args=config, train_dataset=Dataset.from_list(token_rows(4)),
+                         processing_class=types.SimpleNamespace())
+    trainer.trainer.callbacks.extend(callbacks)
+    trainer.train()
+    return trainer
+
+
+def tree(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file())
+
+
+@pytest.mark.parametrize('lora', (False, True))
+def test_a_run_leaves_the_checkpoints_of_one_that_waits(lora, tmp_path):
+    for background in (False, True):
+        fit(tmp_path / str(background), background, lora)
+    a, b = tmp_path / 'False', tmp_path / 'True'
+    assert tree(a) == tree(b) and not any(f.endswith('.tmp') for f in tree(b))
+    kept = {f.split('/')[0] for f in tree(b) if '/' in f}
+    assert {'rwkv7-epoch2', 'rwkv7-epoch3'} <= kept and 'rwkv7-epoch1' not in kept   # rotated
+    files = [f for f in tree(b) if f.endswith(('.ckpt', '.pth', '.bin'))]
+    assert len(files) == (6 if lora else 4)
+    for f in files:
+        x, y = load(a / f), load(b / f)
+        for s in (x, y):
+            s.pop('hyper_parameters', None)   # the run's options: its folder, and background_save itself
+        assert same(x, y), f
+
+
+def test_training_goes_on_while_a_checkpoint_is_written(tmp_path, monkeypatch):
+    """Nothing is written until the third epoch has begun; the older checkpoint goes only once the new one is whole."""
+    from lightning.pytorch.callbacks import Callback
+    go, events = threading.Event(), []
+
+    class Watch(Callback):
+        def on_train_epoch_start(self, trainer, pl_module):
+            if trainer.current_epoch == 1:   # epoch 1's checkpoint is still to be written
+                events.append(tree(tmp_path / 'run'))
+                go.set()
+    monkeypatch.setattr(background_save, 'save_whole', lambda *a: (go.wait(20), save_whole(*a)))
+    fit(tmp_path / 'run', True, limit=1, callbacks=[Watch()])
+    assert not any(f.endswith(('.ckpt', '.pth')) for f in events[0])
+    assert [f for f in tree(tmp_path / 'run') if f.endswith('.ckpt')] == ['rwkv7-epoch3/trainer_state.ckpt']
+
+
+def cut_short(end):
+    """What ``save_whole`` does on a run whose second checkpoint stops in the middle of its last file, the marker."""
+    writes = []
+
+    def write(obj, path):
+        writes.append(path)
+        if len(writes) == 4:
+            with open(f'{path}.tmp', 'wb') as f:
+                f.write(b'half')
+            end()
+        save_whole(obj, path)
+    return write
+
+
+def killed_run(out):
+    """In a process of its own: a run that is killed (SIGKILL) while it writes."""
+    background_save.save_whole = cut_short(lambda: os.kill(os.getpid(), signal.SIGKILL))
+    fit(out, True, epochs=2, limit=1)
+
+
+@pytest.mark.parametrize('how', ('disk full', 'killed'))
+def test_a_checkpoint_cut_short_is_not_one(how, tmp_path, monkeypatch):
+    """The disk fills up during the second checkpoint, or the process is killed: the first one stays, and resuming takes it."""
+    if how == 'killed':
+        code = f'import sys; sys.path.insert(0, {os.path.dirname(__file__)!r}); import test_background_save as t; t.killed_run({str(tmp_path / "run")!r})'
+        assert subprocess.run([sys.executable, '-c', code], capture_output=True).returncode == -signal.SIGKILL
+    else:
+        def full():
+            raise OSError('no space left on device')
+        monkeypatch.setattr(background_save, 'save_whole', cut_short(full))
+        with pytest.raises(OSError, match='no space'):
+            fit(tmp_path / 'run', True, epochs=2, limit=1)
+        monkeypatch.undo()
+    assert [f for f in tree(tmp_path / 'run') if f.endswith('.ckpt')] == ['rwkv7-epoch1/trainer_state.ckpt']
+    assert {'rwkv7-epoch1/model.pth', 'rwkv7-epoch2/model.pth', 'rwkv7-epoch2/trainer_state.ckpt.tmp'} <= set(tree(tmp_path / 'run'))
+    fit(tmp_path / 'whole', False, epochs=2)
+    fit(tmp_path / 'run', True, epochs=2, resume=str(tmp_path / 'run'))
+    a, b = (load(tmp_path / d / 'rwkv7-epoch2' / 'model.pth') for d in ('whole', 'run'))
+    assert same(dict(a), dict(b))
+
+
+def test_strategies_that_write_their_own_files_are_left_alone(tmp_path):
+    from lightning.pytorch.strategies import SingleDeviceStrategy
+    from rwkvtune.training.callbacks import TrainingCallback
+    from rwkvtune.training.sft_config import SFTConfig
+
+    class Own(SingleDeviceStrategy):
+        def save_checkpoint(self, *a, **k): pass
+    callback = TrainingCallback(SFTConfig(proj_dir=str(tmp_path), background_save=True))
+    trainer = lambda s: types.SimpleNamespace(strategy=s, is_global_zero=True)
+    assert callback._writes_in_background(trainer(SingleDeviceStrategy('cpu')))
+    assert not callback._writes_in_background(trainer(Own('cpu')))
+    assert TrainingCallback(SFTConfig(proj_dir=str(tmp_path))).saver is None   # off unless asked for
 
 
 def test_snapshot_leaves_other_values_alone():
