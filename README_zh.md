@@ -278,6 +278,8 @@ rwkvtune-create-hub \
 
 将 LoRA 适配器合并到基础模型。
 
+适配器里有 LoRA 矩阵，也有跟着一起训练的张量（`modules_to_save`，默认是各个 LayerNorm）。2026-12-23 之前写出的适配器只有 LoRA 矩阵，读取时会提示：它加上基础模型，和训练好的模型并不完全一样。适配器里有基础模型没有的张量、或形状对不上时会报错并列出名字。
+
 ```bash
 rwkvtune-merge-lora \
     --base-model models/rwkv7-g1d-0.1b \

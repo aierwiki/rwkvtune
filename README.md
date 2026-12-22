@@ -338,6 +338,8 @@ Available model configs:
 
 After training, merge LoRA adapter weights into the base model to produce a standalone model.
 
+An adapter holds the LoRA matrices and the tensors that were trained along with them (`modules_to_save`: the LayerNorms by default). One written before 2026-12-23 holds the LoRA matrices only, and reading it says so: with the base model it is not quite the model that was trained. A tensor of an adapter that is not the base model's, or has another shape, is an error that names it.
+
 ```bash
 rwkvtune-merge-lora \
     --base-model models/rwkv7-g1d-0.1b \

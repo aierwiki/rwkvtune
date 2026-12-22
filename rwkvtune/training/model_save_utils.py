@@ -16,6 +16,8 @@ import shutil
 from pathlib import Path
 from typing import Optional, Union, Any, Dict
 
+from rwkvtune.peft.peft_model import adapter_state_dict, merged_state_dict
+
 ADAPTER_WEIGHTS_NAME = "adapter_model.bin"
 ADAPTER_SAFE_WEIGHTS_NAME = "adapter_model.safetensors"
 ADAPTER_CONFIG_NAME = "adapter_config.json"
@@ -40,7 +42,9 @@ def save_model_with_config(
         if isinstance(model, dict):
             state_dict = model
         elif hasattr(model, 'state_dict'):
-            state_dict = model.state_dict()
+            # A model with LoRA layers is saved as the model it computes, by the names of the base model: with the names
+            # of its LoRA layers the file could not be read back (2026-12-23).
+            state_dict = merged_state_dict(model)
             if any(k.startswith("model.") for k in state_dict.keys()):
                 state_dict = {k[len("model."):] if k.startswith("model.") else k: v for k, v in state_dict.items()}
         else:
@@ -144,14 +148,10 @@ def save_model_checkpoint(
 
 
 def get_lora_state_dict(model: torch.nn.Module) -> Dict[str, torch.Tensor]:
-    """Get LoRA parameter state_dict."""
-    state_dict = model.state_dict()
-    lora_state_dict = {k: v for k, v in state_dict.items() if 'lora_' in k.lower()}
-    cleaned_state_dict = {}
-    for k, v in lora_state_dict.items():
-        clean_key = k.replace("model.", "") if k.startswith("model.") else k
-        cleaned_state_dict[clean_key] = v
-    return cleaned_state_dict
+    """What a LoRA run trains, for its adapter file: the LoRA matrices, and the tensors that are trained along with them
+    (``modules_to_save``: the LayerNorms by default), by their names in the base model. Before 2026-12-23 the file held the
+    LoRA matrices only: the base model with such an adapter is not the model that was trained."""
+    return {(k[len("model."):] if k.startswith("model.") else k): v for k, v in adapter_state_dict(model).items()}
 
 
 def save_lora_checkpoint(
@@ -182,8 +182,11 @@ def save_lora_checkpoint(
         print(f"Warning: No LoRA parameters found")
         return None
 
-    total_params = sum(p.numel() for p in lora_state_dict.values())
+    total_params = sum(p.numel() for k, p in lora_state_dict.items() if 'lora_' in k.lower())
     print(f"  LoRA parameters: {total_params / 1e6:.2f}M")
+    along = [k for k in lora_state_dict if 'lora_' not in k.lower()]
+    if along:
+        print(f"  Trained along with them, and saved with them: {len(along)} tensors")
 
     # Save weights
     if safe_serialization:
@@ -208,6 +211,13 @@ def save_lora_checkpoint(
         "task_type": "CAUSAL_LM",
         "inference_mode": True,
     }
+    # The settings of the LoRA that the model has, where they can be read off it. The caller's are a second copy of them:
+    # with none given, or with another rank or alpha in it, the file said something else than what was trained, and
+    # the adapter was merged with a wrong scaling or could not be read back.
+    actual = getattr(getattr(model, 'model', model), '_peft_config', None)
+    if actual is not None:
+        lora_config = {**(lora_config or {}), **{key: getattr(actual, key) for key in (
+            'r', 'lora_alpha', 'lora_dropout', 'target_modules', 'modules_to_save', 'use_rslora')}}
     if lora_config:
         adapter_config.update({
             "r": lora_config.get('r', 64),
@@ -286,9 +296,8 @@ def save_checkpoint_with_lora_support(
             if is_main_process:
                 print(f"  Saving complete model (merged LoRA)...")
 
-            if hasattr(model, 'merge_adapter'):
-                model.merge_adapter()
-
+            # save_model_with_config merges into a copy. (The LoRA used to be added to the weights of the model in training
+            # and taken off again after the save, which does not give the same weights back to the last bit.)
             model_config_obj = model.config if hasattr(model, 'config') else None
             weight_file = save_model_with_config(
                 model=lightning_module,
@@ -300,9 +309,6 @@ def save_checkpoint_with_lora_support(
                 save=save,
             )
             saved_files.append(weight_file)
-
-            if hasattr(model, 'unmerge_adapter'):
-                model.unmerge_adapter()
     else:
         model_config_obj = model.config if hasattr(model, 'config') else None
         weight_file = save_model_with_config(

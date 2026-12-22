@@ -68,6 +68,75 @@ def is_peft_model(model: nn.Module) -> bool:
     return getattr(model, '_is_peft_model', False)
 
 
+def _listed(names, most=20):
+    names = list(names)
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
+def base_names(model: nn.Module) -> Dict[str, str]:
+    """The names of the model's tensors by their names in the base model: a LoRA layer keeps the tensors of the layer it
+    wraps as ``base_layer``."""
+    return {name.replace('.base_layer.', '.'): name for name in model.state_dict()}
+
+
+def adapter_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """What a LoRA run trains, by names of the base model: the LoRA matrices, and the tensors that are trained along with
+    them (``modules_to_save``: the LayerNorms by default). With the base model they are the trained model; the LoRA
+    matrices alone are not. Empty if the model has no LoRA."""
+    trained = {name for name, p in model.named_parameters() if p.requires_grad}
+    state = model.state_dict()
+    lora = {name: tensor for name, tensor in state.items() if 'lora_' in name.lower()}
+    if not lora:
+        return {}
+    along = {name.replace('.base_layer.', '.'): tensor for name, tensor in state.items()
+             if name in trained and name not in lora}
+    return {**lora, **along}
+
+
+def merge_lora(state: Dict[str, torch.Tensor], model: nn.Module) -> Dict[str, torch.Tensor]:
+    """``state``, tensors by their names in ``model``, as the weights of the base model with the LoRA of ``model`` merged:
+    what ``AutoModel.from_pretrained`` reads. Nothing is changed in place."""
+    state = dict(state)
+    for name, module in model.named_modules():
+        weight = f"{name}.base_layer.weight"
+        if isinstance(module, LoraLinear) and weight in state and f"{name}.lora_A" in state:
+            a, b = state.pop(f"{name}.lora_A"), state.pop(f"{name}.lora_B")
+            if not module.merged:   # in host memory: a GPU in training need not hold these weights twice
+                state[weight] = (state[weight] + ((b @ a) * module.scaling).to(state[weight])).cpu()
+    return {name.replace('.base_layer.', '.'): tensor for name, tensor in state.items()}
+
+
+def merged_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """The weights of the model with its LoRA merged, by the names of the base model. The model stays as it is: adding
+    the LoRA to its weights and taking it off again afterwards does not give the same weights back to the last bit."""
+    return merge_lora(model.state_dict(), model)
+
+
+def read_adapter(path: Union[str, Path]) -> Dict[str, torch.Tensor]:
+    """The tensors of an adapter file: ``adapter_model.bin`` or ``.safetensors``, or the older ``lora_weights.pth``."""
+    if str(path).endswith('.safetensors'):
+        from safetensors.torch import load_file
+        return load_file(str(path))
+    state = torch.load(str(path), map_location='cpu')
+    return state.get('lora_state_dict', state)
+
+
+def load_adapter(model: nn.Module, state_dict: Dict[str, torch.Tensor], source="the adapter") -> List[str]:
+    """Put the tensors of an adapter into a model that has its LoRA layers: the LoRA matrices, and the tensors that were
+    trained along with them, by their names in the base model. Each has to be a tensor of the model, with its shape: a
+    ValueError names those that are not, and nothing is loaded then (they used to be left out without a word). Returns
+    the model's LoRA matrices that the adapter lacks; they stay as they are."""
+    names, own = base_names(model), model.state_dict()
+    stray = [name for name, tensor in state_dict.items() if name not in names or own[names[name]].shape != tensor.shape]
+    if stray:
+        raise ValueError(f"{source} does not fit this model: {len(stray)} of its {len(state_dict)} tensors are not the "
+                         f"model's, or have another shape: {_listed(stray)}")
+    # not the model's own load_state_dict, which reads how a whole model is stored off the names it is given
+    nn.Module.load_state_dict(model, {names[name]: tensor for name, tensor in state_dict.items()}, strict=False)
+    loaded = {names[name] for name in state_dict}
+    return [name for name in own if 'lora_' in name.lower() and name not in loaded]
+
+
 def load_peft_model(
     model: nn.Module,
     peft_model_path: Union[str, Path],
@@ -256,23 +325,9 @@ def _add_peft_methods(model: nn.Module, config: LoraConfig):
                 module.merge()
     
     def get_merged_state_dict() -> Dict[str, torch.Tensor]:
-        """
-        Get merged state_dict (without LoRA structure)
-        
-        Used for saving merged complete model, automatically:
-        - Removes lora_A and lora_B parameters
-        - Removes base_layer prefix, restores original parameter names
-        """
-        state_dict = {}
-        for name, param in model.named_parameters():
-            if 'lora_A' in name or 'lora_B' in name:
-                continue
-            if '.base_layer.' in name:
-                clean_name = name.replace('.base_layer.', '.')
-            else:
-                clean_name = name
-            state_dict[clean_name] = param.data.clone()
-        return state_dict
+        """The weights of the model with its LoRA merged, by the names of the base model (``merged_state_dict``), whether
+        ``merge_adapter`` was called before or not."""
+        return {name: tensor.clone() for name, tensor in merged_state_dict(model).items()}
     
     def unmerge_adapter():
         """Remove all LoRA weights from base layers"""
@@ -290,8 +345,8 @@ def _add_peft_methods(model: nn.Module, config: LoraConfig):
         return state_dict
     
     def save_lora_weights(path: str):
-        """Save LoRA weights"""
-        state_dict = get_lora_state_dict()
+        """Save what the LoRA run trains: the LoRA matrices and the tensors trained along with them."""
+        state_dict = {name: tensor.clone() for name, tensor in adapter_state_dict(model).items()}
         torch.save({
             'lora_state_dict': state_dict,
             'config': {
@@ -307,38 +362,28 @@ def _add_peft_methods(model: nn.Module, config: LoraConfig):
     
     def load_lora_weights(path: str):
         """
-        Load LoRA weights
+        Load an adapter file: its LoRA matrices and the tensors that were trained along with them (``load_adapter``:
+        a tensor of the file that is not the model's is an error).
         
         Automatically handles device and dtype matching with base model.
-        Supports adapter_model.bin and lora_weights.pth formats.
+        Supports adapter_model.bin, adapter_model.safetensors and lora_weights.pth formats.
         """
         device = next(model.parameters()).device
         dtype = next(model.parameters()).dtype
         
-        checkpoint = torch.load(path, map_location='cpu')
-        state_dict = checkpoint.get('lora_state_dict', checkpoint)
-        
-        missing_keys = []
-        for name, module in model.named_modules():
-            if isinstance(module, LoraLinear):
-                a_key = f"{name}.lora_A"
-                b_key = f"{name}.lora_B"
-                
-                if a_key in state_dict:
-                    weight = state_dict[a_key].to(device=device, dtype=dtype)
-                    module.lora_A.data.copy_(weight)
-                else:
-                    missing_keys.append(a_key)
-                
-                if b_key in state_dict:
-                    weight = state_dict[b_key].to(device=device, dtype=dtype)
-                    module.lora_B.data.copy_(weight)
-                else:
-                    missing_keys.append(b_key)
-        
+        state_dict = read_adapter(path)
+        missing_keys = load_adapter(model, state_dict, path)
         if missing_keys:
             import warnings
             warnings.warn(f"Missing LoRA weights: {missing_keys}")
+        
+        # An adapter written before 2026-12-23 holds the LoRA matrices only, whatever was trained along with them
+        names = base_names(model)
+        along = [name for name, own in names.items() if 'lora_' not in own.lower() and model.get_parameter(own).requires_grad]
+        absent = [name for name in along if name not in state_dict]
+        if absent:
+            print(f"Not in {path}, left as in the base model: {len(absent)} of the {len(along)} tensors that its settings "
+                  f"train besides LoRA (modules_to_save={config.modules_to_save}): {_listed(absent, 6)}")
         
         print(f"LoRA weights loaded: {path} (device: {device}, dtype: {dtype})")
     
