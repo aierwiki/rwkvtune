@@ -318,7 +318,8 @@ def test_a_micro_batch_never_waits_for_the_gpu(tok, look2):
 
     first, grads = step('default')
     again, same = step('error')   # raises at the first wait
-    assert first == again and all(torch.equal(grads[n], same[n]) for n in grads)
+    assert first == again   # the gradients only nearly: the backward of memory-efficient attention is not deterministic
+    assert all((grads[n] - same[n]).norm() <= 1e-2 * grads[n].norm() for n in grads)
 
 
 # ---------------------------------------------------------------- the tower one micro-batch ahead (trainer speed-up)

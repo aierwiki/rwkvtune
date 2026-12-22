@@ -56,6 +56,27 @@ def test_squared_relu_and_value_projection(trains, device):
     assert torch.equal(squared_relu_linear(h0, biased), biased(torch.relu(h0) ** 2))
 
 
+def gathered_in_hooks(module):
+    """``module`` as DeepSpeed's ZeRO stage 3 leaves it: its weight is there only while the module is being called."""
+    w = module.weight.data
+    empty = lambda *_: setattr(module.weight, 'data', w.new_empty(0))
+    module.register_forward_pre_hook(lambda *_: setattr(module.weight, 'data', w))
+    module.register_forward_hook(empty)
+    empty()
+    return module
+
+
+def test_a_module_with_hooks_is_called():
+    """2026-12-22: with ZeRO stage 3 the fused channel mix read the empty weight of a module it had not called."""
+    maps = [torch.nn.Linear(FFN, C, bias=False), torch.nn.Linear(C, FFN, bias=False)]
+    h, x = torch.randn(3, 32, FFN), torch.randn(3, 32, C)
+    ctx = ImageContext(mask=positions()[0], lora=adapter(4, 1))
+    run_all = lambda value, key: [squared_relu_linear(h, value), ctx.project('fv', 0, h, value, act=SquaredRelu), ctx.project('fk', 0, x, key)]
+    with torch.no_grad():
+        want = run_all(*maps)
+        assert all(same(a, b) for a, b in zip(run_all(*map(gathered_in_hooks, maps)), want))
+
+
 @devices
 @pytest.mark.parametrize('which', [(True, True), (True, False), (False, True)])
 def test_adapter_node_with_squared_relu(which, device):

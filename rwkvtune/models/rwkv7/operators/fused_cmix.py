@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .fused_relu2 import fused_relu2_supported, relu2
+from .plain import is_plain
 
 _ENV = "RWKVTUNE_FUSED_CMIX"
 
@@ -90,6 +91,6 @@ class _SquaredReluLinear(torch.autograd.Function):
 
 def squared_relu_linear(h, module):
     """``module(relu(h) ** 2)``, as one node when ``module`` is a plain linear map without bias."""
-    if type(module) is not torch.nn.Linear or module.bias is not None or module.weight.dtype != h.dtype:
+    if not is_plain(module, torch.nn.Linear) or module.bias is not None or module.weight.dtype != h.dtype:
         return module(relu2(h))
     return _SquaredReluLinear.apply(h.contiguous(), module.weight)

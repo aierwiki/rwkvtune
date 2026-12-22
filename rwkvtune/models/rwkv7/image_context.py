@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from rwkvtune.utils.transfer import upload
+from .operators.plain import is_plain
 
 
 class _RowsOffset(torch.autograd.Function):
@@ -255,7 +256,7 @@ class ImageContext:
         to hand to its later consumers: their gradient then joins the others' in the order autograd would add them.
         act: the same with act(x) in place of x (``fused_cmix.SquaredRelu``; not together with tap)."""
         w = getattr(module, 'weight', None)
-        if not self.adapters or type(module) is not torch.nn.Linear or module.bias is not None or w.requires_grad \
+        if not self.adapters or not is_plain(module, torch.nn.Linear) or module.bias is not None or w.requires_grad \
                 or not all(stacks.has(name) for stacks, _, _ in self.adapters):
             if act is not None:
                 x = act.apply(x)

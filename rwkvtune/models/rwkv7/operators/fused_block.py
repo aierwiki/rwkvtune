@@ -25,6 +25,7 @@ from torch import nn
 
 from ..image_context import ImageContext
 from . import fused_tmix
+from .plain import is_plain
 
 _ENV = "RWKVTUNE_FUSED_BLOCK"
 MAPS = ('r', 'k', 'v', 'o', 'fk', 'fv')   # the linear maps in the order of ``Map`` in block_op.cpp
@@ -38,10 +39,6 @@ def fused_block_requested() -> bool:
 def _ops():
     from .wkv_loader import load_cuda_operator_block
     return load_cuda_operator_block()
-
-
-def _plain(m, kind):
-    return type(m) is kind and not (m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks)
 
 
 class _Call:
@@ -59,15 +56,15 @@ def _collect(block, x, img):
     if none is None:
         none = _empty[x.device] = x.new_empty(0)
     ln1, ln2, ln_x = block.ln1, block.ln2, att.ln_x
-    if not (_plain(ln1, nn.LayerNorm) and _plain(ln2, nn.LayerNorm) and _plain(ln_x, nn.GroupNorm)
-            and _plain(att, type(att)) and _plain(ffn, type(ffn))) or att.head_size != fused_tmix.N:
+    if not (is_plain(ln1, nn.LayerNorm) and is_plain(ln2, nn.LayerNorm) and is_plain(ln_x, nn.GroupNorm)
+            and is_plain(att, type(att)) and is_plain(ffn, type(ffn))) or att.head_size != fused_tmix.N:
         return None
     a, m, f, c = att._parameters, att._modules, ffn._modules, _Call()
     maps, lora, scales = [], [], set()
     for i, mod in enumerate((m['receptance'], m['key'], m['value'], m['output'], f['key'], f['value'])):
         if type(mod) is not nn.Linear:   # a LoRA layer on every position, or something unknown
             from ....peft.lora.layer import LoraLinear
-            if not _plain(mod, LoraLinear):
+            if not is_plain(mod, LoraLinear):
                 return None
             if not (mod.disabled or mod.merged):
                 drop = mod.lora_dropout
@@ -77,7 +74,7 @@ def _collect(block, x, img):
                 lora[2 * i], lora[2 * i + 1] = mod.lora_A, mod.lora_B
                 scales.add(float(mod.scaling))
             mod = mod.base_layer
-        if not _plain(mod, nn.Linear) or mod._parameters.get('bias') is not None:
+        if not is_plain(mod, nn.Linear) or mod._parameters.get('bias') is not None:
             return None
         maps.append(mod._parameters['weight'])
     if len(scales) > 1:
