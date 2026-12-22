@@ -107,12 +107,16 @@ class ReaderRecipe:
     max_pixels: int = 1344 * 1344     # the tower's pixel budget per image (a pixel count); see pixel_budget
     boundary: bool = False            # the image delimiters' inputs are the reader's learned boundary vectors
     reread_strip: int = 0             # columns per strip of a re-read's second reading (0 = row by row)
+    look2_pass: bool = True           # the second look is conditioned on an RWKV pass over question + first look;
+                                      # False: on the question pass, as the first look (one RWKV pass less)
 
     def to_dict(self):
         d = asdict(self)
         for k in ('boundary', 'reread_strip'):   # off is not written: recipes without the option stay as they were
             if not d[k]:
                 del d[k]
+        if d['look2_pass']:   # likewise: the default is not written
+            del d['look2_pass']
         return d
 
     @property
@@ -203,10 +207,19 @@ def target_tokens(n, tmask):
     return n if tmask is None else max(1, sum(tmask))
 
 
-def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power):
+def turn_spans(mask):
+    """[(start, end)] of the runs of ones in a multi-turn target mask: one run per answer."""
+    edges = [i for i in range(len(mask) + 1) if bool(mask[i] if i < len(mask) else 0) != bool(mask[i - 1] if i else 0)]
+    return list(zip(edges[::2], edges[1::2]))
+
+
+def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power, turn_power=None):
     """The training loss from the last block's output h [B, T, C] (``VisionReaderRWKV.loss``; with pipeline parallel
     the last stage's): per sample the answer tokens' summed CE / n_tokens**len_power, mean over the batch.
     tgt: per sample (target start, length); idx [B, T] token ids; tmasks: per sample None or the multi-turn mask.
+    turn_power: weigh the answers of a multi-turn sample one by one, sum over its T answers of CE / n_tokens**len_power,
+    / T**turn_power (0: every answer counts as a sample of its own, 1: their mean). None: all its answer tokens as
+    one answer, i.e. eight short answers weigh about 1.7 times one.
     Returns (loss, answer tokens)."""
     losses, ntok = [], 0
     for i, (s, n) in enumerate(tgt):
@@ -215,7 +228,13 @@ def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power):
             ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
         else:   # multi-turn: only the assistant tokens count
             m = torch.tensor(tmasks[i], dtype=logits.dtype, device=logits.device)
-            ce = (F.cross_entropy(logits, idx[i, s:s + n], reduction='none') * m).sum()
+            ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='none') * m
+            if turn_power is not None:
+                spans = turn_spans(tmasks[i])
+                losses.append(sum(ce[a:b].sum() / (b - a) ** len_power for a, b in spans) / len(spans) ** turn_power)
+                ntok += target_tokens(n, tmasks[i])
+                continue
+            ce = ce.sum()
         nt = target_tokens(n, tmasks[i])
         losses.append(ce / nt ** len_power)  # 0.5: InternVL-style sqrt; 1.0: per-sample mean
         ntok += nt
@@ -244,8 +263,10 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
     rank = sd['lora.A_r'].shape[1] if had else rank
     if rank and model.reader.lora is None:
         model.enable_lora(rank)
+    if 'look2_lora.A_r' in sd and model.reader.look2_lora is None:
+        model.enable_look2_lora(sd['look2_lora.A_r'].shape[1])
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.')) for k in missing), (
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.')) for k in missing), (
         missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
@@ -355,6 +376,14 @@ class VisionReaderRWKV(nn.Module):
         cfg = self.rwkv.config
         return self.reader.enable_lora(cfg.n_layer, cfg.n_embd, self.rwkv.blocks[0].ffn.key.weight.shape[0], rank)
 
+    def enable_look2_lora(self, rank):
+        """The second look's own adapter, from zero: no output changes at first. Needs a second look that the first
+        look's LoRA leaves alone (recipe.lora_skip_second)."""
+        if not (self.two_look_k and self.recipe.lora_skip_second):
+            raise ValueError('a second-look LoRA needs two_look_k > 0 and lora_skip_second')
+        cfg = self.rwkv.config
+        return self.reader.enable_look2_lora(cfg.n_layer, cfg.n_embd, self.rwkv.blocks[0].ffn.key.weight.shape[0], rank)
+
     # ---------------------------------------------------------------- sequences
     def prompt_parts(self, question, has_image, fmt=None, think=False):
         """(before the image, image opener, after the image) token ids; fmt: None (recipe default), 'qiq',
@@ -415,8 +444,10 @@ class VisionReaderRWKV(nn.Module):
             self.run_rwkv(self.embed(idx), ctx)
         q, q_mask = self.reader.question(ctx.hidden, mask)
         embeds, state = self.reader(grids, Ks, q, q_mask)
-        if self.two_look_k:
+        if self.two_look_k and self.recipe.look2_pass:
             embeds, state = self._second_look(q_ids, embeds, state, grids)
+        elif self.two_look_k:
+            embeds, state = self.join_looks(embeds, state, *self.reader(grids, self.second_look_ks(grids), q, q_mask))
         return self.strip_readings(embeds, state, grids, Ks, strips) if strips else (embeds, state)
 
     def strip_readings(self, embeds, state, grids, Ks, strips):
@@ -576,14 +607,17 @@ class VisionReaderRWKV(nn.Module):
             x = x.index_put((bi, ti), torch.cat(embeds).to(x.dtype))
             lora_mask = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev).index_put(
                 (bi, ti), torch.ones(len(bi), dtype=torch.bool, device=dev))
+            look2 = None if self.reader.look2_lora is None else torch.zeros_like(lora_mask)
             if self.recipe.lora_skip_second and self.two_look_k:
-                # the second look (coarse, question-and-state-conditioned) goes through the original weights;
-                # the LoRA only writes the first, detailed look (of every image)
+                # the second look (coarse, question-and-state-conditioned) goes through the original weights, or
+                # through its own adapter; the LoRA only writes the first, detailed look (of every image)
                 j = 0
                 for i, segs in enumerate(img_pos):
                     for s, k in segs:
                         k2 = embeds[j].k2   # AttributeError here means the embeds were rebuilt after reading
                         lora_mask[i, s + k - k2:s + k] = False
+                        if look2 is not None:
+                            look2[i, s + k - k2:s + k] = True
                         j += 1
             inject = None
             if state is not None:
@@ -591,7 +625,8 @@ class VisionReaderRWKV(nn.Module):
                 for layer, vecs in zip(self.reader.state_layers, state):
                     z = torch.zeros(len(seqs), T, C, dtype=x.dtype, device=dev)
                     inject[layer] = z.index_put((bi, ti), torch.cat(vecs).to(x.dtype))
-            ctx = ImageContext(mask=lora_mask, lora=self.reader.lora, inject=inject)
+            ctx = ImageContext(mask=lora_mask, lora=self.reader.lora, inject=inject, mask2=look2,
+                               lora2=self.reader.look2_lora)
         return x, ctx, tgt, [len(s) for s in seqs], idx
 
     # ---------------------------------------------------------------- training loss
@@ -692,11 +727,12 @@ class VisionReaderRWKV(nn.Module):
             items.append(it)
         return items
 
-    def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None):
+    def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
         message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
-        Loss per sample = sum of answer-token CE / n_tokens**len_power; mean over the batch."""
+        Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power: see ``answer_loss``); mean over the
+        batch."""
         imgs = [b for b in batch if sample_images(b)]
         embeds, state = [], None
         if imgs:
@@ -710,7 +746,7 @@ class VisionReaderRWKV(nn.Module):
         if grad_ckpt == 'auto':  # recompute only when the batch is too large to keep all activations
             grad_ckpt = x.shape[0] * x.shape[1] > self.grad_ckpt_tokens
         h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16)
-        loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power)
+        loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power)
         return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
 
     # ---------------------------------------------------------------- generation

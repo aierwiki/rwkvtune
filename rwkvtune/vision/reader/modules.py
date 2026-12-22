@@ -137,6 +137,10 @@ class Reader(nn.Module):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
         self.lora = None  # optional image-position LoRA for the frozen RWKV (ImageLoRA)
+        # Optional adapter of the second look's positions (2026-12-22), an ImageLoRA of its own. The second look is read
+        # after the whole image: with the original weights there (recipe.lora_skip_second) nothing trainable runs once
+        # all of the image has been seen. Image positions only, like the first look's.
+        self.look2_lora = None
         # Optional learned prefix (2026-12-14, approved by the user): P trainable input vectors placed before the
         # question whenever an image is present. Inputs only, like the image embeddings: no RWKV parameter
         # changes, and nothing is added without an image.
@@ -153,6 +157,10 @@ class Reader(nn.Module):
     def enable_lora(self, n_layer, n_embd, ffn_dim, rank):
         self.lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
         return self.lora
+
+    def enable_look2_lora(self, n_layer, n_embd, ffn_dim, rank):
+        self.look2_lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
+        return self.look2_lora
 
     def question(self, hidden, mask):
         """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]."""

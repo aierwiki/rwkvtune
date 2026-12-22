@@ -213,7 +213,8 @@ def train_step(model, opt, params, feed, args, timer=NULL_TIMER, lr=None):
             with torch.autocast('cuda', dtype=torch.bfloat16):
                 loss, info = model.loss(batch, use_state=not args.no_state,
                                         grad_ckpt='auto' if args.grad_ckpt else False,
-                                        prepared=prepared, len_power=args.len_power, grids=grids)
+                                        prepared=prepared, len_power=args.len_power, grids=grids,
+                                        turn_power=getattr(args, 'turn_power', None))
         with timer.phase('backward'):
             (loss * w).backward()
         total += loss.item() * w

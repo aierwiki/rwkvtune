@@ -800,8 +800,11 @@ class Pipeline:
             with torch.no_grad():
                 x = model.embed(idx)
             h = yield from self._mix_pass(m, 'q', model, x, None, rec)
-            embeds, state = reader(grids, Ks, reader.q_in(h), mask)
-            if model.two_look_k:
+            q = reader.q_in(h)
+            embeds, state = reader(grids, Ks, q, mask)
+            if model.two_look_k and not model.recipe.look2_pass:
+                embeds, state = model.join_looks(embeds, state, *reader(grids, model.second_look_ks(grids), q, mask))
+            elif model.two_look_k:
                 x, img, mask = model.second_look_inputs(q_ids, embeds)
                 h = yield from self._mix_pass(m, 's', model, x, img, rec)
                 e2, s2 = reader(grids, model.second_look_ks(grids), reader.q_in(h), mask)
@@ -1000,7 +1003,7 @@ class Pipeline:
             return
         rwkv = self.rwkv
         loss, _ = answer_loss(lambda h: rwkv.head(rwkv.ln_out(h)), xo, meta['tgt'], idx, meta['tmasks'],
-                              args.len_power)
+                              args.len_power, getattr(args, 'turn_power', None))
         with torch.autocast('cuda', enabled=False):   # as train.accumulate: (loss * w).backward() after its region
             weighted = loss * meta['weight']
         _backward([weighted], [None])

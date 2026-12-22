@@ -77,6 +77,19 @@ columns instead of row by row (``modules.strip_order``; W = 1: column by column;
 on its own grid), the reader's vectors and the sequence length unchanged. The checkpoint's recipe carries it
 (``reread_strip``), so the exported directory and rwkvserve re-read the same way. --resume without the option keeps the
 checkpoint's, with it the option wins (0 turns it off); --init does not take it over from the initial weights' run.
+
+Second look (2026-12-22): --look2-lora-rank R gives the second look's positions a LoRA of their own (from zero;
+``modules.Reader.look2_lora``). --look2-pass 0 conditions the second look on the question pass instead of an RWKV pass
+over question + first look: that pass (no gradient) is about a quarter of a step, and the reader's cross-attention
+that uses it is nearly closed after training. The recipe carries it (``look2_pass``), rwkvserve follows; --resume
+without the option keeps the checkpoint's.
+
+Several questions per image (2026-12-22): a row of kind 'multi' (``turns`` = more independent questions about its
+image) is asked in a new random order at every draw (``data.SampleFormat``). Reading an image costs a thousand
+tokens and a short answer trains a few, so such rows train several answers per reading. --turn-power Q weighs the
+answers of every multi-turn row one by one (``model.answer_loss``); without it they share one answer's weight.
+Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
+cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
 import argparse
 import glob
@@ -175,7 +188,8 @@ def accumulate(model, feed, args, samples=None):
         with torch.autocast('cuda', dtype=torch.bfloat16):
             loss, info = model.loss(batch, use_state=not args.no_state,
                                     grad_ckpt='auto' if args.grad_ckpt else False,
-                                    prepared=prepared, len_power=args.len_power, grids=grids)
+                                    prepared=prepared, len_power=args.len_power, grids=grids,
+                                    turn_power=getattr(args, 'turn_power', None))
         (loss * w).backward()
         part = loss.detach().float() * w
         total_t = part if total_t is None else total_t + part
@@ -214,12 +228,14 @@ def keep_checkpoint_pixels(recipe, ck_recipe, tower=None):
     return True
 
 
-def lr_at(step, total, peak, warmup):
-    """Linear warm-up, then cosine to 10% of the peak at `total`."""
+def lr_at(step, total, peak, warmup, start=0, floor=0.1):
+    """Linear warm-up, then cosine to `floor` (10%) of the peak at `total`. start: the step the schedule begins at (a
+    restart of a resumed run, --lr-from; warmup counts from there); steps before it get the first warm-up step's."""
+    step, total = max(0, step - start), total - start
     if step < warmup:
         return peak * (step + 1) / warmup
     p = (step - warmup) / max(1, total - warmup)
-    return peak * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, p))))
+    return peak * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, p))))
 
 
 def grow_lora(model, opt, rank):
@@ -259,12 +275,14 @@ def grow_prefix(model, opt, n):
 
 
 def order_groups(opt, reader):
-    """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary.
+    """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary,
+    second-look LoRA.
     A checkpoint's optimizer state is matched to the groups by position, and a resumed run builds the groups its
     checkpoint has in this order before loading it; so a group that is new on resume, added after the loaded ones,
     moves to its place here (the optimizer's per-parameter state follows the parameters, not the positions)."""
     heads = [None if reader.lora is None else reader.lora.A_r, reader.prefix,
-             None if reader.boundary is None else reader.boundary.open]
+             None if reader.boundary is None else reader.boundary.open,
+             None if reader.look2_lora is None else reader.look2_lora.A_r]
     opt.param_groups[2:] = sorted(opt.param_groups[2:],
                                   key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
@@ -280,7 +298,10 @@ def parse_args(argv=None):
     ap.add_argument('--batch', type=int, default=64, help='samples per optimizer step')
     ap.add_argument('--token-budget', type=int, default=8000, help='micro-batch size x longest sequence (est. tokens)')
     ap.add_argument('--lr', type=float, default=2e-4)
-    ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps')
+    ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps (with --lr-from: of the steps after it)')
+    ap.add_argument('--lr-from', type=int, default=0, help='step the learning-rate schedule starts at: a restart of a resumed run '
+                    '(warm-up, then cosine to --steps); 0: the run\'s first step')
+    ap.add_argument('--lr-floor', type=float, default=0.1, help='final learning rate as a share of the peak')
     ap.add_argument('--wd', type=float, default=0.05)
     ap.add_argument('--len-power', type=float, default=0.5, help='per-sample loss = sum CE / n**p')
     ap.add_argument('--grad-ckpt', action='store_true', help='recompute RWKV blocks in backward for large micro-batches')
@@ -295,6 +316,13 @@ def parse_args(argv=None):
     ap.add_argument('--lora-skip-second', type=int, default=1, help='1: the second look runs the original weights')
     ap.add_argument('--lora-rank', type=int, default=0, help='image-position LoRA rank (0 = off; grows on resume)')
     ap.add_argument('--lora-lr-mult', type=float, default=1.0)
+    ap.add_argument('--look2-lora-rank', type=int, default=0, help='rank of the second look\'s own LoRA, image positions '
+                    'too (0 = off: the second look runs the original weights; from zero on resume)')
+    ap.add_argument('--look2-lora-lr-mult', type=float, default=None, help='default: --lora-lr-mult')
+    ap.add_argument('--look2-pass', type=int, choices=(0, 1), default=None, help='condition the second look on an RWKV pass '
+                    'over question + first look (1, the default of a new run) or on the question pass (0)')
+    ap.add_argument('--turn-power', type=float, default=None, metavar='Q', help='weigh the T answers of a multi-turn row '
+                    'one by one: their sum / T ** Q (default: all their tokens as one answer)')
     ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
     ap.add_argument('--boundary', action='store_true',
@@ -388,6 +416,7 @@ def main(argv=None):
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
+                          look2_pass=args.look2_pass != 0,
                           **pixel_budget(args.max_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
@@ -420,6 +449,14 @@ def main(argv=None):
         opt.add_param_group({'params': list(b.parameters()), 'weight_decay': 0.0, 'lr_mult': args.boundary_lr_mult})
         print(f'learned image boundary: {b.open.shape[0]} + {b.close.shape[0]} vectors', flush=True)
 
+    def add_look2_group():
+        a = model.reader.look2_lora
+        if pipe is not None:   # the stages are sent the first look's LoRA only
+            raise ValueError('a second-look LoRA is not supported with --pp')
+        mult = args.lora_lr_mult if args.look2_lora_lr_mult is None else args.look2_lora_lr_mult
+        opt.add_param_group({'params': list(a.parameters()), 'weight_decay': 0.0, 'lr_mult': mult})
+        print(f'second-look LoRA: rank {a.rank}, {sum(p.numel() for p in a.parameters()) / 1e6:.1f}M parameters', flush=True)
+
     step, ck = 0, None
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
@@ -429,17 +466,23 @@ def main(argv=None):
         if args.reread_strip is None and (ck.get('recipe') or {}).get('reread_strip'):
             recipe.reread_strip = ck['recipe']['reread_strip']
             print(f'strip order of the checkpoint kept: reread_strip {recipe.reread_strip}', flush=True)
+        if args.look2_pass is None and not (ck.get('recipe') or {}).get('look2_pass', True):
+            recipe.look2_pass = False
+            print('second look of the checkpoint kept: conditioned on the question pass', flush=True)
         if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
         had_prefix = 'prefix' in ck['reader']
         had_boundary = 'boundary.open' in ck['reader']
+        had_look2 = 'look2_lora.A_r' in ck['reader']
         if had_lora:
             add_lora_group()
         if had_prefix:
             add_prefix_group()
         if had_boundary:
             add_boundary_group()
+        if had_look2:
+            add_look2_group()
         opt.load_state_dict(ck['opt'])
         if args.prefix and not had_prefix:
             model.enable_prefix(args.prefix)
@@ -454,6 +497,9 @@ def main(argv=None):
         if args.boundary and not had_boundary:   # new on resume: from the delimiter tokens' embeddings
             model.enable_boundary()
             add_boundary_group()
+        if args.look2_lora_rank and not had_look2:   # new on resume: from zero, no output changes at first
+            model.enable_look2_lora(args.look2_lora_rank)
+            add_look2_group()
         order_groups(opt, model.reader)
         step = ck['step']
         print(f'resumed from step {step}', flush=True)
@@ -472,12 +518,19 @@ def main(argv=None):
             model.enable_boundary()
         if model.reader.boundary is not None:
             add_boundary_group()
+        if args.look2_lora_rank and model.reader.look2_lora is None:
+            model.enable_look2_lora(args.look2_lora_rank)
+        if model.reader.look2_lora is not None:
+            add_look2_group()
     if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
         dp.broadcast_(model.reader.parameters())
 
     files = expand_mix(args.data, log=lambda m: print(m, flush=True))
     rows = iter(ShardStream(files, seed=args.seed + step, rank=rank, world=world))
-    warmup = max(1, int(args.warmup * args.steps))
+    warmup = max(1, int(args.warmup * (args.steps - args.lr_from)))
+    if args.lr_from:
+        print(f'learning rate: schedule restarted at step {args.lr_from}, peak {args.lr:g}, warm-up {warmup} steps, cosine to '
+              f'{args.lr * args.lr_floor:g} at step {args.steps}', flush=True)
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
@@ -525,7 +578,7 @@ def main(argv=None):
     running, t0, tok, seq = None, time.time(), 0, 0
     while step < args.steps:
         for g in opt.param_groups:
-            g['lr'] = lr_at(step, args.steps, args.lr, warmup) * g.get('lr_mult', 1.0)
+            g['lr'] = lr_at(step, args.steps, args.lr, warmup, args.lr_from, args.lr_floor) * g.get('lr_mult', 1.0)
         opt.zero_grad(set_to_none=True)
         if pipe is None:
             total_t, n_tok, n_seq = accumulate(model, feed, args, args.batch // world)
@@ -540,6 +593,8 @@ def main(argv=None):
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
         if model.reader.lora is not None:
             torch.nn.utils.clip_grad_norm_(model.reader.lora.parameters(), 1.0)
+        if model.reader.look2_lora is not None:
+            torch.nn.utils.clip_grad_norm_(model.reader.look2_lora.parameters(), 1.0)
         opt.step()
         step += 1
         if w_ema is not None:

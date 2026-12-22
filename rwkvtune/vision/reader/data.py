@@ -2,7 +2,9 @@
 micro-batches. Ported from the vision RWKV project (``vrwkv/data.py`` and the data half of ``vrwkv/train.py``).
 
 Unified sample (parquet columns): image (bytes), question (str), answer (str), source (str),
-kind ('mc' | 'short' | 'long'), optional turns (JSON list of [question, answer] about the same image).
+kind ('mc' | 'short' | 'long' | 'multi'), optional turns (JSON list of [question, answer] about the same image).
+kind 'multi' (2026-12-22, ``vrwkv/convert_fv2.py`` group=1): the question and the turns are independent questions about
+the image; every draw asks them in a new random order (so another one is the first, the one the reading is done with).
 Several images in one user message (agent screenshots, ``vrwkv/gen_multi.py``): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
@@ -188,6 +190,12 @@ class SampleFormat:
         except Exception:
             return None
         im = ims[0]
+        if r.get('kind') == 'multi' and r.get('turns'):   # independent questions about one image: a new order every time
+            qas = [(r['question'], r['answer'])] + [tuple(x) for x in json.loads(r['turns'])]
+            rng.shuffle(qas)
+            qas = [shuffle_options(q, a) if len(a) == 1 and a.isupper() and rng.random() < self.mc_shuffle else (q, a)
+                   for q, a in qas]
+            r = dict(r, question=qas[0][0], answer=qas[0][1], turns=json.dumps(qas[1:], ensure_ascii=False))
         q, a = reclean(r['question']), r['answer'][:self.max_answer_chars]
         think = (r.get('think') or '').strip()[:self.max_answer_chars]
         if r.get('kind') == 'mc':

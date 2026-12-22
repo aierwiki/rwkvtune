@@ -37,6 +37,8 @@ def reader_config(sd, n_layer, d_rwkv, d_vis):
            'ffn_dim': int(sd['lora.A_fv'].shape[2]) if 'lora.A_fv' in sd else 0}
     if 'boundary.open' in sd:
         cfg['boundary'] = [int(sd['boundary.open'].shape[0]), int(sd['boundary.close'].shape[0])]
+    if 'look2_lora.A_r' in sd:   # like 'boundary': only when the reader has it
+        cfg['look2_lora_rank'], cfg['ffn_dim'] = int(sd['look2_lora.A_r'].shape[1]), int(sd['look2_lora.A_fv'].shape[2])
     return cfg
 
 
@@ -49,6 +51,8 @@ def build_reader(cfg, state_layers):
         reader.enable_boundary(*(torch.zeros(n, cfg['d_rwkv']) for n in cfg['boundary']))
     if cfg['lora_rank']:
         reader.enable_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['lora_rank'])
+    if cfg.get('look2_lora_rank'):
+        reader.enable_look2_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['look2_lora_rank'])
     return reader
 
 
