@@ -156,13 +156,21 @@ class RWKV7InfctxLightningModule(ResumeHooks, pl.LightningModule):
             opt = self.optimizers()
             groups = getattr(opt, "optimizer", opt).param_groups
             p0 = next((p for p in self.parameters() if p.requires_grad), None)
-            if p0 is not None:
+            if p0 is not None and self._held_by_deepspeed():
+                # DeepSpeed stage 3: a parameter is there inside a forward pass only, so a small one gives the zero
+                # (see RWKV7LightningModule.training_step)
+                config, idx = self.config, batch["input_ids"][:1, :16]
+                states = BlockStateList.create(config.n_layer, 1, config.n_embd, config.dim_att // config.head_size_a,
+                                               idx.device, self.model.emb.weight.dtype)
+                logits, _, _ = self.model.forward_infctx(idx, states.shift_states, states.wkv_states)
+                self.manual_backward(torch.nan_to_num(logits.float()).sum() * 0.0)
+            elif p0 is not None:
                 self.manual_backward(p0.view(-1)[0].float() * 0.0)
             saved = [(g["lr"], g.get("weight_decay", 0.0)) for g in groups]
             for g in groups:
                 g["lr"], g["weight_decay"] = 0.0, 0.0
             opt.step()
-            opt.zero_grad(set_to_none=True)
+            opt.zero_grad()   # no arguments: the FusedAdam of DeepSpeed, which a GPU gets where it is installed, takes none
             for g, (lr, wd) in zip(groups, saved):
                 g["lr"], g["weight_decay"] = lr, wd
             return None
@@ -503,8 +511,8 @@ class RWKV7InfctxLightningModule(ResumeHooks, pl.LightningModule):
                 adamw_mode=(config.weight_decay > 0),
                 amsgrad=False
             )
-        elif DEEPSPEED_AVAILABLE:
-            # FusedAdam
+        elif DEEPSPEED_AVAILABLE and self.device.type == 'cuda':
+            # FusedAdam (GPU only, as in RWKV7LightningModule: on the CPU it stops at its first step)
             optimizer = FusedAdam(
                 optim_groups,
                 lr=config.lr_init,

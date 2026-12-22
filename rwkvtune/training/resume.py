@@ -45,12 +45,19 @@ class ResumeHooks:
         if not self.disable_optimizer_resume:
             restore_optimizer_state(self.trainer, path, self.resume_weights_too)
 
+    def _held_by_deepspeed(self) -> bool:
+        """Whether DeepSpeed keeps the parameters to itself (stage 3): outside a forward pass they are empty then."""
+        return any(hasattr(p, 'ds_tensor') for p in self.parameters())
+
     def _resume_before_first_trained_step(self):
         """Called by every step that trains: the first one of a resumed run puts the checkpoint's state back."""
         if self.global_step == self.skip_until_step and self.resume_checkpoint_path:
             if self.resume_model_weights_path:
                 path, self.resume_model_weights_path = self.resume_model_weights_path, None
-                load_run_weights(self, path, path)
+                # Not where DeepSpeed holds the parameters: the weights went in before it took them, and the steps that
+                # were passed over leave them as they are.
+                if not self._held_by_deepspeed():
+                    load_run_weights(self, path, path)
             self._reload_optimizer_state()
 
 

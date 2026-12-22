@@ -124,7 +124,12 @@ class RWKV7LightningModule(ResumeHooks, pl.LightningModule):
         if self.global_step < self.skip_until_step:
             dummy_loss = torch.zeros((), device=self.device, dtype=torch.float32)
             p0 = next((p for p in self.parameters() if p.requires_grad), None)
-            if p0 is not None:
+            if p0 is not None and self._held_by_deepspeed():
+                # DeepSpeed stage 3: a parameter is there inside a forward pass only, so a small one gives the zero.
+                # (One element of the parameter was read here, which is empty then: such a run could not be resumed.)
+                logits = self(batch["input_ids"][:1, :16])
+                dummy_loss = dummy_loss + torch.nan_to_num(logits.float()).sum() * 0.0
+            elif p0 is not None:
                 dummy_loss = dummy_loss + p0.view(-1)[0].float() * 0.0
             return dummy_loss
 

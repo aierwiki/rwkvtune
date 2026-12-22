@@ -129,3 +129,71 @@ def test_what_cannot_be_restored_is_said(tmp_path, capsys):
             opt.param_groups[0]['lr'] = 7.
     trainer.strategy = Engine('cpu')
     assert restore_optimizer_state(trainer, 'folder') and trainer.strategy.path == 'folder' and opt.param_groups[0]['lr'] == 1e-2
+
+
+@pytest.mark.parametrize('infctx', [False, True])
+def test_the_steps_passed_over_where_deepspeed_holds_the_parameters(infctx, tmp_path):
+    """DeepSpeed stage 3 keeps the parameters to itself: outside a forward pass they are empty. A step that is passed over
+    read one element of a parameter for its zero, so such a run could not be resumed (IndexError). The zero comes from a
+    small forward pass there; the steps go by and leave the weights as they are; and the weights are not loaded a second
+    time at the first step that trains (they went in before DeepSpeed took the parameters, which a load cannot reach).
+    With DeepSpeed itself: tests/test_deepspeed.py."""
+    from test_starting_weights import infctx_module
+    from test_training_fixes import fit_module
+    from rwkvtune.training.lightning_module import RWKV7LightningModule
+    if infctx:
+        module = infctx_module(tiny_rwkv())
+    else:
+        module = RWKV7LightningModule(SFTConfig(accelerator='cpu', precision='fp32', lr_init=1e-2, weight_decay=0.1, grad_cp=0),
+                                      model=tiny_rwkv())
+    for p in module.parameters():
+        p.ds_tensor = None   # as DeepSpeed marks the parameters it holds
+    seen, name = [], 'forward_infctx' if infctx else 'forward'
+    inner = getattr(module.model, name)
+    setattr(module.model, name, lambda idx, *args, **kwargs: (seen.append(tuple(idx.shape)), inner(idx, *args, **kwargs))[1])
+    module.set_skip_steps(2)
+    module.set_disable_optimizer_resume(True)
+    module.set_resume_checkpoint_path(str(tmp_path / 'trainer_state.ckpt'))
+    module.set_resume_model_weights_path(str(tmp_path / 'model.pth'))   # not there: reading it would be an error
+    before = {n: p.detach().clone() for n, p in module.named_parameters()}
+    trainer = fit_module(module, token_rows(2), max_steps=2)
+    assert trainer.global_step == 2 and seen == [(1, 16), (1, 16)]   # one small forward pass a step, none of the batch
+    assert all(torch.equal(p, before[n]) for n, p in module.named_parameters())
+    module._resume_before_first_trained_step()
+    assert module.resume_model_weights_path is None and module.resume_checkpoint_path is None
+    for p in module.parameters():
+        del p.ds_tensor
+    module.set_resume_checkpoint_path(str(tmp_path / 'trainer_state.ckpt'))
+    module.set_resume_model_weights_path(str(tmp_path / 'model.pth'))
+    with pytest.raises(FileNotFoundError):   # elsewhere the weights are loaded once more
+        module._resume_before_first_trained_step()
+
+
+def test_the_steps_passed_over_with_an_optimizer_that_clears_its_gradients_its_own_way():
+    """Where DeepSpeed is installed a GPU gets its FusedAdam, whose ``zero_grad`` takes no arguments: the steps that a
+    resumed run of infinite-context training passes over called it with one, and the run stopped there."""
+    from test_starting_weights import infctx_module
+    from test_training_fixes import fit_module
+
+    class Fused(torch.optim.Adam):
+        def zero_grad(self):
+            super().zero_grad()
+    module = infctx_module(tiny_rwkv())
+    module.configure_optimizers = lambda: Fused(module.parameters(), lr=1e-2)
+    module.set_skip_steps(2)
+    assert fit_module(module, token_rows(3), max_steps=3).global_step == 3
+
+
+def test_infinite_context_training_on_the_cpu_where_deepspeed_is_installed(monkeypatch):
+    """Its module took the FusedAdam of DeepSpeed whatever the device, where the other modules ask for a GPU: on the CPU
+    that optimizer stops at its first step (``expected input to be on cuda``)."""
+    from test_starting_weights import infctx_module
+    from test_training_fixes import fit_module
+    from rwkvtune.training import lightning_module_infctx
+
+    class Fused:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError('the optimizer of a GPU, for a run on the CPU')
+    monkeypatch.setattr(lightning_module_infctx, 'DEEPSPEED_AVAILABLE', True)
+    monkeypatch.setattr(lightning_module_infctx, 'FusedAdam', Fused)
+    assert fit_module(infctx_module(tiny_rwkv()), token_rows(2), max_steps=2).global_step == 2
