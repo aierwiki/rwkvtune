@@ -27,9 +27,13 @@ image or several (at most REREAD_MAX_IMAGES: rwkvserve serves 16 image segments 
 thinking; not one whose question is empty (rwkvserve re-reads only a message with text). Its K per image is the one the
 sample has without the option (``pick_k``; ``multi_k`` over its images when it has several), the same for both
 readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
+Places (2026-12-23, the trainer's --places): where on its picture a question's answer stands, for the questions where that is
+known (an OCR found the one line that prints it, the answer is a point, ...). ``Places`` holds them in a file of their own,
+found by the picture's bytes and the question's text, so shards need no change and any source of them can be added.
 """
 import contextlib
 import glob
+import hashlib
 import io
 import json
 import os
@@ -173,6 +177,33 @@ def expand_mix(spec, log=print):
     return files
 
 
+class Places:
+    """Where the answers stand: files (comma-separated globs) of JSON lines {"image": md5 of the picture's bytes as the shard has
+    them (hex), "question": the question's text as the shard has it, "boxes": [[x0, y0, x1, y1], ...]}, shares of the picture's
+    width and height."""
+
+    def __init__(self, files):
+        self.boxes = {}
+        for pattern in files.split(','):
+            found = sorted(glob.glob(pattern))
+            if not found:
+                raise FileNotFoundError(f'no file of places: {pattern}')
+            for path in found:
+                with open(path) as f:
+                    for line in f:
+                        r = json.loads(line)
+                        self.boxes[r['image'], r['question']] = r['boxes']
+        self.images = {image for image, _ in self.boxes}
+
+    def __len__(self):
+        return len(self.boxes)
+
+    def __call__(self, blob, question):
+        """The boxes of a question about the picture with these bytes, or None."""
+        image = hashlib.md5(blob).hexdigest()
+        return self.boxes.get((image, question)) if image in self.images else None
+
+
 REREAD_MAX_IMAGES = 8   # rwkvserve's ReaderRunner.max_images (16 image segments a conversation) / 2 readings
 
 
@@ -182,10 +213,12 @@ class SampleFormat:
     image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it).
     think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
     first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
-    a row with the think_open column. The draw is the row's last one and only made for such rows."""
+    a row with the think_open column. The draw is the row's last one and only made for such rows.
+    places: a ``Places`` (--places): a one-image item whose (first) question it knows gets 'boxes'; no draw."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=()):
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), places=None):
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
+        self.places = places
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
 
     def asked_to_think(self, r, rng):
@@ -204,9 +237,11 @@ class SampleFormat:
         except Exception:
             return None
         im = ims[0]
+        asked = r['question']   # as the shard has it: ``places`` knows it by this text
         if r.get('kind') == 'multi' and r.get('turns'):   # independent questions about one image: a new order every time
             qas = [(r['question'], r['answer'])] + [tuple(x) for x in json.loads(r['turns'])]
             rng.shuffle(qas)
+            asked = qas[0][0]
             qas = [shuffle_options(q, a) if len(a) == 1 and a.isupper() and rng.random() < self.mc_shuffle else (q, a)
                    for q, a in qas]
             r = dict(r, question=qas[0][0], answer=qas[0][1], turns=json.dumps(qas[1:], ensure_ascii=False))
@@ -221,6 +256,8 @@ class SampleFormat:
         if len(ims) > 1:
             del item['image']
             item['images'] = ims
+        elif self.places is not None and (boxes := self.places(blobs[0] if blobs else r['image'], asked)):
+            item['boxes'] = boxes
         if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
             item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
         if think:   # the reasoning before the (last) answer: trained with the think block open

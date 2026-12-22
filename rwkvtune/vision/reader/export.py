@@ -39,6 +39,8 @@ def reader_config(sd, n_layer, d_rwkv, d_vis):
         cfg['boundary'] = [int(sd['boundary.open'].shape[0]), int(sd['boundary.close'].shape[0])]
     if 'look2_lora.A_r' in sd:   # like 'boundary': only when the reader has it
         cfg['look2_lora_rank'], cfg['ffn_dim'] = int(sd['look2_lora.A_r'].shape[1]), int(sd['look2_lora.A_fv'].shape[2])
+    if 'places.w' in sd:   # the head that chooses the cells to recall: its blocks and its rank
+        cfg['places'] = [[int(b) for b in sd['places.blocks']], int(sd['places.w'].shape[1])]
     return cfg
 
 
@@ -53,6 +55,8 @@ def build_reader(cfg, state_layers):
         reader.enable_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['lora_rank'])
     if cfg.get('look2_lora_rank'):
         reader.enable_look2_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['look2_lora_rank'])
+    if cfg.get('places'):
+        reader.enable_places(cfg['places'][0], cfg['d_rwkv'], cfg['places'][1])
     return reader
 
 
@@ -65,6 +69,10 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
     if any(k.startswith('vocab.') for k in sd):
         raise ValueError('Checkpoints with the experimental vocabulary head are not supported')
     recipe = ReaderRecipe(**ck['recipe']) if 'recipe' in ck else ReaderRecipe(two_look_k=ck['args'].get('two_look', 0))
+    if not recipe.recall:   # without it the head (``modules.PlaceHead``) was for training only
+        sd = {k: v for k, v in sd.items() if not k.startswith('places.')}
+    elif 'places.w' not in sd:
+        raise ValueError('The recipe recalls cells, but the checkpoint has no head that chooses them (places.*)')
     recipe.boundary = 'boundary.open' in sd   # the recipe says what the exported weights hold
     base = torch.load(rwkv_path, map_location='cpu', weights_only=True)
     n_layer = 1 + max(int(k.split('.')[1]) for k in base if k.startswith('blocks.'))

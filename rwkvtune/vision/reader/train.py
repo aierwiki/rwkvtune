@@ -96,11 +96,23 @@ answers of every multi-turn row one by one (``model.answer_loss``); without it t
 Loss: --robust-loss huber:K or gce:Q bounds the loss of the tokens the model finds nearly impossible, for the late part of
 a training on data with noisy labels (``utils/robust_loss.py``). The logged loss is then this one, not cross-entropy.
 
+Places (2026-12-23): --places FILES says where on their picture the answers of some questions stand (``data.Places``: JSON lines
+beside the shards). In such samples the RWKV's states at the picture's cells are trained to tell that place
+(``modules.PlaceHead``, --place-weight, --place-blocks): the search for the answer gets a gradient of its own, not only what
+the answer's few tokens leave of it. Costs next to nothing (one matrix-vector product per sample), is not used at inference
+and not exported. A new head is fitted to the states of the first micro-batches and starts from zero with a learning rate of
+its own (--place-lr); the log's "place" is its cross-entropy, how often the best cell touches a box and the share of the
+boxes among the best cells (as many as are recalled, else 48).
+Recall (2026-12-23): --recall N gives the N cells the head marks once more, between the first and the second look
+(``ReaderRecipe.recall``, at most a quarter of a picture's cells; not in a blind reading): of a thousand tokens those that
+matter are then among the last ones the RWKV reads. The recipe carries it; rwkvserve reads the same way.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
 import argparse
 import glob
+import itertools
 import json
 import math
 import os
@@ -115,7 +127,7 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
+from .data import Places, SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
@@ -210,7 +222,8 @@ def accumulate(model, feed, args, samples=None, back=None):
                                     grad_ckpt='auto' if args.grad_ckpt else False,
                                     prepared=prepared, len_power=args.len_power, grids=grids,
                                     turn_power=getattr(args, 'turn_power', None),
-                                    robust_loss=getattr(args, 'robust_loss', None))
+                                    robust_loss=getattr(args, 'robust_loss', None),
+                                    **({'place_weight': args.place_weight} if getattr(args, 'places', None) else {}))
         part = loss.detach().float() * w
         if back is None:
             (loss * w).backward()
@@ -326,13 +339,14 @@ def grow_prefix(model, opt, n):
 
 def order_groups(opt, reader):
     """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary,
-    second-look LoRA.
+    second-look LoRA, place head.
     A checkpoint's optimizer state is matched to the groups by position, and a resumed run builds the groups its
     checkpoint has in this order before loading it; so a group that is new on resume, added after the loaded ones,
     moves to its place here (the optimizer's per-parameter state follows the parameters, not the positions)."""
     heads = [None if reader.lora is None else reader.lora.A_r, reader.prefix,
              None if reader.boundary is None else reader.boundary.open,
-             None if reader.look2_lora is None else reader.look2_lora.A_r]
+             None if reader.look2_lora is None else reader.look2_lora.A_r,
+             None if reader.places is None else reader.places.w]
     opt.param_groups[2:] = sorted(opt.param_groups[2:],
                                   key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
@@ -389,6 +403,16 @@ def parse_args(argv=None):
     ap.add_argument('--robust-loss', default=None, metavar='huber:K|gce:Q', help='bound the loss of target tokens the model '
                     'finds nearly impossible (wrong labels, questions out of reach): huber:0.05 is linear below a probability '
                     'of 0.05 (default: cross-entropy; rwkvtune.utils.robust_loss)')
+    ap.add_argument('--places', default='', metavar='FILES', help='where the answers of some questions stand on their picture: '
+                    'JSON lines {"image": md5 of its bytes, "question", "boxes": shares of width and height} (globs, '
+                    'comma-separated); the RWKV\'s states at the picture\'s cells are trained to tell the place (off: none)')
+    ap.add_argument('--place-weight', type=float, default=0.2, help='weight of that cross-entropy beside a sample\'s answer loss')
+    ap.add_argument('--place-blocks', default='', help='after which blocks of the RWKV, e.g. "12" or "12,18" (1: the first; '
+                    'default: half of them, or the checkpoint\'s)')
+    ap.add_argument('--place-lr', type=float, default=3e-3, help='peak learning rate of the head that reads the states')
+    ap.add_argument('--recall', type=int, default=None, metavar='N', help='the N cells of the first look the head marks as the '
+                    'answer\'s place once more after it (needs --places or a checkpoint with the head). Default: 0 = off, or '
+                    'with --resume the checkpoint\'s')
     ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
     ap.add_argument('--boundary', action='store_true',
@@ -497,13 +521,14 @@ def main(argv=None):
     assert args.batch % world == 0, f'--batch {args.batch} does not split over {world} processes'
     assert not (args.micro_batches and args.pp > 1), '--micro-batches does not work with --pp'
     assert not (args.overlap_backward and args.pp > 1), '--overlap-backward does not work with --pp'
+    assert not ((args.places or args.recall) and args.pp > 1), '--places and --recall do not work with --pp'
     os.makedirs(args.out, exist_ok=True)
     t_start = time.time()
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
-                          look2_pass=args.look2_pass != 0,
+                          look2_pass=args.look2_pass != 0, recall=args.recall or 0,
                           **pixel_budget(args.max_pixels, args.min_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
@@ -544,6 +569,17 @@ def main(argv=None):
         opt.add_param_group({'params': list(a.parameters()), 'weight_decay': 0.0, 'lr_mult': mult})
         print(f'second-look LoRA: rank {a.rank}, {sum(p.numel() for p in a.parameters()) / 1e6:.1f}M parameters', flush=True)
 
+    def add_place_group():
+        opt.add_param_group({'params': [model.reader.places.w], 'weight_decay': 0.0, 'lr_mult': args.place_lr / args.lr})
+        print(f'places: read off the states after block {", ".join(map(str, model.reader.places.at))} of '
+              f'{model.rwkv.config.n_layer}, weight {args.place_weight:g}', flush=True)
+
+    def new_places():
+        blocks = [int(b) for b in args.place_blocks.split(',') if b] or [model.rwkv.config.n_layer // 2]
+        if not all(0 < b <= model.rwkv.config.n_layer for b in blocks):
+            raise ValueError(f'--place-blocks {args.place_blocks}: the RWKV has blocks 1 to {model.rwkv.config.n_layer}')
+        model.reader.enable_places(blocks, model.rwkv.config.n_embd)
+
     step, ck = 0, None
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
@@ -557,12 +593,16 @@ def main(argv=None):
         if args.look2_pass is None and not (ck.get('recipe') or {}).get('look2_pass', True):
             recipe.look2_pass = False
             print('second look of the checkpoint kept: conditioned on the question pass', flush=True)
+        if args.recall is None and (ck.get('recipe') or {}).get('recall'):
+            recipe.recall = ck['recipe']['recall']
+            print(f'recall of the checkpoint kept: {recipe.recall} cells', flush=True)
         if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
         had_prefix = 'prefix' in ck['reader']
         had_boundary = 'boundary.open' in ck['reader']
         had_look2 = 'look2_lora.A_r' in ck['reader']
+        had_places = 'places.w' in ck['reader']
         if had_lora:
             add_lora_group()
         if had_prefix:
@@ -571,6 +611,8 @@ def main(argv=None):
             add_boundary_group()
         if had_look2:
             add_look2_group()
+        if had_places:
+            add_place_group()
         opt.load_state_dict(ck['opt'])
         if args.prefix and not had_prefix:
             model.enable_prefix(args.prefix)
@@ -588,6 +630,9 @@ def main(argv=None):
         if args.look2_lora_rank and not had_look2:   # new on resume: from zero, no output changes at first
             model.enable_look2_lora(args.look2_lora_rank)
             add_look2_group()
+        if args.places and not had_places:       # new on resume: from zero, no other tensor is touched at first
+            new_places()
+            add_place_group()
         order_groups(opt, model.reader)
         step = ck['step']
         print(f'resumed from step {step}', flush=True)
@@ -610,6 +655,16 @@ def main(argv=None):
             model.enable_look2_lora(args.look2_lora_rank)
         if model.reader.look2_lora is not None:
             add_look2_group()
+        if args.places and model.reader.places is None:
+            new_places()
+        if model.reader.places is not None:
+            add_place_group()
+    if recipe.recall:
+        if model.reader.places is None:
+            raise ValueError('--recall needs the head that says where the answer stands: --places, or a checkpoint that has it')
+        if not recipe.look2_pass or not recipe.two_look_k:
+            raise ValueError('--recall reads the states of the second look\'s pass: it needs --two-look and --look2-pass 1')
+        print(f'recall: the {recipe.recall} cells most like the answer\'s place once more after the first look', flush=True)
     if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
         dp.broadcast_(model.reader.parameters())
 
@@ -621,8 +676,11 @@ def main(argv=None):
               f'{args.lr * args.lr_floor:g} at step {args.steps}', flush=True)
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
+    places = Places(args.places) if args.places else None
+    if places is not None:
+        print(f'places: {len(places)} questions about {len(places.images)} pictures', flush=True)
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open))
+                       parse_think_open(args.think_open), places)
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
@@ -631,13 +689,18 @@ def main(argv=None):
     if recipe.min_pixels != ReaderRecipe.min_pixels:
         print(f'vision tower: images below {recipe.min_pixels} pixels are enlarged to it (default '
               f'{ReaderRecipe.min_pixels}), {recipe.min_pixels // FEATURE_PIXELS} features or more', flush=True)
-    feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
+    feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look + recipe.recall,
                       dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap,
                       largest=recipe.largest_image_features)
     if torch.cuda.is_available() and not args.no_tower_overlap:
         feed = TowerAhead(feed, model)
     print('vision tower: ' + ('one micro-batch ahead on a side stream' if isinstance(feed, TowerAhead) else 'in line'),
           flush=True)
+
+    if places is not None and not model.reader.places.fitted:
+        model.fit_places((batch, prepared, grids) for _, batch, prepared, grids in map(with_grids, itertools.islice(feed, 16)))
+        if dp is not None:
+            dp.broadcast_(model.reader.places.buffers())
 
     # Moving average of the reader weights (--ema): evaluation and delivery use it. Only rank 0 saves, so only rank 0
     # keeps it (the weights it averages are the same on every rank).
@@ -713,6 +776,9 @@ def main(argv=None):
                    'gates': [round(math.tanh(x), 4) for x in model.reader.refine[0].gates.tolist()],
                    'mem_gb': round(torch.cuda.max_memory_allocated() / 2**30, 1),   # rank 0's
                    'min': round((time.time() - t_start) / 60, 1)}
+            if places is not None and torch.is_tensor(model.place_log):   # rank 0's samples since the last line
+                *sums, n = model.place_log.tolist()
+                rec['place'], model.place_log = [*(round(v / n, 3) for v in sums), round(n)], 0.0
             if back is not None and back.paused:   # rank 0's seconds of forward passes waiting for memory, so far
                 rec['paused_s'] = round(back.paused, 1)
             if pipe is not None:   # every stage's peak (stage 0 first)

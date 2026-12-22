@@ -186,6 +186,7 @@ class Reader(nn.Module):
         # changes, and nothing is added without an image.
         self.prefix = None
         self.boundary = None  # optional learned image boundary vectors (ImageBoundary)
+        self.places = None    # optional: where the answers stand (PlaceHead), for training and to recall those cells
 
     def enable_prefix(self, init):
         self.prefix = nn.Parameter(init.detach().clone().float().to(self.layer_mix.device))
@@ -201,6 +202,10 @@ class Reader(nn.Module):
     def enable_look2_lora(self, n_layer, n_embd, ffn_dim, rank):
         self.look2_lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
         return self.look2_lora
+
+    def enable_places(self, blocks, d_rwkv, rank=384):
+        self.places = PlaceHead(blocks, d_rwkv, rank).to(self.layer_mix.device)
+        return self.places
 
     def question(self, hidden, mask):
         """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]."""
@@ -303,6 +308,65 @@ def _pad(x, n):
     mask[at] = True
     at, mask = upload(at, x.device), upload(mask.view(B, L), x.device)
     return x.new_zeros(B * L, d).index_copy_(0, at, x).view(B, L, d), mask, at
+
+
+def box_cells(boxes, gh, gw):
+    """The share of gh x gw cells, row by row, in boxes [x0, y0, x1, y1] (shares of the picture's width and height): every
+    box has the same weight, spread over the cells it touches by how much of it they hold. They sum to 1 (all zero: no
+    box has an area inside the picture)."""
+    out = torch.zeros(gh, gw)
+    y, x = torch.arange(gh + 1) / gh, torch.arange(gw + 1) / gw
+    for x0, y0, x1, y1 in boxes:
+        h = (y[1:].clamp(max=y1) - y[:-1].clamp(min=y0)).clamp(min=0)
+        w = (x[1:].clamp(max=x1) - x[:-1].clamp(min=x0)).clamp(min=0)
+        c = h[:, None] * w
+        if c.sum() > 0:
+            out += c / c.sum()
+    return (out / out.sum().clamp(min=1e-9)).flatten()
+
+
+class PlaceHead(nn.Module):
+    """Which cells of a picture show what the question asks for, read off the RWKV's own states there.
+
+    With the question first, the RWKV passes over the picture's cells knowing what it looks for, and halfway up its blocks
+    the state at a cell says whether this is a place the answer comes from: in a reader trained on answers alone a linear map
+    finds it for half of the questions, and what it finds is wrong where the answer is. The answer's few tokens teach that
+    search only indirectly; where the place is known (``data.Places``) the loss on these scores
+    (``VisionReaderRWKV.place_loss``) trains it directly: the gradient reaches what writes those states, the reader and the
+    image-position LoRA. At inference the head runs only where the recipe recalls the best cells (``ReaderRecipe.recall``),
+    on the states of the second look's pass, which is there anyway.
+
+    blocks: after which of the RWKV's blocks (1: the first). Per block the score of a cell is its layer-normalised state,
+    whitened, times a trained vector. The whitening (the strongest ``rank`` directions of such states, all with the same
+    spread) is ``fit`` once: a few channels of a block's output are a hundred times as large as the others, and a plain
+    linear map would see little else."""
+
+    def __init__(self, blocks, d, rank=384):
+        super().__init__()
+        self.at, rank = tuple(sorted(int(b) for b in blocks)), min(rank, d)
+        self.register_buffer('blocks', torch.tensor(self.at))
+        self.register_buffer('mean', torch.zeros(len(self.at), d))
+        self.register_buffer('white', torch.zeros(len(self.at), d, rank))
+        self.w = nn.Parameter(torch.zeros(len(self.at), rank))   # zero: every cell alike, no gradient to the states yet
+
+    @property
+    def fitted(self):
+        return bool(self.white.any())
+
+    @torch.no_grad()
+    def fit(self, j, x):
+        """The whitening of the j-th block's states from a sample of them, x [n, d]."""
+        x = F.layer_norm(x.float(), x.shape[-1:])
+        mean = x.mean(0)
+        e, v = torch.linalg.eigh((x - mean).T @ (x - mean) / len(x))
+        e, v = e.flip(0)[:self.w.shape[1]].clamp(min=0), v.flip(1)[:, :self.w.shape[1]]
+        self.mean[j].copy_(mean)
+        self.white[j].copy_(v / (e + 0.01 * e.mean()).sqrt())
+
+    def forward(self, j, x):
+        """The scores [n] of the states x [n, d] after the j-th of the blocks."""
+        with torch.autocast(x.device.type, enabled=False):   # the small directions are lost in half precision
+            return (F.layer_norm(x.float(), x.shape[-1:]) - self.mean[j]) @ (self.white[j] @ self.w[j])
 
 
 class ImageBoundary(nn.Module):

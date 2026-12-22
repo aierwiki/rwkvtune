@@ -179,7 +179,8 @@ class ImageContext:
             and ``B_<name>`` [n_layer, out, r] the maps take a shorter path (``project``). ``lo``: the first layer the
             stacks hold, for an adapter that holds a pipeline stage's layers only.
         inject: {layer: [B, T, C]} residual additions (zero outside image positions).
-        collect: keep every block's output in ``self.hidden``.
+        collect: keep every block's output in ``self.hidden``, or only those of the blocks given by their indices
+            (None stands for each of the others: a pass with gradients then holds no copy of theirs).
         mask2, lora2: the same for a second adapter; its positions must not be in ``mask``.
         device: where the pass runs, for masks that are still on the host. The positions they set are then read there;
             asking a GPU for them makes the host wait for all the work queued on it."""
@@ -197,7 +198,9 @@ class ImageContext:
                 self.cuts.append(self.cuts[-1] + rows.shape[0])
         self._mask_as, self._slot = {}, None              # (adapter, dtype) -> its 0/1 mask
         self.inject = inject or {}
-        self.hidden = [] if collect else None
+        self.hidden, self.wanted = None, None
+        if collect:
+            self.collect(collect)
 
     def _add(self, mask, lora, put):
         at = None if mask is None or lora is None else mask.nonzero()
@@ -283,6 +286,14 @@ class ImageContext:
         add = self.inject.get(layer)
         return x if add is None else x + add.to(x.dtype)
 
+    def collect(self, blocks=True):
+        """Keep the outputs of these blocks (indices; True: all) in ``hidden`` during the pass that comes next."""
+        self.hidden, self.wanted = [], None if blocks is True else frozenset(blocks)
+
+    def wants(self):
+        """Whether the output of the block that comes next is kept."""
+        return self.hidden is not None and (self.wanted is None or len(self.hidden) in self.wanted)
+
     def keep(self, x):
         if self.hidden is not None:
-            self.hidden.append(x)
+            self.hidden.append(x if self.wants() else None)

@@ -101,7 +101,7 @@ class PackedPass:
 
     def keep(self, x):
         if self.img is not None and self.img.hidden is not None:
-            self.img.keep(self.rows.unpack(x))
+            self.img.keep(self.rows.unpack(x) if self.img.wants() else None)
 
 
 def packed_pass(model, x, lengths, img=None):

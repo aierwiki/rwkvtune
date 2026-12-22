@@ -66,7 +66,9 @@ Passes per batch:
   1. RWKV reads "User: {q}" (no grad); every layer's output goes to the reader's question interface.
   2. Reader -> first look (K embeddings + state-channel vectors).
   3. Second look: RWKV reads "User: {q}\\n<image>" + first look (no grad); the reader, conditioned on that
-     reading, adds K2 more embeddings.
+     reading, adds K2 more embeddings. With ``recall`` N the N cells of the first look whose states in that pass
+     say loudest "here is what is asked for" come once more in between (their embeddings as they are): what
+     matters of a thousand tokens is then among the last ones the RWKV reads before it answers.
   4. The full sequence from the zero state: image embeddings at image positions, state-channel vectors added
      to the residual stream there, image-position LoRA on the first look. Gradients reach the reader.
 """
@@ -84,7 +86,7 @@ from rwkvtune.utils.robust_loss import robust
 from rwkvtune.utils.transfer import upload
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from rwkvtune.models.rwkv7.packed import packing
-from .modules import K_CHOICES, Reader, grid_for, look_tokens, strip_order
+from .modules import K_CHOICES, Reader, box_cells, grid_for, look_tokens, strip_order
 
 CHUNK = 16
 IMG_OPEN, IMG_CLOSE = '\n<image>', '</image>'
@@ -111,10 +113,12 @@ class ReaderRecipe:
     reread_strip: int = 0             # columns per strip of a re-read's second reading (0 = row by row)
     look2_pass: bool = True           # the second look is conditioned on an RWKV pass over question + first look;
                                       # False: on the question pass, as the first look (one RWKV pass less)
+    recall: int = 0                   # cells of the first look given once more, those the RWKV's states of that pass
+                                      # mark as the answer's place (``modules.PlaceHead``); 0 = off
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip'):   # off is not written: recipes without the option stay as they were
+        for k in ('boundary', 'reread_strip', 'recall'):   # off is not written: recipes without the option stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -272,8 +276,10 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
         model.enable_lora(rank)
     if 'look2_lora.A_r' in sd and model.reader.look2_lora is None:
         model.enable_look2_lora(sd['look2_lora.A_r'].shape[1])
+    if 'places.w' in sd and model.reader.places is None:
+        model.reader.enable_places(sd['places.blocks'].tolist(), sd['places.mean'].shape[1], sd['places.w'].shape[1])
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.')) for k in missing), (
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'places.')) for k in missing), (
         missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
@@ -297,6 +303,8 @@ class VisionReaderRWKV(nn.Module):
         enc = tokenizer.encode
         self.ids_open, self.ids_close, self.ids_asst = enc(IMG_OPEN), enc(IMG_CLOSE), enc(ASSISTANT)
         self.ids_asst_think = enc(ASSISTANT_THINK)   # the think block left open (a sample with thinking)
+        self.place_log = 0.0   # ``place_loss``' sums since the trainer last took them
+        self._look = None      # the last second look's pass, for the head: (its cells, the states)
         if self.reader.boundary is not None:   # a reader that came with its boundary vectors (an exported directory)
             self._check_boundary(self.reader.boundary.open, self.reader.boundary.close)
 
@@ -322,12 +330,14 @@ class VisionReaderRWKV(nn.Module):
         """K asked of the second look (0: off)."""
         return min(self.two_look_k, n_features) if self.two_look_k else 0
 
-    def image_tokens(self, h, w, K=None):
+    def image_tokens(self, h, w, K=None, blind=False):
         """(first look, second look) embeddings ``read_images`` returns for an h x w tower grid read with K (default
-        ``inference_k``): ``look_tokens`` of the K of each look, the counts the reader itself produces."""
+        ``inference_k``): ``look_tokens`` of the K of each look, the counts the reader itself produces. The first count
+        includes the recalled cells (``recipe.recall``; none in a blind reading)."""
         K = self.inference_k(h * w) if K is None else K
         K2 = self.second_look_k(h * w)
-        return look_tokens(K, h, w), look_tokens(K2, h, w) if K2 else 0
+        first = look_tokens(K, h, w)
+        return first + (0 if blind else self.recall_count(first)), look_tokens(K2, h, w) if K2 else 0
 
     def embed(self, idx):
         return self.rwkv.emb(idx)
@@ -456,7 +466,7 @@ class VisionReaderRWKV(nn.Module):
         q, q_mask = self.reader.question(ctx.hidden, mask)
         embeds, state = self.reader(grids, Ks, q, q_mask)
         if self.two_look_k and self.recipe.look2_pass:
-            embeds, state = self._second_look(q_ids, embeds, state, grids)
+            embeds, state = self._second_look(q_ids, embeds, state, grids, blind)
         elif self.two_look_k:
             embeds, state = self.join_looks(embeds, state, *self.reader(grids, self.second_look_ks(grids), q, q_mask))
         return self.strip_readings(embeds, state, grids, Ks, strips) if strips else (embeds, state)
@@ -474,11 +484,12 @@ class VisionReaderRWKV(nn.Module):
                 continue
             k2 = getattr(e, 'k2', 0)
             n = order.shape[0]
-            assert n + k2 == e.shape[0], (n, k2, e.shape[0])
-            order = torch.cat([order, torch.arange(n, n + k2, device=order.device)])
+            assert n + getattr(e, 'recalled', 0) + k2 == e.shape[0], (n, k2, e.shape[0])
+            order = torch.cat([order, torch.arange(n, e.shape[0], device=order.device)])
             embeds[i] = e.index_select(0, order)
             if hasattr(e, 'k2'):
                 embeds[i].k2 = k2   # ``assemble`` takes the LoRA's end from it
+                embeds[i].recalled = getattr(e, 'recalled', 0)
             for layer in state:
                 layer[i] = layer[i].index_select(0, order)
         return embeds, state
@@ -494,16 +505,52 @@ class VisionReaderRWKV(nn.Module):
             mask[i, :len(ids)] = True
         return upload(idx, self.device), upload(mask, self.device)
 
-    def _second_look(self, q_ids, embeds, state, grids):
+    def _second_look(self, q_ids, embeds, state, grids, blind=None):
         """RWKV reads question + first look (no grad); the reader, conditioned on that reading, takes
-        `two_look_k` more tokens, appended to the image segment."""
+        `two_look_k` more tokens, appended to the image segment; before them come the recalled cells (``recall_cells``;
+        none for a blind reading: the RWKV does not know yet what to look for)."""
         x, img, mask = self.second_look_inputs(q_ids, embeds)
         with torch.no_grad():
             ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True, device=self.device)
             self.run_rwkv(x, ctx, lengths=[len(q) + len(self.ids_open) + e.shape[0] for q, e in zip(q_ids, embeds)])
         q2, m2 = self.reader.question(ctx.hidden, mask)
         e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
-        return self.join_looks(embeds, state, e2, s2)
+        head, recalled = self.reader.places, None
+        if head is not None:   # where the cells of every first look are in this pass, and the states the head reads
+            look = ([(i, len(q) + len(self.ids_open), e.shape[0]) for i, (q, e) in enumerate(zip(q_ids, embeds))],
+                    [ctx.hidden[b - 1] for b in head.at])
+            if torch.is_grad_enabled():
+                self._look = look   # for ``place_loss``
+        if self.recipe.recall:
+            if head is None:
+                raise ValueError('recall needs the head that says where the answer stands (Reader.places)')
+            counts = [0 if blind and blind[i] else self.recall_count(e.shape[0]) for i, e in enumerate(embeds)]
+            recalled = counts, self.recall_cells(*look, counts)
+        return self.join_looks(embeds, state, e2, s2, recalled)
+
+    def recall_count(self, n_cells):
+        """How many of a first look's cells are given once more: the recipe's number, at most a quarter of them."""
+        return min(self.recipe.recall, n_cells // 4)
+
+    @torch.no_grad()
+    def recall_cells(self, readings, states, counts):
+        """Per reading (row, first position, cells) of a pass over question and first look the counts[i] cells with the best
+        scores of the ``PlaceHead``, in reading order: one tensor of numbers within their first look, one reading after the
+        other. states: the outputs [B, T, C] of the blocks the head reads."""
+        most = max(counts)
+        if not most:
+            return torch.zeros(0, dtype=torch.long, device=self.device)
+        rows = torch.arange(len(readings)).repeat_interleave(torch.tensor([k for *_, k in readings]))
+        cols = torch.cat([torch.arange(k) for *_, k in readings])
+        at = torch.cat([torch.arange(s, s + k) for _, s, k in readings])
+        rows, cols, at = upload(torch.stack([rows, cols, at]), self.device)
+        scores = sum(self.reader.places(j, h[rows, at]) for j, h in enumerate(states))
+        table = scores.new_full((len(readings), max(k for *_, k in readings)), float('-inf')).index_put((rows, cols), scores)
+        best = table.topk(most, dim=1).indices
+        taken = upload(torch.arange(most)[None] < torch.tensor(counts)[:, None], self.device)
+        # in reading order, those not taken behind all others
+        best = best.masked_fill(~taken, table.shape[1]).sort(1).values
+        return best[taken]
 
     def second_look_inputs(self, q_ids, embeds):
         """Input of the second-look pass: (x [B, T, C] = question, image opener (the learned boundary vectors when
@@ -530,18 +577,26 @@ class VisionReaderRWKV(nn.Module):
     def second_look_ks(self, grids):
         return [self.second_look_k(g.shape[0] * g.shape[1]) for g in grids]
 
-    def join_looks(self, embeds, state, e2, s2):
-        """The second look appended to each image's first look (embeddings and state-channel vectors)."""
+    def join_looks(self, embeds, state, e2, s2, recalled=None):
+        """The second look appended to each image's first look (embeddings and state-channel vectors). recalled: (counts,
+        cells) from ``recall_cells``: these rows of the first look once more in between."""
         n1, n2 = [e.shape[0] for e in embeds], [e.shape[0] for e in e2]
+        again, cells = recalled or ([0] * len(n1), None)
         # Rows of (all first looks, all second looks) in the order (image 1: first look, second look; image 2: ...)
-        rows = zip(torch.arange(sum(n1)).split(n1), torch.arange(sum(n1), sum(n1) + sum(n2)).split(n2))
-        order = upload(torch.cat([r for pair in rows for r in pair]), embeds[0].device)
-        join = lambda a, b: list(torch.cat([*a, *b]).index_select(0, order).split([i + j for i, j in zip(n1, n2)]))
+        rows = zip(torch.arange(sum(n1)).split(n1), (torch.full((k,), -1) for k in again), torch.arange(sum(n1), sum(n1) + sum(n2)).split(n2))
+        order = torch.cat([r for part in rows for r in part])
+        if cells is None or not cells.shape[0]:
+            order = upload(order, embeds[0].device)
+        else:
+            start = torch.cat([torch.zeros(1, dtype=torch.long), torch.tensor(n1).cumsum(0)[:-1]]).repeat_interleave(torch.tensor(again))
+            gaps, start = (order < 0).nonzero()[:, 0], upload(start, cells.device)
+            order = upload(order, cells.device).index_put((upload(gaps, cells.device),), start + cells)
+        join = lambda a, b: list(torch.cat([*a, *b]).index_select(0, order).split([i + r + j for i, r, j in zip(n1, again, n2)]))
         embeds = join(embeds, e2)
-        for e, k in zip(embeds, n2):
+        for e, k, r in zip(embeds, n2, again):
             # The last k2 tokens of this image segment are the second look: the tokens the reader returned
             # (look_tokens(K2, h, w)), not K2 (until 12-18 it was K2, which moved the LoRA boundary for most grids).
-            e.k2 = k
+            e.k2, e.recalled = k, r
         return embeds, [join(a, b) for a, b in zip(state, s2)]
 
     # ---------------------------------------------------------------- batch assembly
@@ -705,6 +760,8 @@ class VisionReaderRWKV(nn.Module):
         """``read_images`` for every image reading of `samples` (``read_args``), each read with its sample's question
         and format. Returns (embeds, state), one entry per reading in order."""
         questions, Ks, blind, grids = self.read_args(samples, grids, train)
+        # Per reading, for ``place_loss``: the cells (rows, columns) of its first look, None where the question was not known
+        self._asked_cells = [None if b else grid_for(K, *g.shape[:2]) for K, g, b in zip(Ks, grids, blind)]
         strips = self.sample_strips(samples)
         return self.read_images(questions, grids, Ks, blind=blind, **({'strips': strips} if strips else {}))
 
@@ -738,13 +795,79 @@ class VisionReaderRWKV(nn.Module):
             items.append(it)
         return items
 
+    def placed(self, batch):
+        """[(row, first position of the picture's first look, its cells (rows, columns), the reading's number, boxes)] of
+        the samples of `batch` that say where on their picture the answer stands ('boxes'): one picture, read with the
+        question (a re-read sample's second reading; in strips it is left out), as ``assemble`` has just laid them out."""
+        out, j = [], 0
+        for i, (b, segs) in enumerate(zip(batch, self._img_pos)):
+            j += len(segs)
+            if b.get('boxes') and segs and len(sample_images(b)) == 1 and not (len(segs) > 1 and self.recipe.reread_strip):
+                cells = self._asked_cells[j - 1]
+                if cells is not None:
+                    out.append((i, segs[-1][0], cells, j - 1, b['boxes']))
+        return out
+
+    def place_loss(self, placed, hidden, n):
+        """How far the RWKV's states at the cells of the `placed` samples are from saying where the answer stands: per sample
+        the cross-entropy between the ``PlaceHead``'s scores of the cells and the boxes, averaged over the head's blocks;
+        their sum over n, the samples of the batch. hidden: the answer pass' outputs [B, T, C] by block. The same for the
+        states of the second look's pass (``_look``; constants, so this part trains the head only): there the head also
+        chooses the cells to recall. ``place_log`` counts for the trainer's log, of the pass that chooses: [cross-entropy,
+        how often the best cell touches a box, the boxes' share in the best cells (as many as are recalled, else 48),
+        samples]."""
+        head, look, total, log = self.reader.places, self._look, [], []
+        for i, s, (gh, gw), reading, boxes in placed:
+            target = box_cells(boxes, gh, gw)
+            if not target.any():
+                continue
+            target = upload(target, self.device)
+            passes = [[head(j, hidden[b - 1][i, s:s + gh * gw]) for j, b in enumerate(head.at)]]
+            if look is not None:
+                row, first, k = look[0][reading]
+                passes.append([head(j, h[row, first:first + k]) for j, h in enumerate(look[1])])
+            ce = [-sum((target * torch.log_softmax(x, 0)).sum() for x in scores) / len(scores) for scores in passes]
+            total.append(sum(ce))
+            with torch.no_grad():
+                best = sum(passes[-1]).topk(self.recall_count(gh * gw) or min(48, gh * gw)).indices
+                log.append(torch.stack([ce[-1], (target[best[0]] > 0).float(), target[best].sum(), target.new_ones(())]))
+        if not total:
+            return None
+        self.place_log = self.place_log + torch.stack(log).sum(0)
+        return torch.stack(total).sum() / n
+
+    @torch.no_grad()
+    def fit_places(self, batches, most=60000):
+        """The whitening of a new ``PlaceHead`` from the RWKV's states at the pictures of some micro-batches (as ``loss``
+        gets them: (batch, prepared, grids))."""
+        head, got = self.reader.places, None
+        for batch, prepared, grids in batches:
+            imgs = [b for b in batch if sample_images(b)]
+            if not imgs:
+                continue
+            embeds, state = self.read_samples(imgs, grids if grids is not None else self.tower_grids(batch, prepared))
+            x, ctx, _, lengths, _ = self.assemble(self.loss_items(batch), embeds, state)
+            ctx.collect([b - 1 for b in head.at])
+            self.run_rwkv(x, ctx, dtype=torch.bfloat16, lengths=lengths)
+            segs = [(i, s) for i, segs in enumerate(self._img_pos) for s, _ in segs]
+            at = [(i, p) for (i, s), cells in zip(segs, self._asked_cells) if cells for p in range(s, s + cells[0] * cells[1])]
+            if not at:
+                continue
+            at = upload(torch.tensor(random.Random(0).sample(at, min(len(at), 6000))).T, self.device)
+            part = [ctx.hidden[b - 1][at[0], at[1]].float() for b in head.at]
+            got = part if got is None else [torch.cat(t) for t in zip(got, part)]
+            if len(got[0]) >= most:
+                break
+        for j, x in enumerate(got):
+            head.fit(j, x)
+
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
-             robust_loss=None):
+             robust_loss=None, place_weight=0.0):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``)}.
+        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``), boxes (``placed``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
-        Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``);
-        mean over the batch."""
+        Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``),
+        plus place_weight x ``place_loss`` with a ``PlaceHead``; mean over the batch."""
         imgs = [b for b in batch if sample_images(b)]
         embeds, state = [], None
         if imgs:
@@ -755,12 +878,19 @@ class VisionReaderRWKV(nn.Module):
                 state = None
         items = self.loss_items(batch)
         x, ctx, tgt, lengths, idx = self.assemble(items, embeds, state)
+        placed = self.placed(batch) if place_weight and imgs and self.reader.places is not None else []
+        if placed:
+            ctx.collect([b - 1 for b in self.reader.places.at])
         layers = None
         if grad_ckpt == 'auto':  # recompute only the blocks whose activations do not fit the budget
             kept = sum(lengths) if packing(self.rwkv) else x.shape[0] * x.shape[1]   # positions a block keeps
             layers = blocks_to_recompute(kept, self.grad_ckpt_tokens, self.rwkv.config.n_layer)
         h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16, grad_ckpt_layers=layers, lengths=lengths)
         loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power, robust_loss)
+        places = self.place_loss(placed, ctx.hidden, len(batch)) if placed else None
+        self._look = None
+        if places is not None:
+            loss = loss + place_weight * places
         return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
 
     # ---------------------------------------------------------------- generation
