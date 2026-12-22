@@ -10,6 +10,10 @@ Thinking (2026-12-20, ``vrwkv/gen_think.py``): optional column think (str; empty
 that leads to the row's answer (of its last answer when it has turns). Such a row is trained with the think block
 open: thinking, closing tag and answer are all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are
 trained as before, with the closed empty block.
+Nothing to think (2026-12-22, ``vrwkv/gen_think_open.py``): optional column think_open (bool; false, null or absent:
+no). A row with it and without a thinking text has the think block open and closes it at once, so that a model asked
+with thinking on learns which questions need none. Everything else about such a row is a direct row's (its options are
+shuffled too); next to a thinking text the column says nothing new.
 Re-read (2026-12-21, the trainer's --reread-frac): a share of the image-first samples (--blind-frac) is laid out in the
 re-read format instead (``model`` docstring; rwkvserve's ``ReaderRunner.render(reread=True)``): the images read blind,
 the question, the same images read again with the question, the question again. Any image-first sample can be: one
@@ -199,6 +203,8 @@ class SampleFormat:
             item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
         if think:   # the reasoning before the (last) answer: trained with the think block open
             item['think'] = think
+        elif r.get('think_open'):   # the think block open, and closed at once
+            item['think_open'] = True
         if self.blind_frac and rng.random() < self.blind_frac:
             item['fmt'] = 'image_first'   # the image arrives before the question; the reader does not see it
             if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \

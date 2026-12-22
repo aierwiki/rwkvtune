@@ -388,10 +388,13 @@ class VisionReaderRWKV(nn.Module):
         assistant marker is then the open one): the thinking with its closing tag goes in between, as one string
         (the base model's own tokenization: "... 27." + "</think>" is ".</" "think" ">"). The answer and the stop
         are encoded on their own in both cases, so they are the same tokens after the ">" of "</think>" as after
-        the forced ">" of the direct format (an answer like "-5" is not merged into the tag as ">-" "5")."""
+        the forced ">" of the direct format (an answer like "-5" is not merged into the tag as ">-" "5").
+        think '' (not None): the open block is closed at once. The closing tag is encoded on its own after the
+        forced ">", as rwkvserve's prompt with thinking on ends in that ">" and the model writes the tag next; the
+        direct format's "<think></think" has the tokens "></" instead, which such a prompt never contains."""
         # prefix encoded on its own, exactly as generation forces it
         prefix = self.tok.encode(self.recipe.answer_prefix)
-        if think:
+        if think is not None:
             prefix = prefix + self.tok.encode(think + THINK_CLOSE)
         return prefix + self.tok.encode(answer + STOP)
 
@@ -665,22 +668,23 @@ class VisionReaderRWKV(nn.Module):
         depend on the format (a re-read sample's are its answer's, and its thinking's, as in any other format).
         A sample with 'think' (the reasoning that leads to its answer): the think block of its last answer is left
         open and the target is the thinking, the closing tag, the answer and the stop, all counted (``target_ids``);
-        the earlier answers of a multi-turn sample stay direct."""
+        the earlier answers of a multi-turn sample stay direct. A sample with 'think_open' and no thinking is laid
+        out the same way with nothing to think: the block is open and the target closes it at once."""
         items = []
         for b in batch:
             turns = b.get('turns') or []
-            think = b.get('think') or None
+            think = b.get('think') or ('' if b.get('think_open') else None)   # None: the closed, empty block
             first = None if turns else think   # the thinking belongs to the sample's last answer
             it = {'question': b['question'], 'has_image': bool(sample_images(b)), 'n_images': len(sample_images(b)),
                   'target': self.target_ids(b['answer'], first), 'fmt': b.get('fmt')}
-            if first:
+            if first is not None:
                 it['think'] = True
             if turns:   # multi-turn: later turns follow the first answer, text positions only
                 cont, cmask = [], []
                 for n, (q2, a2) in enumerate(turns):
                     th = think if n == len(turns) - 1 else None
-                    u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst_think if th
-                                                                             else self.ids_asst)
+                    u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst if th is None
+                                                                             else self.ids_asst_think)
                     a = self.target_ids(a2, th)
                     cont += u + a
                     cmask += [0] * len(u) + [1] * len(a)
@@ -690,7 +694,7 @@ class VisionReaderRWKV(nn.Module):
 
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, think (see ``loss_items``)}.
+        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power; mean over the batch."""
         imgs = [b for b in batch if sample_images(b)]

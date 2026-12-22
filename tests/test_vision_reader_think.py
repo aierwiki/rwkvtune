@@ -127,6 +127,58 @@ def test_think_prompt_is_the_generation_prompt(rwkv, tok):
     assert out == [''] and len(model.last_thoughts) == 1 and model.ids_asst == asst   # (a random model never closes)
 
 
+# ---------------------------------------------------------------------------------------------- nothing to think
+@pytest.mark.parametrize('fmt', [None, 'image_first', 'plain'])
+@pytest.mark.parametrize('answer', ['27', '-5', '(3, 4)', '.5', '=x', 'think', '>3', '图'])
+def test_think_open_row_closes_the_open_block_at_once(rwkv, tok, fmt, answer):
+    """think_open without a thinking text: the prompt of a row with thinking (what rwkvserve renders with thinking on),
+    and the closing tag as the first target after the forced ">", encoded on its own."""
+    model = make_model(rwkv, tok)
+    row = {'question': 'Read the title.', 'image': 0, 'answer': answer, 'K': 16, 'fmt': fmt}
+    items, _, _, tgt, idx, masks = assembled(model, [dict(row, think_open=True), dict(row, think=THINK), row])
+    (s, n), (s1, n1), (s0, n0) = tgt
+    assert masks == [None] * 3 and items[0]['think'] is True
+    ids = idx[0, s:s + n].tolist()
+    assert s == s1 and torch.equal(idx[0, :s], idx[1, :s])                 # the prompt: thinking on
+    close = tok.encode('</think>')
+    assert [tok.decode([t]) for t in close] == ['</', 'think', '>']
+    assert ids == tok.encode('>') + close + tok.encode(answer + STOP)
+    assert ids[1 + len(close):] == idx[0 + 2, s0 + 1:s0 + n0].tolist() == idx[1, s1 + n1 - (n0 - 1):s1 + n1].tolist()
+    assert text_of(tok, idx[0, :s + n].tolist()).endswith('\n\nAssistant: <think></think>' + answer + STOP)
+    # the same text as the direct row's, but not its tokens: "><" + "/think" of one string never appears after the prompt
+    whole = idx[0, :s + n].tolist()
+    merged = tok.encode(ASSISTANT)
+    assert tok.encode('></')[0] in merged and tok.encode('></')[0] not in whole[s - len(model.ids_asst_think):s + 4]
+
+
+def test_think_open_loss_multi_turn_and_reread(rwkv, tok):
+    model = make_model(rwkv, tok)
+    row = {'question': 'What is shown?', 'image': 0, 'answer': 'a bar chart', 'K': 16, 'think_open': True,
+           'turns': [('Which year is highest?', '2019')]}
+    items, _, _, tgt, idx, masks = assembled(model, [row])
+    (s, n), mask = tgt[0], masks[0]
+    ids = idx[0, s:s + n].tolist()
+    assert 'think' not in items[0]                                         # the earlier answer is direct
+    assert tok.decode([t for t, m in zip(ids, mask) if m]) == '>a bar chart\n\n></think>2019\n\n'
+    assert tok.decode([t for t, m in zip(ids, mask) if not m]) == 'User: Which year is highest?\n\nAssistant: <think'
+    one = {'question': 'Read it.', 'image': 0, 'answer': '27', 'K': 16, 'think_open': True}
+    for fmt in (None, 'image_first', 'reread'):
+        loss, info = model.loss([dict(one, fmt=fmt)], grad_ckpt=False, len_power=0.75)
+        assert info['tokens'] == 1 + 3 + len(tok.encode('27\n\n')) and torch.isfinite(loss)
+    two = {'question': 'Same?', 'images': [0, 1], 'answer': 'no', 'K': [9, 9], 'think_open': True, 'fmt': 'reread'}
+    assert model.loss([two], grad_ckpt=False)[1]['tokens'] == 1 + 3 + len(tok.encode('no\n\n'))
+
+
+@pytest.mark.parametrize('off', [False, None])
+def test_think_open_off_changes_nothing(rwkv, tok, off):
+    """A false / null think_open, and one next to a thinking text: the rows without the column."""
+    model = make_model(rwkv, tok)
+    batch = plain_batch()
+    assert model.loss_items([dict(b, think_open=off) for b in batch]) == old_loss_items(model, batch)
+    think = [dict(b, think=THINK) for b in batch]
+    assert model.loss_items([dict(b, think_open=True) for b in think]) == model.loss_items(think)
+
+
 # ---------------------------------------------------------------------------------------------- the loss
 def test_loss_counts_thinking_closing_tag_and_answer(rwkv, tok):
     model = make_model(rwkv, tok)
@@ -322,6 +374,24 @@ def test_sample_format_reads_thinking():
     assert {m['answer'] for m in mc} == {'B'} and all('B. the blue bar' in m['question'] or 'B: the blue bar' in
                                                        m['question'] for m in mc)
     assert {fmt(rows()[1], rng)['answer'] for _ in range(40)} == {'A', 'B', 'C'}   # without: shuffled
+
+
+def test_sample_format_reads_think_open():
+    """think_open: the direct row's item from the same draws (its options shuffled and inlined, formats drawn), plus
+    the mark; a thinking text wins over it, false / null / absent is no mark."""
+    fmt = SampleFormat(mc_shuffle=1.0, blind_frac=0.5, reread_frac=0.5)
+    for r in rows():
+        for seed in range(12):
+            got = []
+            for row in (dict(r, think_open=True), dict(r, think='', think_open=True), dict(r, think_open=False),
+                        dict(r, think_open=None), r):
+                random.seed(seed)
+                got.append(comparable(fmt(row, random.Random(seed))))
+            assert got[0] == got[1] == dict(got[4], think_open=True) and got[2] == got[3] == got[4]
+    item = fmt(dict(rows()[0], think=THINK, think_open=True))
+    assert item['think'] == THINK and 'think_open' not in item
+    assert {fmt(dict(rows()[1], think_open=True))['answer'] for _ in range(40)} == {'A', 'B', 'C'}
+    assert {fmt(dict(rows()[0], think_open=True)).get('fmt') for _ in range(60)} == {None, 'image_first', 'reread'}
 
 
 class PrepTower:
