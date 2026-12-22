@@ -147,6 +147,10 @@ def build(rwkv_path, qwen_dir, recipe=None, device='cuda', stage=None):
 # tokens and, at that budget, about 8000 or more).
 CKPT_REF_TOKENS, CKPT_REF_PEAK_GIB, CKPT_REF_BUDGET = 9000, 47.7, 8000
 CKPT_MEMORY_SHARE = 0.75
+# --overlap-backward: the forward pass waits for the backward pass while more than this share of the GPU's memory is
+# allocated. 24 GB card, token budget 6000 without recompute: 18.3-18.9 GiB is the usual peak, one step in 400 met two
+# heavy micro-batches in a row and ran out at 22.3 (12-22).
+OVERLAP_MEMORY_SHARE = 0.85
 
 
 def default_alloc_conf():
@@ -345,8 +349,10 @@ def parse_args(argv=None):
                          'the mean over the samples it got (0: off)')
     ap.add_argument('--overlap-backward', type=int, default=0, metavar='US',
                     help="launch a micro-batch's backward in a thread during the next one's forward (utils/overlap.py; the "
-                         'same gradients, some more memory). US: how long, in microseconds, one of the two threads may '
-                         'hold the Python interpreter while the other waits for it (0: off)')
+                         'same gradients, some more memory: the forward pass waits for the backward pass while more than '
+                         f'{OVERLAP_MEMORY_SHARE:.0%}'.replace('%', '%%') + " of the GPU's is allocated). US: how long, in "
+                         'microseconds, one of the two threads may hold the Python interpreter while the other waits for '
+                         'it (0: off)')
     ap.add_argument('--token-budget', type=int, default=8000, help='micro-batch size x longest sequence (est. tokens)')
     ap.add_argument('--lr', type=float, default=2e-4)
     ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps (with --lr-from: of the steps after it)')
@@ -652,7 +658,8 @@ def main(argv=None):
     trained = [p for g in opt.param_groups for p in g['params']]
     back = None
     if args.overlap_backward:
-        back = BackwardThread()
+        back = BackwardThread(None if not torch.cuda.is_available() else
+                              int(OVERLAP_MEMORY_SHARE * torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory))
         sys.setswitchinterval(args.overlap_backward * 1e-6)
     running, t0, tok, seq, smp = None, time.time(), 0, 0, 0
     while step < args.steps:
@@ -694,6 +701,8 @@ def main(argv=None):
                    'gates': [round(math.tanh(x), 4) for x in model.reader.refine[0].gates.tolist()],
                    'mem_gb': round(torch.cuda.max_memory_allocated() / 2**30, 1),   # rank 0's
                    'min': round((time.time() - t_start) / 60, 1)}
+            if back is not None and back.paused:   # rank 0's seconds of forward passes waiting for memory, so far
+                rec['paused_s'] = round(back.paused, 1)
             if pipe is not None:   # every stage's peak (stage 0 first)
                 rec['mem_gb_stages'] = [round(g, 1) for g in pipe.mem]
             print(json.dumps(rec), flush=True)

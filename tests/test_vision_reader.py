@@ -17,6 +17,7 @@ from rwkvtune.models.auto_model import AutoModel
 from rwkvtune.models.configuration import RWKVConfig
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.models.rwkv7.model import RWKV7Model
+from rwkvtune.utils import overlap
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
 from rwkvtune.vision.reader.data import REREAD, pool_order
@@ -632,21 +633,72 @@ def test_tower_ahead_leaves_the_trainers_autocast_casts_alone():
 
 @pytest.mark.filterwarnings('ignore:CUDA is not available')
 @pytest.mark.parametrize('keep', [0, 10 ** 6])   # every block computed again in backward, none
-def test_backward_during_the_next_forward_keeps_the_step_bit_identical(rwkv, tok, keep):
+def test_backward_during_the_next_forward_keeps_the_step_bit_identical(rwkv, tok, keep, monkeypatch):
     """--overlap-backward: a step's loss, counts and gradients are those of the plain loop."""
     model = make_model(rwkv, tok)
     model.tower, model.grad_ckpt_tokens = ComputeTower(), keep
     args = SimpleNamespace(batch=5, no_state=False, grad_ckpt=True, len_power=0.5)
     steps = []
-    for back in (None, BackwardThread()):
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda: 10)
+    for back in (None, BackwardThread(), BackwardThread(limit=5)):   # the last one: always above its limit
         model.reader.zero_grad(set_to_none=True)
         random.seed(7)
         out = [accumulate(model, iter(micro_batches()), args, back=back) for _ in range(2)]   # the gradients add up
         steps.append((out, {n: p.grad.clone() for n, p in model.reader.named_parameters()}))
-    (a, ga), (b, gb) = steps
-    assert [x[1:] for x in a] == [x[1:] for x in b] and all(torch.equal(x[0], y[0]) for x, y in zip(a, b))
-    assert ga.keys() == gb.keys() and all(torch.equal(ga[n], gb[n]) for n in ga)
+    a, ga = steps[0]
+    for b, gb in steps[1:]:
+        assert [x[1:] for x in a] == [x[1:] for x in b] and all(torch.equal(x[0], y[0]) for x, y in zip(a, b))
+        assert ga.keys() == gb.keys() and all(torch.equal(ga[n], gb[n]) for n in ga)
     assert all(g.abs().sum() > 0 for g in ga.values())
+
+
+def test_the_forward_pass_waits_while_too_much_memory_is_in_use(monkeypatch):
+    """BackwardThread(limit): between blocks and before the head, until the backward pass has freed enough or ended."""
+    used, free, back = [0], threading.Event(), BackwardThread(limit=100)
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda: used[0])
+
+    class Node(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 1
+
+        @staticmethod
+        def backward(ctx, g):
+            free.wait(5)
+            used[0] = after[0]
+            time.sleep(after[1])
+            return g
+
+    x = torch.ones(1, requires_grad=True)
+    for after in ((50, 0.5), (200, 0)):   # it freed enough long before its end; it ended with as much in use
+        used[0] = 200
+        free.clear()
+        back.run(Node.apply(x).sum())
+        threading.Timer(0.2, free.set).start()
+        t = time.perf_counter()
+        overlap.pace()
+        assert 0.15 < time.perf_counter() - t < 0.45
+        used[0] = 200
+        with torch.no_grad():             # nothing is kept: no wait
+            overlap.pace()
+        back.wait()
+        overlap.pace()                    # no backward pass: no wait, whatever is in use
+    assert 0.3 < back.paused < 0.9
+    used[0] = 200
+    plain = BackwardThread()              # no limit: never
+    free.clear()
+    plain.run(Node.apply(x).sum())
+    overlap.pace()
+    assert not free.is_set() and plain.paused == 0
+    free.set()
+    plain.wait()
+
+
+def test_the_model_offers_a_pause_before_every_block_and_the_head(rwkv, monkeypatch):
+    calls = []
+    monkeypatch.setattr('rwkvtune.models.rwkv7.model.pace', lambda: calls.append(1))
+    rwkv(torch.randint(1, 50, (2, 7)))
+    assert len(calls) == len(rwkv.blocks) + 1
 
 
 def test_a_failed_backward_is_raised_by_the_next_call():

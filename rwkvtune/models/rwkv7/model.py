@@ -15,6 +15,7 @@ from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_
 from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
 from .operators.fused_tmix import fused_tmix_requested, fused_tmix_supported, time_mix_core
 from .packed import PackedPass, packed_pass
+from rwkvtune.utils.overlap import pace
 
 try:
     import deepspeed
@@ -596,6 +597,7 @@ class RWKV7Model(GenerationMixin, nn.Module):
             len(self.blocks) if grad_ckpt_layers < 0 else grad_ckpt_layers
 
         for i, block in enumerate(self.blocks):
+            pace()
             if i < n_ckpt:
                 if img is None:
                     x, v_first = torch_checkpoint(block, x, v_first, use_reentrant=False)
@@ -605,6 +607,7 @@ class RWKV7Model(GenerationMixin, nn.Module):
                 x, v_first = block(x, v_first) if img is None else block(x, v_first, img)
             if img is not None:
                 img.keep(x)
+        pace()   # before the logits, here or at the caller
         if packed is not None:
             if not return_hidden and logit_positions is None and logit_mask is None and logits_to_keep is None:
                 return img.rows.unpack(self.head(self.ln_out(x)))
