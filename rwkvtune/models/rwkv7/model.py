@@ -771,7 +771,8 @@ class RWKV7Model(GenerationMixin, nn.Module):
     
     def load_state_dict(self, state_dict, strict=True, assign: bool = False):
         """Load weights in any of the ways RWKV-7 files store them: a flat ``r_k``, ``v`` parameters of the first layer (no
-        model uses them), an embedding that is normalized already (there is no ``blocks.0.ln0`` then).
+        model uses them), an embedding that is normalized already (there is no ``blocks.0.ln0`` then, and the model keeps
+        none: ``state_dict()`` gives what was loaded).
 
         strict: as for any module, tensors that are missing or not the model's are an error that names them. With
         strict=False the caller has to look at the names returned: what is missing keeps the value it has."""
@@ -809,14 +810,15 @@ class RWKV7Model(GenerationMixin, nn.Module):
                 # Official implementation ignores layer-0 v params (v_first = v there)
                 new_state_dict.pop(v_key, None)
 
-        if whole and not source_has_ln0:   # normalized: the first LayerNorm is not used, so nothing is missing
-            emb = state_dict[emb_key]
-            new_state_dict[ln0_weight_key], new_state_dict[ln0_bias_key] = emb.new_ones(emb.shape[1]), emb.new_zeros(emb.shape[1])
-
-        load_result = super().load_state_dict(new_state_dict, strict=strict, assign=assign)
-
         if whole:
-            self._emb_preprocessed = not source_has_ln0
-            cast(RWKV7Block, self.blocks[0]).skip_ln0 = not source_has_ln0
+            # A model whose embedding is normalized already has no first LayerNorm, among its modules as in its file: what
+            # it saves is then read back as the same model. (It kept the LayerNorm it does not use, saved its tensors, and
+            # was read back as a model whose embedding is still to be normalized.)
+            first = cast(RWKV7Block, self.blocks[0])
+            if not source_has_ln0:
+                first.ln0 = nn.Identity()
+            elif not isinstance(first.ln0, nn.LayerNorm):
+                first.ln0 = nn.LayerNorm(self.config.n_embd, device=self.emb.weight.device, dtype=self.emb.weight.dtype)
+            self._emb_preprocessed = first.skip_ln0 = not source_has_ln0
 
-        return load_result
+        return super().load_state_dict(new_state_dict, strict=strict, assign=assign)

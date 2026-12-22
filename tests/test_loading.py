@@ -156,15 +156,30 @@ def test_the_other_ways_weights_are_stored(tmp_path, model, options):
     normalized = {k: v for k, v in state.items() if '.ln0.' not in k}
     flat = {k: v.flatten() if k.endswith('.r_k') else v for k, v in state.items()}
     more = {**state, **{f'blocks.0.att.v{i}': torch.zeros(2, 2) for i in range(3)}}
-    initial = RWKV7Model(RWKVConfig(**CONFIG)).state_dict()
     for i, (kind, stored, skips) in enumerate((('pth', normalized, True), ('pth', flat, False), ('pth', more, False),
                                                ('official', normalized, True), ('official', more, False))):
         folder = tmp_path / str(i)
         folder.mkdir()
         m = AutoModel.from_pretrained(store(folder, model, kind, stored), strict=True, **options)
         assert m.blocks[0].skip_ln0 is skips and m._emb_preprocessed is skips
-        unused = {k: v for k, v in initial.items() if skips and '.ln0.' in k}
-        assert same(m, {**state, **unused}, torch.float32)
+        assert same(m, normalized if skips else state, torch.float32)   # no first LayerNorm that is not used
+
+
+@pytest.mark.parametrize('fmt', FORMATS)
+def test_a_model_with_a_normalized_embedding_is_saved_as_one(tmp_path, model, fmt):
+    """It kept the first LayerNorm it does not use, and saved its tensors: read back, it applied that LayerNorm."""
+    state = model.state_dict()
+    normalized = {k: v for k, v in state.items() if '.ln0.' not in k}
+    a = RWKV7Model(model.config).eval()
+    a.load_state_dict(normalized)
+    assert same(a, normalized, torch.float32) and not any('ln0' in name for name, _ in a.named_parameters())
+    AutoModel.save_pretrained(a, str(tmp_path), save_format=fmt)
+    b = AutoModel.from_pretrained(str(tmp_path)).eval()
+    x = torch.arange(16).view(1, 16)
+    with torch.no_grad():
+        assert b.blocks[0].skip_ln0 and same(b, normalized, torch.float32) and torch.equal(a(x), b(x))
+        b.load_state_dict(state)   # whole weights that have the LayerNorm bring it back
+        assert not b.blocks[0].skip_ln0 and same(b, state, torch.float32) and not torch.equal(a(x), b(x))
 
 
 @pytest.mark.parametrize('options', OPTIONS)
