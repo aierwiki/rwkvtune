@@ -15,12 +15,14 @@ Interfaces (RWKV-size specific):
   lora: optional ``ImageLoRA``, low-rank additions to the frozen RWKV used at image positions only.
 Nothing here changes an RWKV parameter, and text-only inputs never touch any of it.
 """
+import functools
 import math
-
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from rwkvtune.utils.transfer import upload
 
 K_CHOICES = (64, 144, 256, 576)
 
@@ -52,16 +54,25 @@ def strip_order(gh, gw, W, device=None):
     return torch.cat([cells[:, c:c + W].reshape(-1) for c in range(0, gw, W)])
 
 
+@functools.lru_cache(maxsize=1024)
+def _axis_code(n, q, device):
+    """[n, 2 q]: sines, then cosines, of q frequencies at the n normalised cell centres of one axis of a grid. Kept: every
+    image needs four of them, from a few dozen lengths (n up to a side of the tower's grid)."""
+    with torch.inference_mode(False):   # a later call may train
+        at = (torch.arange(n, device=device, dtype=torch.float32) + 0.5) / n
+        freq = torch.exp(torch.arange(q, device=device, dtype=torch.float32) * (-math.log(1000.0) / q)) * math.pi * 64
+        at = at[:, None] * freq
+        code = torch.cat([torch.sin(at), torch.cos(at)], -1)
+    if code.is_cuda:
+        torch.cuda.current_stream().synchronize()   # the next user may be on another stream
+    return code
+
+
 def sincos_2d(gh, gw, dim, device):
     """Fixed 2D position code on normalised cell centres, so pooled and full grids align."""
-    ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
-    xs = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
-    yy, xx = torch.meshgrid(ys, xs, indexing='ij')
     q = dim // 4
-    freq = torch.exp(torch.arange(q, device=device, dtype=torch.float32) * (-math.log(1000.0) / q)) * math.pi * 64
-    parts = [torch.sin(yy[..., None] * freq), torch.cos(yy[..., None] * freq),
-             torch.sin(xx[..., None] * freq), torch.cos(xx[..., None] * freq)]
-    return torch.cat(parts, -1).view(gh * gw, dim)
+    y, x = _axis_code(gh, q, device), _axis_code(gw, q, device)
+    return torch.cat([y[:, None].expand(gh, gw, 2 * q), x[None].expand(gh, gw, 2 * q)], -1).view(gh * gw, dim)
 
 
 class MLP(nn.Sequential):
@@ -181,15 +192,14 @@ class Reader(nn.Module):
             x = self.base(x)[0].permute(1, 2, 0).reshape(gh * gw, self.d)
             toks.append(x + sincos_2d(gh, gw, self.d, dev))
             feats.append(f.reshape(h * w, self.d) + sincos_2d(h, w, self.d, dev))
-        x, x_mask = _pad(toks)
-        f, f_mask = _pad(feats)
+        x, x_mask, at = _pad(toks)
+        f, f_mask, _ = _pad(feats)
         for layer in self.refine:
             x = layer(x, x_mask, q, q_mask, f, f_mask)
         n = [t.shape[0] for t in toks]
-        emb = self.out(x)
-        state = [head(x) for head in self.state_heads]
-        return ([e[:k] for e, k in zip(emb, n)],
-                [[s[i, :k] for i, k in enumerate(n)] for s in state])
+        # One gather for all images: a slice per image has a backward that fills and adds a tensor of the whole batch.
+        images = lambda t: list(t.reshape(-1, t.shape[-1]).index_select(0, at).split(n))   # noqa: E731
+        return images(self.out(x)), [images(head(x)) for head in self.state_heads]
 
 
 def mix_sum(w, hidden, acc=0):
@@ -209,13 +219,15 @@ def mix_grads(g, hidden):
 
 
 def _pad(seqs):
-    L = max(s.shape[0] for s in seqs)
-    out = seqs[0].new_zeros(len(seqs), L, seqs[0].shape[-1])
-    mask = torch.zeros(len(seqs), L, dtype=torch.bool, device=seqs[0].device)
-    for i, s in enumerate(seqs):
-        out[i, :len(s)] = s
-        mask[i, :len(s)] = True
-    return out, mask
+    """Sequences [n_i, d] as one [B, L, d] tensor with zeros to the right, the mask [B, L] of the places they take and
+    these places in order (rows of [B * L, d]). One copy for all: assigning them one by one has a backward that copies
+    the gradient of the whole tensor for each."""
+    B, L, d = len(seqs), max(s.shape[0] for s in seqs), seqs[0].shape[-1]
+    at = torch.cat([torch.arange(i * L, i * L + s.shape[0]) for i, s in enumerate(seqs)])
+    mask = torch.zeros(B * L, dtype=torch.bool)
+    mask[at] = True
+    at, mask = upload(at, seqs[0].device), upload(mask.view(B, L), seqs[0].device)
+    return seqs[0].new_zeros(B * L, d).index_copy_(0, at, torch.cat(seqs)).view(B, L, d), mask, at
 
 
 class ImageBoundary(nn.Module):

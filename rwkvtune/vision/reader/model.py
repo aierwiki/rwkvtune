@@ -524,13 +524,17 @@ class VisionReaderRWKV(nn.Module):
 
     def join_looks(self, embeds, state, e2, s2):
         """The second look appended to each image's first look (embeddings and state-channel vectors)."""
-        embeds = [torch.cat([a, b]) for a, b in zip(embeds, e2)]
-        for e, b in zip(embeds, e2):
+        n1, n2 = [e.shape[0] for e in embeds], [e.shape[0] for e in e2]
+        # Rows of (all first looks, all second looks) in the order (image 1: first look, second look; image 2: ...)
+        rows = zip(torch.arange(sum(n1)).split(n1), torch.arange(sum(n1), sum(n1) + sum(n2)).split(n2))
+        order = upload(torch.cat([r for pair in rows for r in pair]), embeds[0].device)
+        join = lambda a, b: list(torch.cat([*a, *b]).index_select(0, order).split([i + j for i, j in zip(n1, n2)]))
+        embeds = join(embeds, e2)
+        for e, k in zip(embeds, n2):
             # The last k2 tokens of this image segment are the second look: the tokens the reader returned
             # (look_tokens(K2, h, w)), not K2 (until 12-18 it was K2, which moved the LoRA boundary for most grids).
-            e.k2 = b.shape[0]
-        state = [[torch.cat([a, b]) for a, b in zip(l1, l2)] for l1, l2 in zip(state, s2)]
-        return embeds, state
+            e.k2 = k
+        return embeds, [join(a, b) for a, b in zip(state, s2)]
 
     # ---------------------------------------------------------------- batch assembly
     def assemble(self, items, embeds, state, pad=True):

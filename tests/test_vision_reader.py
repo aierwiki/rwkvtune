@@ -3,6 +3,11 @@
 Image context acts at image positions only; stateful prefill equals GPT mode; split prefill equals one pass;
 stateful generation equals re-running the prefix; the loss reaches every reader tensor; checkpoints round-trip.
 """
+import random
+import threading
+import time
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -11,10 +16,11 @@ from rwkvtune.models.auto_model import AutoModel
 from rwkvtune.models.configuration import RWKVConfig
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.models.rwkv7.model import RWKV7Model
+from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
 from rwkvtune.vision.reader.export import build_reader, reader_config
 from rwkvtune.vision.reader.modules import ImageLoRA, Reader
-from rwkvtune.vision.reader.train import grow_lora, lr_at, official_tokenizer
+from rwkvtune.vision.reader.train import accumulate, grow_lora, lr_at, official_tokenizer
 
 L, C, FFN = 3, 128, 256
 
@@ -523,3 +529,53 @@ def test_tower_ahead_leaves_the_trainers_autocast_casts_alone():
         assert next(ahead)[3] is not None     # the tower ran, and left its region, in the tower thread
         assert first_cast(lin(x)) is first
         ahead.close()
+
+
+@pytest.mark.filterwarnings('ignore:CUDA is not available')
+@pytest.mark.parametrize('keep', [0, 10 ** 6])   # every block computed again in backward, none
+def test_backward_during_the_next_forward_keeps_the_step_bit_identical(rwkv, tok, keep):
+    """--overlap-backward: a step's loss, counts and gradients are those of the plain loop."""
+    model = make_model(rwkv, tok)
+    model.tower, model.grad_ckpt_tokens = ComputeTower(), keep
+    args = SimpleNamespace(batch=5, no_state=False, grad_ckpt=True, len_power=0.5)
+    steps = []
+    for back in (None, BackwardThread()):
+        model.reader.zero_grad(set_to_none=True)
+        random.seed(7)
+        out = [accumulate(model, iter(micro_batches()), args, back=back) for _ in range(2)]   # the gradients add up
+        steps.append((out, {n: p.grad.clone() for n, p in model.reader.named_parameters()}))
+    (a, ga), (b, gb) = steps
+    assert [x[1:] for x in a] == [x[1:] for x in b] and all(torch.equal(x[0], y[0]) for x, y in zip(a, b))
+    assert ga.keys() == gb.keys() and all(torch.equal(ga[n], gb[n]) for n in ga)
+    assert all(g.abs().sum() > 0 for g in ga.values())
+
+
+def test_a_failed_backward_is_raised_by_the_next_call():
+    order = []
+
+    class Node(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, name, wait):
+            ctx.name, ctx.wait = name, wait
+            return x * 1
+
+        @staticmethod
+        def backward(ctx, g):
+            time.sleep(ctx.wait)
+            order.append((ctx.name, threading.current_thread() is threading.main_thread()))
+            if ctx.name == 'bad':
+                raise ValueError('no gradient')
+            return g, None, None
+
+    x, back = torch.ones(1, requires_grad=True), BackwardThread()
+    back.run(Node.apply(x, 'first', 0.2).sum())
+    order.append('caller')   # goes on while the first one runs
+    back.run(Node.apply(x, 'second', 0).sum())
+    back.wait()
+    assert order == ['caller', ('first', False), ('second', False)] and x.grad.item() == 2
+    back.run(Node.apply(x, 'bad', 0).sum())
+    with pytest.raises(ValueError, match='no gradient'):
+        back.run(x.sum())
+    back.run(x.sum())   # and it goes on working
+    back.wait()
+    assert x.grad.item() == 3

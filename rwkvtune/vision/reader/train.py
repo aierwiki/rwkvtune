@@ -98,9 +98,12 @@ import math
 import os
 import random
 import re
+import sys
 import time
 
 import torch
+
+from rwkvtune.utils.overlap import BackwardThread
 
 from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
 from .model import ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
@@ -175,12 +178,13 @@ def resolve_grad_ckpt_tokens(value, device=None):
     return auto_grad_ckpt_tokens(gib), f'auto for a {gib:.1f} GiB GPU'
 
 
-def accumulate(model, feed, args, samples=None):
+def accumulate(model, feed, args, samples=None, back=None):
     """Forward and backward over micro-batches until args.batch samples: one optimizer step's gradients.
     feed yields (items, batch, prepared) or, from TowerAhead, (items, batch, prepared, grids).
     samples: this process's share of args.batch under data parallel (default all of it). The weights stay
     len(micro-batch) / args.batch, so the processes' gradients and losses sum to the step's.
     args.micro_batches (--micro-batches): take exactly that many micro-batches instead, however many samples they hold.
+    back (--overlap-backward): a ``BackwardThread``, which launches a micro-batch's backward during the next one's forward.
     Returns (summed loss on the device, answer tokens, padded tokens, samples): one host sync per step, not per
     micro-batch."""
     total_t, got, tok, seq, n, fixed = None, 0, 0, 0, 0, getattr(args, 'micro_batches', 0)
@@ -192,13 +196,18 @@ def accumulate(model, feed, args, samples=None):
                                     grad_ckpt='auto' if args.grad_ckpt else False,
                                     prepared=prepared, len_power=args.len_power, grids=grids,
                                     turn_power=getattr(args, 'turn_power', None))
-        (loss * w).backward()
         part = loss.detach().float() * w
+        if back is None:
+            (loss * w).backward()
+        else:
+            back.run(loss * w)
         total_t = part if total_t is None else total_t + part
         got += len(items)
         tok += info['tokens']
         seq += info['seq_tokens']
         n += 1
+    if back is not None:
+        back.wait()
     return total_t, tok, seq, got
 
 
@@ -313,6 +322,10 @@ def parse_args(argv=None):
                          'finish a step together; filling --batch leaves the one that drew short samples waiting for '
                          'the one that drew long ones (a tenth of the time with 30 samples per process). The step is '
                          'the mean over the samples it got (0: off)')
+    ap.add_argument('--overlap-backward', type=int, default=0, metavar='US',
+                    help="launch a micro-batch's backward in a thread during the next one's forward (utils/overlap.py; the "
+                         'same gradients, some more memory). US: how long, in microseconds, one of the two threads may '
+                         'hold the Python interpreter while the other waits for it (0: off)')
     ap.add_argument('--token-budget', type=int, default=8000, help='micro-batch size x longest sequence (est. tokens)')
     ap.add_argument('--lr', type=float, default=2e-4)
     ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps (with --lr-from: of the steps after it)')
@@ -439,6 +452,7 @@ def main(argv=None):
         rank, world = dp.rank, dp.world
     assert args.batch % world == 0, f'--batch {args.batch} does not split over {world} processes'
     assert not (args.micro_batches and args.pp > 1), '--micro-batches does not work with --pp'
+    assert not (args.overlap_backward and args.pp > 1), '--overlap-backward does not work with --pp'
     os.makedirs(args.out, exist_ok=True)
     t_start = time.time()
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
@@ -606,13 +620,17 @@ def main(argv=None):
         os.replace(path + '.tmp', path)
 
     trained = [p for g in opt.param_groups for p in g['params']]
+    back = None
+    if args.overlap_backward:
+        back = BackwardThread()
+        sys.setswitchinterval(args.overlap_backward * 1e-6)
     running, t0, tok, seq, smp = None, time.time(), 0, 0, 0
     while step < args.steps:
         for g in opt.param_groups:
             g['lr'] = lr_at(step, args.steps, args.lr, warmup, args.lr_from, args.lr_floor) * g.get('lr_mult', 1.0)
         opt.zero_grad(set_to_none=True)
         if pipe is None:
-            total_t, *counts = accumulate(model, feed, args, args.batch // world)
+            total_t, *counts = accumulate(model, feed, args, args.batch // world, back)
         else:
             total_t, *counts = *pipe.step(model, feed, args, args.batch // world), args.batch // world
         if dp is not None:   # sum the step over the ranks: gradients, loss, counts; agree on the time limit
