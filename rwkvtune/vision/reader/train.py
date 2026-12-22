@@ -112,6 +112,9 @@ Marks (2026-12-23): --mark-places 1 writes it on the cells where they stand inst
 likely the head finds each of them the place, times learned vectors (--mark-lr) in its embedding and in the state channel.
 A pass forward over the picture cannot know at a cell that a later one fits better; with the marks the answer pass does.
 Marked cells need no search, so a share of the samples with a known place (--mark-plain) goes without and trains the states.
+A closer look (2026-12-23): --zoom-frac SHARE gives a share of the samples with a known place a second picture, that place cut
+out of the first (``data.zoom_draw``: roughly, and now and then another place). A model that says where to look can then be given
+the part of the picture it names, larger than the page shows it, and has learned what to make of it.
 
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
@@ -427,6 +430,8 @@ def parse_args(argv=None):
     ap.add_argument('--mark-lr', type=float, default=1e-3, help='peak learning rate of the vectors they carry it with')
     ap.add_argument('--mark-plain', type=float, default=0.5, help='share of the samples with a known place whose cells stay '
                     'unmarked in training')
+    ap.add_argument('--zoom-frac', type=float, default=0.0, help='share of the samples with a known place (--places; the question '
+                    'before the picture) that come with that part of the picture as a second one')
     ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
     ap.add_argument('--boundary', action='store_true',
@@ -718,7 +723,12 @@ def main(argv=None):
     if places is not None:
         print(f'places: {len(places)} questions about {len(places.images)} pictures', flush=True)
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), places, args.mark_plain if recipe.mark_places else 0.0)
+                       parse_think_open(args.think_open), places, args.mark_plain if recipe.mark_places else 0.0, args.zoom_frac)
+    if args.zoom_frac:
+        if places is None:
+            raise ValueError('--zoom-frac needs --places: which part of the picture to show')
+        print(f'a closer look: {args.zoom_frac:.0%} of the samples with a known place (question first) come with that part of the '
+              'picture as well', flush=True)
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:

@@ -853,14 +853,15 @@ class VisionReaderRWKV(nn.Module):
     def placed(self, batch):
         """[(row, first position of the picture's first look, its cells (rows, columns), the reading's number, boxes)] of
         the samples of `batch` that say where on their picture the answer stands ('boxes'): one picture, read with the
-        question (a re-read sample's second reading; in strips it is left out), as ``assemble`` has just laid them out."""
+        question (a re-read sample's second reading; in strips it is left out), as ``assemble`` has just laid them out. Of a
+        picture and a part of it ('zoom') the picture."""
         out, j = [], 0
         for i, (b, segs) in enumerate(zip(batch, self._img_pos)):
-            j += len(segs)
-            if b.get('boxes') and segs and len(sample_images(b)) == 1 and not (len(segs) > 1 and self.recipe.reread_strip):
-                cells = self._asked_cells[j - 1]
+            j, n = j + len(segs), len(sample_images(b))
+            if b.get('boxes') and segs and (n == 1 or b.get('zoom')) and not (len(segs) > n and self.recipe.reread_strip):
+                cells = self._asked_cells[j - n]
                 if cells is not None:
-                    out.append((i, segs[-1][0], cells, j - 1, b['boxes']))
+                    out.append((i, segs[-n][0], cells, j - n, b['boxes']))
         return out
 
     def place_loss(self, placed, hidden, n):
@@ -921,7 +922,7 @@ class VisionReaderRWKV(nn.Module):
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
              robust_loss=None, place_weight=0.0):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``), boxes (``placed``), plain
+        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``), boxes, zoom (``placed``), plain
         (``mark_cells``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``),

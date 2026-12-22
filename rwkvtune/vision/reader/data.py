@@ -30,12 +30,16 @@ readings: the second reading is not a further image of the sample and never shar
 Places (2026-12-23, the trainer's --places): where on its picture a question's answer stands, for the questions where that is
 known (an OCR found the one line that prints it, the answer is a point, ...). ``Places`` holds them in a file of their own,
 found by the picture's bytes and the question's text, so shards need no change and any source of them can be added.
+A closer look (2026-12-23, the trainer's --zoom-frac): a share of the samples with a known place comes with a second picture, the
+place cut out of the first one (``zoom_window``; the tower enlarges a small picture to its min_pixels). ``zoom_draw`` shows the place
+about as a model finds it, and now and then another part of the picture: the page stays there to be read.
 """
 import contextlib
 import glob
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import random
@@ -204,6 +208,53 @@ class Places:
         return self.boxes.get((image, question)) if image in self.images else None
 
 
+ZOOM_PAD, ZOOM_MIN_SIDE, ZOOM_MAX_SHARE = 0.3, 224, 0.5
+
+
+def zoom_window(box, width, height):
+    """The part of a picture to look at more closely around a place (box: shares of its width and height): ZOOM_PAD of the box's
+    size more on every side, at least ZOOM_MIN_SIDE pixels a side, inside the picture. Pixels (x0, y0, x1, y1), or None where it
+    is more than ZOOM_MAX_SHARE of the picture, which is no closer look."""
+    def side(a, b, n):
+        a, b = a * n, b * n
+        a, b = a - ZOOM_PAD * (b - a), b + ZOOM_PAD * (b - a)
+        more = max(0.0, ZOOM_MIN_SIDE - (b - a)) / 2
+        a, b = a - more, b + more
+        if b - a >= n:
+            return 0, n
+        shift = max(0.0, -a) - max(0.0, b - n)
+        return max(0, math.floor(a + shift)), min(n, math.ceil(b + shift))
+    (x0, x1), (y0, y1) = side(box[0], box[2], width), side(box[1], box[3], height)
+    return (x0, y0, x1, y1) if (x1 - x0) * (y1 - y0) <= ZOOM_MAX_SHARE * width * height else None
+
+
+ZOOM_WIDER, ZOOM_SHIFT, ZOOM_LEAST, ZOOM_MISS = 3.0, 0.25, 0.05, 0.25
+
+
+def zoom_draw(boxes, width, height, rng=random):
+    """The ``zoom_window`` a training sample is shown, or None. A model finds a place only roughly: one of the boxes or what holds
+    them all (where that is a closer look), at least ZOOM_LEAST of the picture a side, up to ZOOM_WIDER times as wide and as high,
+    moved by up to ZOOM_SHIFT of that. For ZOOM_MISS of the samples it is as large a part of the picture that shows none of the
+    boxes (where there is one)."""
+    box = rng.choice(boxes)
+    if len(boxes) > 1 and rng.random() < 0.5:
+        around = (*(min(b[i] for b in boxes) for i in (0, 1)), *(max(b[i] for b in boxes) for i in (2, 3)))
+        box = around if zoom_window(around, width, height) else box
+    w, h = (min(1.0, max(ZOOM_LEAST, box[i + 2] - box[i]) * ZOOM_WIDER ** rng.random()) for i in (0, 1))
+    x, y = ((box[i] + box[i + 2]) / 2 + rng.uniform(-ZOOM_SHIFT, ZOOM_SHIFT) * d for i, d in ((0, w), (1, h)))
+    if rng.random() < ZOOM_MISS:
+        for _ in range(20):
+            x, y = rng.uniform(w / 2, 1 - w / 2), rng.uniform(h / 2, 1 - h / 2)
+            cut = zoom_window((x - w / 2, y - h / 2, x + w / 2, y + h / 2), width, height)
+            if cut is None:
+                return None
+            if not any(b[0] * width < cut[2] and b[2] * width > cut[0] and b[1] * height < cut[3] and b[3] * height > cut[1]
+                       for b in boxes):
+                return cut
+        return None
+    return zoom_window((max(0.0, x - w / 2), max(0.0, y - h / 2), min(1.0, x + w / 2), min(1.0, y + h / 2)), width, height)
+
+
 REREAD_MAX_IMAGES = 8   # rwkvserve's ReaderRunner.max_images (16 image segments a conversation) / 2 readings
 
 
@@ -216,12 +267,14 @@ class SampleFormat:
     a row with the think_open column. The draw is the row's last one and only made for such rows.
     places: a ``Places`` (--places): a one-image item whose (first) question it knows gets 'boxes'; no draw.
     mark_plain: the share of the items with 'boxes' whose cells are not marked, 'plain' (--mark-plain, with --mark-places;
-    one draw per such item, its last, only when it is nonzero)."""
+    one draw per such item, its last, only when it is nonzero).
+    zoom_frac: the share of the items with 'boxes' and no format of their own that get a second picture, a part of the first one
+    (``zoom_draw``): 'images' and 'zoom' (--zoom-frac; draws after all others, only when it is nonzero)."""
 
     def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), places=None,
-                 mark_plain=0.0):
+                 mark_plain=0.0, zoom_frac=0.0):
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
-        self.places, self.mark_plain = places, mark_plain
+        self.places, self.mark_plain, self.zoom_frac = places, mark_plain, zoom_frac
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
 
     def asked_to_think(self, r, rng):
@@ -276,6 +329,10 @@ class SampleFormat:
             item['think_open'] = True
         if self.mark_plain and 'boxes' in item and rng.random() < self.mark_plain:
             item['plain'] = True
+        if self.zoom_frac and 'boxes' in item and 'fmt' not in item and rng.random() < self.zoom_frac:
+            cut = zoom_draw(item['boxes'], *im.size, rng)
+            if cut is not None:
+                item['images'], item['zoom'] = [item.pop('image'), im.crop(cut)], True
         return item
 
 
@@ -332,6 +389,7 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
             prep = tower.prepare(ims)
             feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
             item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
+                         else [pick_k(feats[0], dense=dense), feats[1]] if item.get('zoom')   # its own, and every cell of the part
                          else multi_k(feats, dense=dense, per_image_cap=multi_k_cap,   # cap 0: shared budget
                                       largest=largest))
             item['prep'] = prep

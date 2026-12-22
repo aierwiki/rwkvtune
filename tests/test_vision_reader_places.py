@@ -14,6 +14,8 @@
   blind reading; as many as ``image_tokens`` says; in strips too; the same in an exported directory;
 - marks: every cell of the first look carries its share on the log scale times the learned vectors, nothing in a blind reading
   or a 'plain' sample; from zero nothing changes; who has marks is not asked for the place in the answer pass;
+- a closer look: a sample with a known place gets a part of its picture as a second one, near the place or away from every box;
+  the page keeps its own K, the part all its cells; the loss asks for the place on the page;
 - the trainer: a new head is fitted, saved, resumed bit for bit; the recipe carries the recall; the export leaves the head out
   where nothing is recalled.
 
@@ -29,7 +31,7 @@ import torch
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV, export, load_reader, train
-from rwkvtune.vision.reader.data import Places, SampleFormat
+from rwkvtune.vision.reader.data import Places, SampleFormat, prefetcher, zoom_draw, zoom_window
 from rwkvtune.vision.reader.modules import Reader, box_cells, grid_for
 
 import test_vision_reader_max_pixels as tiny
@@ -379,6 +381,79 @@ def test_places_file(tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------- the trainer's main()
+def test_the_window_of_a_closer_look():
+    assert zoom_window((0.4, 0.4, 0.6, 0.6), 2000, 1000) == (680, 340, 1320, 660)            # 30 % more on every side
+    assert zoom_window((0.5, 0.5, 0.51, 0.51), 1000, 1000) == (393, 393, 617, 617)          # at least 224 pixels a side
+    assert zoom_window((0, 0.95, 0.02, 1), 1000, 1000) == (0, 776, 224, 1000)               # moved inside the picture
+    assert zoom_window((0.1, 0.1, 0.9, 0.9), 1000, 1000) is None                            # more than half of it
+    assert zoom_window((0.4, 0.4, 0.5, 0.5), 300, 200) is None                              # a small picture
+    assert zoom_window((0, 0.5, 1, 0.55), 1000, 1000) == (0, 413, 1000, 637)                # a whole line
+
+
+def test_the_place_a_closer_look_shows():
+    rng, boxes = random.Random(0), [(0.1, 0.1, 0.15, 0.12), (0.6, 0.7, 0.7, 0.8)]
+    inside = lambda b, c: c[0] <= b[0] * 1600 and b[2] * 1600 <= c[2] and c[1] <= b[1] * 1200 and b[3] * 1200 <= c[3]
+    apart = lambda b, c: b[2] * 1600 <= c[0] or c[2] <= b[0] * 1600 or b[3] * 1200 <= c[1] or c[3] <= b[1] * 1200
+    cuts = [zoom_draw(boxes[:1], 1600, 1200, rng) for _ in range(2000)]
+    assert all(c and 0 <= c[0] < c[2] <= 1600 and 0 <= c[1] < c[3] <= 1200 for c in cuts)
+    away = sum(apart(boxes[0], c) for c in cuts) / len(cuts)
+    assert 0.22 < away < 0.28 and sum(inside(boxes[0], c) for c in cuts) / len(cuts) > 0.7          # a quarter elsewhere, the rest shows it
+    cuts = [zoom_draw(boxes, 1600, 1200, rng) for _ in range(2000)]
+    seen = [sum(not apart(b, c) for b in boxes) for c in cuts if c]
+    assert len(seen) > 1950 and max(seen) == 1 and 0.2 < seen.count(0) / len(seen) < 0.3             # one of them or none: both are too much of the page
+    near = [(0.1, 0.1, 0.15, 0.12), (0.2, 0.15, 0.3, 0.2)]
+    cuts = [zoom_draw(near, 1600, 1200, rng) for _ in range(2000)]
+    assert sum(all(inside(b, c) for b in near) for c in cuts if c) / len(cuts) > 0.3                  # often both
+
+
+def test_samples_with_a_closer_look(tmp_path):
+    from PIL import Image
+    import io
+    im = Image.effect_noise((900, 700), 80).convert('RGB')
+    blob = io.BytesIO(); im.save(blob, 'PNG'); blob = blob.getvalue()
+    (tmp_path / 'p.jsonl').write_text(json.dumps({'image': hashlib.md5(blob).hexdigest(), 'question': 'Where?', 'boxes': [[0.5, 0.5, 0.6, 0.55]]}) + '\n')
+    places = Places(str(tmp_path / 'p.jsonl'))
+    known, unknown = ({'image': blob, 'question': q, 'answer': 'there', 'kind': 'short'} for q in ('Where?', 'Who?'))
+    fmt = SampleFormat(places=places, blind_frac=0.5, zoom_frac=0.5)
+    items = [fmt(dict(known), random.Random(s)) for s in range(400)]
+    plain = [SampleFormat(places=places, blind_frac=0.5)(dict(known), random.Random(s)) for s in range(400)]
+    assert [i.get('fmt') for i in items] == [i.get('fmt') for i in plain]                             # no other draw changes
+    zoomed = [i for i in items if i.get('zoom')]
+    assert 70 < len(zoomed) < 130 and not any(i.get('fmt') or 'image' in i for i in zoomed)           # half of the question-first half
+    for i in zoomed:
+        page, part = i['images']
+        assert i['boxes'] == [[0.5, 0.5, 0.6, 0.55]] and page.size == (900, 700) and part.size[0] * part.size[1] <= 0.5 * 900 * 700
+    assert not any(fmt(dict(unknown), random.Random(s)).get('zoom') for s in range(50))
+
+    class Tower:
+        merge = 2
+
+        def prepare(self, ims):
+            thw = [(1, 2 * max(1, i.size[1] // 32), 2 * max(1, i.size[0] // 32)) for i in ims]
+            return {'pixel_values': torch.zeros(sum(h * w for _, h, w in thw), 1), 'image_grid_thw': torch.tensor(thw)}
+
+    fmt = SampleFormat(places=places, zoom_frac=1.0)
+    feed = prefetcher(iter(lambda: dict(known), None), Tower(), fmt, 4000, workers=1, pool=8)
+    for item in (i for _ in range(3) for i in next(feed)[0]):
+        if item.get('zoom'):
+            part = item['images'][1].size
+            assert item['K'][1] == (part[0] // 32) * (part[1] // 32) and 64 <= item['K'][0] <= 28 * 21      # the page's as a single picture's
+
+
+@pytest.mark.parametrize('strip,fmt', [(0, None), (0, 'reread'), (2, None), (2, 'reread')])
+def test_the_place_on_the_page_beside_a_closer_look(rwkv, tok, strip, fmt):
+    model = make_model(rwkv, tok, (AT,), strip=strip, state=True)
+    batch = [{'question': 'Which one?', 'images': [0, 1], 'answer': '2', 'K': [16, 9], 'boxes': BOX, 'zoom': True, **({'fmt': fmt} if fmt else {})}, BATCH[0], BATCH[4]]
+    grids = model.tower_grids(batch)
+    embeds, state = model.read_samples(batch, grids)
+    model.assemble(model.loss_items(batch), embeds, state)
+    placed = model.placed(batch)
+    want = [(0, model._img_pos[0][2 if fmt else 0][0], tuple(grid_for(16, *grids[0].shape[:2])), 2 if fmt else 0)] if not (strip and fmt) else []
+    n = 4 if fmt else 2
+    want.append((1, model._img_pos[1][0][0], tuple(grid_for(16, *grids[2].shape[:2])), n))
+    assert [(i, p, tuple(c), j) for i, p, c, j, _ in placed] == want and all(b == BOX for *_, b in placed)
+
+
 def micro_batches(step):
     return [[{'question': f'How many? {step}', 'image': 0, 'answer': str(3 + step % 5), 'K': 16, 'boxes': BOX},
              {'question': 'Read it.', 'image': 1, 'answer': 'B', 'K': 9}],
