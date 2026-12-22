@@ -1,6 +1,7 @@
 """Training-loop fixes on CPU: kernel extension names, optimizer-step LR schedule, weight-decay-free resume steps,
 the fused finiteness check before the optimizer step."""
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +66,33 @@ def test_cache_check_looks_where_load_builds(tmp_path, monkeypatch):
     assert not wkv_loader._check_cache_exists(name)
     (nested / f'{name}.so').write_bytes(b'')
     assert wkv_loader._check_cache_exists(name)
+
+
+def test_copies_of_the_package_share_one_build(tmp_path, monkeypatch):
+    """The build is named after the kernels' text, the flags and torch, not after where the package lies: two code
+    directories with the same kernels do not take turns in recompiling one cache, two with different kernels neither."""
+    monkeypatch.setenv('TORCH_EXTENSIONS_DIR', str(tmp_path / 'cache'))
+    loads = []
+    monkeypatch.setattr('torch.utils.cpp_extension.load', lambda **kw: loads.append(kw))
+    for d, text in (('a', 'kernel'), ('b', 'kernel'), ('c', 'other')):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / 'x.cu').write_text(text)
+        (tmp_path / d / 'x.cpp').write_text('op')
+
+    def build(d, flag='-O3'):
+        wkv_loader._load_extension('m', [str(tmp_path / d / f) for f in ('x.cu', 'x.cpp')], extra_cflags=[flag])
+        return loads[-1]['build_directory'], loads[-1]['sources']
+
+    first, sources = build('a')
+    times = [os.stat(f).st_mtime_ns for f in sources]
+    assert [open(f).read() for f in sources] == ['kernel', 'op'] and str(tmp_path / 'a') not in ' '.join(sources)
+    assert build('b') == (first, sources) and [os.stat(f).st_mtime_ns for f in sources] == times   # nothing to build
+    other, copies = build('c')
+    assert other != first and open(copies[0]).read() == 'other' and open(sources[0]).read() == 'kernel'
+    assert build('a', '-O2')[0] not in (first, other)
+    assert not wkv_loader._check_cache_exists('m')
+    open(os.path.join(first, 'm.so'), 'w').close()
+    assert wkv_loader._check_cache_exists('m') and not wkv_loader._check_cache_exists('n')
 
 
 def _fake_builds(monkeypatch):

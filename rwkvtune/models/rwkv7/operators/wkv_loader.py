@@ -13,6 +13,7 @@ Design Principles:
 - Clear separation: CPU and CUDA logic separated
 """
 
+import hashlib
 import os
 import sys
 import time
@@ -197,7 +198,8 @@ def _extension_build_dirs(module_name: str) -> list:
         except Exception:
             root = os.path.join(os.path.expanduser('~'), '.cache', 'torch_extensions')
     root = Path(root)
-    for candidate in [root / module_name, *sorted(root.glob(f"*/{module_name}"))]:
+    for candidate in [root / module_name, *(d for pattern in (module_name, f"{module_name}-*") for d in
+                                            sorted([*root.glob(pattern), *root.glob(f"*/{pattern}")]))]:
         if candidate not in dirs:
             dirs.append(candidate)
     return dirs
@@ -216,6 +218,32 @@ def _check_cache_exists(module_name: str) -> bool:
         return False
 
 
+def _shared_build(module_name: str, sources: list, flags) -> tuple:
+    """(build directory, sources) for ``load``: a directory named after what is built (the contents of the sources, the
+    flags, the torch version) and copies of the sources beside it.
+
+    ninja builds again whenever a command changes, and the commands hold the sources' paths. With the package's own
+    files every copy of the package built its kernels again, in the one directory of the module: code directories that
+    took turns on a machine recompiled at every start (four minutes on a training box, 2026-12-22). Copies with the same
+    kernels now share one build, and different kernels do not overwrite each other's."""
+    import torch
+    try:
+        from torch.utils.cpp_extension import _get_build_directory
+    except ImportError:
+        return None, sources
+    texts = [Path(s).read_bytes() for s in sources]
+    key = hashlib.sha256(repr((texts, flags, torch.__version__)).encode()).hexdigest()[:12]
+    build = Path(_get_build_directory(f'{module_name}-{key}', verbose=False))
+    copies = [build.parent / 'sources' / build.name / os.path.basename(s) for s in sources]
+    for path, text in zip(copies, texts):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_bytes() != text:   # written once: a file with a new time is built again
+            part = path.with_name(f'.{path.name}.{os.getpid()}')
+            part.write_bytes(text)
+            os.replace(part, path)
+    return str(build), [str(p) for p in copies]
+
+
 def _load_extension(module_name: str, sources: list, *, extra_cflags=None, extra_cuda_cflags=None,
                     is_python_module: bool = False):
     """JIT-build or load one extension, in every process independently.
@@ -230,10 +258,11 @@ def _load_extension(module_name: str, sources: list, *, extra_cflags=None, extra
     from torch.utils.cpp_extension import load
 
     def build():
+        flags = list(extra_cflags or []), list(extra_cuda_cflags or [])
         with _interprocess_build_lock(module_name):
-            return load(name=module_name, sources=sources, extra_cflags=list(extra_cflags or []),
-                        extra_cuda_cflags=list(extra_cuda_cflags or []), is_python_module=is_python_module,
-                        verbose=False)
+            directory, copies = _shared_build(module_name, sources, flags)
+            return load(name=module_name, sources=copies, extra_cflags=flags[0], extra_cuda_cflags=flags[1],
+                        is_python_module=is_python_module, build_directory=directory, verbose=False)
 
     start_time = time.time()
     module = build()
