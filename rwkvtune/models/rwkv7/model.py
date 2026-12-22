@@ -9,11 +9,12 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from typing import Any, cast, List
 
 from .operators.wkv_chunked import rwkv7_wkv_chunked
-from .operators.fused_block import fused_block, fused_block_requested
+from .operators.fused_block import fused_block, fused_block_requested, prepare
 from .operators.fused_cmix import SquaredRelu, fused_cmix_requested, fused_cmix_supported, squared_relu_linear, token_shift
 from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_mix6
 from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
 from .operators.fused_tmix import fused_tmix_requested, fused_tmix_supported, time_mix_core
+from .packed import PackedPass, packed_pass
 
 try:
     import deepspeed
@@ -466,7 +467,7 @@ class RWKV7Block(nn.Module):
         if img is not None:
             x = img.entry(self.layer_id, x)
 
-        if (self.fused_block if self.fused_block is not None else fused_block_requested()) \
+        if type(img) is PackedPass or (self.fused_block if self.fused_block is not None else fused_block_requested()) \
                 and type(self.att) is RWKV7TimeMix and type(self.ffn) is RWKV7ChannelMix:
             out = fused_block(self, x, v_first, img)
             if out is not None:
@@ -480,6 +481,12 @@ class RWKV7Block(nn.Module):
         
         return x, v_first
     
+    def prepare(self, x, v_first, img=None, rows=None):
+        """What computes this block in one call (``operators.fused_block.prepare``), or None where that does not apply."""
+        if type(self.att) is not RWKV7TimeMix or type(self.ffn) is not RWKV7ChannelMix:
+            return None
+        return prepare(self, x, v_first, img, rows)
+
     def forward_with_state(self, x, v_first, layer_state, img=None):
         """
         Forward pass with state (for inference).
@@ -524,7 +531,10 @@ class RWKV7Block(nn.Module):
 
 class RWKV7Model(GenerationMixin, nn.Module):
     """RWKV7 Complete Model (supports Transformers-style .generate() method)."""
-    
+    # Compute a batch given with ``lengths`` without its padding (packed.py): the same arithmetic, other rounding. None:
+    # follow RWKVTUNE_PACKED (default off).
+    packed_rows = None
+
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -536,7 +546,7 @@ class RWKV7Model(GenerationMixin, nn.Module):
         
         self._emb_preprocessed = False
     
-    def forward(self, idx, logits_to_keep=None):
+    def forward(self, idx, logits_to_keep=None, lengths=None):
         """
         Forward pass.
         
@@ -557,10 +567,10 @@ class RWKV7Model(GenerationMixin, nn.Module):
             warnings.warn(f"Sequence length {T} exceeds trained context {ctx_len}; "
                           f"output quality may degrade.", RuntimeWarning, stacklevel=2)
 
-        return self.forward_from_embeddings(self.emb(idx), logits_to_keep=logits_to_keep)
+        return self.forward_from_embeddings(self.emb(idx), logits_to_keep=logits_to_keep, lengths=lengths)
 
     def forward_from_embeddings(self, x, logits_to_keep=None, logit_mask=None, logit_positions=None,
-                                img=None, grad_ckpt=None, return_hidden=False, grad_ckpt_layers=None):
+                                img=None, grad_ckpt=None, return_hidden=False, grad_ckpt_layers=None, lengths=None):
         """Run the text stack on embeddings supplied by the caller.
 
         img: optional ImageContext (vision readers): additions at image positions only.
@@ -568,10 +578,15 @@ class RWKV7Model(GenerationMixin, nn.Module):
         grad_ckpt_layers: with it, recompute only the first this many blocks and keep the activations of the others
             (``blocks_to_recompute`` picks the number for a budget); -1: all, None follows ``config.grad_cp_layers``.
             The last blocks are the ones to keep: backward frees theirs before it recomputes the first block.
-        return_hidden: return the last block's output [B, T, C] (before ``ln_out``) instead of logits."""
+        return_hidden: return the last block's output [B, T, C] (before ``ln_out``) instead of logits.
+        lengths: steps of every sequence of a batch padded on the right. What comes out behind them means nothing, and with
+            ``packed_rows`` it is not computed."""
         if logit_positions is not None and (logits_to_keep is not None or logit_mask is not None
                 or logit_positions.shape != (x.shape[0],) or logit_positions.dtype != torch.long):
             raise ValueError("Logit positions require one integer index per batch row and no other selector")
+        packed = None if lengths is None else packed_pass(self, x, lengths, img)
+        if packed is not None:
+            img, x = packed
         v_first = torch.empty_like(x)
         if grad_ckpt is None:
             grad_ckpt = getattr(self.config, 'grad_cp', 0) == 1 and self.training
@@ -590,6 +605,10 @@ class RWKV7Model(GenerationMixin, nn.Module):
                 x, v_first = block(x, v_first) if img is None else block(x, v_first, img)
             if img is not None:
                 img.keep(x)
+        if packed is not None:
+            if not return_hidden and logit_positions is None and logit_mask is None and logits_to_keep is None:
+                return img.rows.unpack(self.head(self.ln_out(x)))
+            x = img.rows.unpack(x)
         if return_hidden:
             return x
         

@@ -24,6 +24,7 @@ _ENV = "RWKVTUNE_FUSED_TMIX"
 KEEP_STATES = os.environ.get("RWKVTUNE_FUSED_TMIX_KEEP", "0").strip().lower() in ("1", "true", "yes", "on")
 N = 64   # head size
 CHUNK = 16   # the WKV kernel's
+_NO_SUMS = [], [], [], [], None   # w_pre, a_pre and v_gate have everything added already (``Sums`` in the kernel source)
 _orders = {}
 
 
@@ -113,7 +114,7 @@ class TimeMixCore(torch.autograd.Function):
         """v_wkv: v again in a layer without a gate, where v goes to later layers too: its two gradients are then handed
         to autograd one by one, the bonus term's first, to be added in the eager code's order; None with a gate."""
         B, T, C = r.shape
-        w, z, b, k2, v2, _ = _ops().pre_forward(k, v, w_pre, a_pre, v_gate, v_first, k_k, k_a, order)
+        w, z, b, k2, v2, _ = _ops().pre_forward(k, v, w_pre, a_pre, v_gate, v_first, k_k, k_a, order, *_NO_SUMS)
         if v_gate is None:
             v2 = v
         keep = keep and any(ctx.needs_input_grad)
@@ -130,7 +131,7 @@ class TimeMixCore(torch.autograd.Function):
     def backward(ctx, d_out):
         r, k, v, w_pre, a_pre, v_gate, g, v_first, k_k, k_a, r_k, weight, bias, bonus, *kept = ctx.saved_tensors
         need, order, (B, T, C) = ctx.needs_input_grad, ctx.order, r.shape
-        w, z, b, k2, v2, norm = _ops().pre_forward(k, v, w_pre, a_pre, v_gate, v_first, k_k, k_a, order)
+        w, z, b, k2, v2, norm = _ops().pre_forward(k, v, w_pre, a_pre, v_gate, v_first, k_k, k_a, order, *_NO_SUMS)
         if v_gate is None:
             v2 = v
         if kept:
@@ -146,7 +147,7 @@ class TimeMixCore(torch.autograd.Function):
         del w, b, k2, v2, raw, states, kept, d_raw
         params = any(need[9:12])
         out = _ops().pre_backward([d_w, d_r, d_k, d_v, d_z, d_b, d_y, d_bonus], r, k, v, w_pre, a_pre, v_gate, v_first,
-                                  z, norm, bonus, k_k, k_a, r_k, params, order)
+                                  z, norm, bonus, k_k, k_a, r_k, params, order, *_NO_SUMS)
         g_r, g_k, g_v, g_w, g_a = out[:5]
         g_gate, g_first = (None, None) if v_gate is None else out[5:7]
         g_kk = g_ka = g_rk = None

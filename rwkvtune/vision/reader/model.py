@@ -85,6 +85,7 @@ import torch.nn.functional as F
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.utils.transfer import upload
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
+from rwkvtune.models.rwkv7.packed import packing
 from .modules import K_CHOICES, Reader, grid_for, look_tokens, strip_order
 
 CHUNK = 16
@@ -333,10 +334,13 @@ class VisionReaderRWKV(nn.Module):
     def logits(self, h):
         return self.rwkv.head(self.rwkv.ln_out(h))
 
-    def run_rwkv(self, x, img=None, grad_ckpt=False, dtype=None, grad_ckpt_layers=None):
+    def run_rwkv(self, x, img=None, grad_ckpt=False, dtype=None, grad_ckpt_layers=None, lengths=None):
         """Full-sequence pass (training kernel), returns the last block's output [B, T, C]. dtype: input precision
-        (the answer pass feeds bf16, as the training kernel computes in bf16 anyway)."""
-        training = {} if grad_ckpt_layers is None else {'grad_ckpt_layers': grad_ckpt_layers}   # rwkvserve's model has none
+        (the answer pass feeds bf16, as the training kernel computes in bf16 anyway). lengths: steps of every sequence;
+        nothing behind them is used, so the padding may be left out (``models/rwkv7/packed.py``)."""
+        training = {} if grad_ckpt_layers is None else {'grad_ckpt_layers': grad_ckpt_layers}   # rwkvserve's model has
+        if lengths is not None and packing(self.rwkv):                                           # neither
+            training['lengths'] = lengths
         with torch.autocast('cuda', enabled=False):
             return self.rwkv.forward_from_embeddings(x.to(dtype or self.rwkv.emb.weight.dtype), img=img,
                                                      grad_ckpt=grad_ckpt, return_hidden=True, **training)
@@ -447,7 +451,7 @@ class VisionReaderRWKV(nn.Module):
         idx, mask = self.question_batch(q_ids)
         with torch.no_grad():
             ctx = ImageContext(collect=True)
-            self.run_rwkv(self.embed(idx), ctx)
+            self.run_rwkv(self.embed(idx), ctx, lengths=[len(ids) for ids in q_ids])
         q, q_mask = self.reader.question(ctx.hidden, mask)
         embeds, state = self.reader(grids, Ks, q, q_mask)
         if self.two_look_k and self.recipe.look2_pass:
@@ -495,7 +499,7 @@ class VisionReaderRWKV(nn.Module):
         x, img, mask = self.second_look_inputs(q_ids, embeds)
         with torch.no_grad():
             ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True, device=self.device)
-            self.run_rwkv(x, ctx)
+            self.run_rwkv(x, ctx, lengths=[len(q) + len(self.ids_open) + e.shape[0] for q, e in zip(q_ids, embeds)])
         q2, m2 = self.reader.question(ctx.hidden, mask)
         e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
         return self.join_looks(embeds, state, e2, s2)
@@ -748,11 +752,12 @@ class VisionReaderRWKV(nn.Module):
             if not use_state:
                 state = None
         items = self.loss_items(batch)
-        x, ctx, tgt, _, idx = self.assemble(items, embeds, state)
+        x, ctx, tgt, lengths, idx = self.assemble(items, embeds, state)
         layers = None
         if grad_ckpt == 'auto':  # recompute only the blocks whose activations do not fit the budget
-            layers = blocks_to_recompute(x.shape[0] * x.shape[1], self.grad_ckpt_tokens, self.rwkv.config.n_layer)
-        h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16, grad_ckpt_layers=layers)
+            kept = sum(lengths) if packing(self.rwkv) else x.shape[0] * x.shape[1]   # positions a block keeps
+            layers = blocks_to_recompute(kept, self.grad_ckpt_tokens, self.rwkv.config.n_layer)
+        h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16, grad_ckpt_layers=layers, lengths=lengths)
         loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power)
         return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
 

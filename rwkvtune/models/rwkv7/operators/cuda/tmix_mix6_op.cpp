@@ -4,14 +4,15 @@
 
 #include <vector>
 
-std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec);
-std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g, const c10::optional<at::Tensor>& x,
-                                                const std::vector<at::Tensor>& p, bool param_grad, int64_t vec,
-                                                int64_t tile);
+using Opt = c10::optional<at::Tensor>;
 
-at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec);
-std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10::optional<at::Tensor>& x,
-                                                 const at::Tensor& p, int64_t vec);
+std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec, const Opt& prev);
+std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g, const Opt& x, const std::vector<at::Tensor>& p,
+                                                bool param_grad, int64_t vec, int64_t tile, const Opt& prev, const Opt& next);
+
+at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec, const Opt& prev);
+std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const Opt& x, const at::Tensor& p, int64_t vec, const Opt& prev,
+                                                 const Opt& next);
 
 namespace {
 
@@ -30,23 +31,32 @@ void check_params(const std::vector<at::Tensor>& p, const at::Tensor& like, int6
     }
 }
 
+// prev, next: per row of x [B, T, C] the row one step earlier / later, -1 for none (int32); not given: B sequences of T rows.
+void check_list(const Opt& t, const at::Tensor& x, const char* name) {
+    if (!t.has_value() || !t->defined()) return;
+    TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous() && t->device() == x.device() && t->numel() == x.size(0) * x.size(1),
+                name, " must list one int32 row for every row of the input");
+}
+
 } // namespace
 
 std::vector<at::Tensor> forward(const at::Tensor& x, const at::Tensor& x_r, const at::Tensor& x_w,
                                 const at::Tensor& x_k, const at::Tensor& x_v, const at::Tensor& x_a,
-                                const at::Tensor& x_g, int64_t vec) {
+                                const at::Tensor& x_g, int64_t vec, const Opt& prev) {
     check_bf16_cuda(x, "x");
     TORCH_CHECK(x.dim() == 3, "x must have shape [B, T, C]");
     std::vector<at::Tensor> p{x_r, x_w, x_k, x_v, x_a, x_g};
     check_params(p, x, x.size(2));
-    return tmix_mix6_forward_cuda(x, p, vec);
+    check_list(prev, x, "prev");
+    return tmix_mix6_forward_cuda(x, p, vec, prev);
 }
 
 std::vector<at::Tensor> backward(const at::Tensor& g_r, const at::Tensor& g_w, const at::Tensor& g_k,
                                  const at::Tensor& g_v, const at::Tensor& g_a, const at::Tensor& g_g,
-                                 const c10::optional<at::Tensor>& x, const at::Tensor& x_r, const at::Tensor& x_w,
+                                 const Opt& x, const at::Tensor& x_r, const at::Tensor& x_w,
                                  const at::Tensor& x_k, const at::Tensor& x_v, const at::Tensor& x_a,
-                                 const at::Tensor& x_g, bool param_grad, int64_t vec, int64_t tile) {
+                                 const at::Tensor& x_g, bool param_grad, int64_t vec, int64_t tile, const Opt& prev,
+                                 const Opt& next) {
     std::vector<at::Tensor> g{g_r, g_w, g_k, g_v, g_a, g_g};
     static const char* names[6] = {"g_r", "g_w", "g_k", "g_v", "g_a", "g_g"};
     for (int k = 0; k < 6; k++) {
@@ -62,7 +72,9 @@ std::vector<at::Tensor> backward(const at::Tensor& g_r, const at::Tensor& g_w, c
         TORCH_CHECK(x->sizes() == g_r.sizes(), "x must have the shape of g_r");
     }
     TORCH_CHECK(tile > 0, "tile must be positive");
-    return tmix_mix6_backward_cuda(g, x, p, param_grad, vec, tile);
+    check_list(prev, g_r, "prev");
+    check_list(next, g_r, "next");
+    return tmix_mix6_backward_cuda(g, x, p, param_grad, vec, tile, prev, next);
 }
 
 void check_shift(const at::Tensor& x, const at::Tensor& p) {
@@ -71,18 +83,22 @@ void check_shift(const at::Tensor& x, const at::Tensor& p) {
     TORCH_CHECK(x.dim() == 3 && p.numel() == x.size(2) && p.device() == x.device(), "expected x [B, T, C] and C mixing factors on one device");
 }
 
-at::Tensor shift_forward(const at::Tensor& x, const at::Tensor& p, int64_t vec) {
+at::Tensor shift_forward(const at::Tensor& x, const at::Tensor& p, int64_t vec, const Opt& prev) {
     check_shift(x, p);
-    return cmix_shift_forward_cuda(x, p, vec);
+    check_list(prev, x, "prev");
+    return cmix_shift_forward_cuda(x, p, vec, prev);
 }
 
-std::vector<at::Tensor> shift_backward(const at::Tensor& g, const c10::optional<at::Tensor>& x, const at::Tensor& p, int64_t vec) {
+std::vector<at::Tensor> shift_backward(const at::Tensor& g, const Opt& x, const at::Tensor& p, int64_t vec, const Opt& prev,
+                                       const Opt& next) {
     check_shift(g, p);
     if (x.has_value() && x->defined()) {
         check_shift(*x, p);
         TORCH_CHECK(x->sizes() == g.sizes(), "x must have the shape of its gradient");
     }
-    return cmix_shift_backward_cuda(g, x, p, vec);
+    check_list(prev, g, "prev");
+    check_list(next, g, "next");
+    return cmix_shift_backward_cuda(g, x, p, vec, prev, next);
 }
 
 // The extension loader passes -DRWKVTUNE_OP_NAMESPACE=<name> (see wkv7_op.cpp for why the wrappers are needed).
@@ -93,11 +109,13 @@ std::vector<at::Tensor> shift_backward(const at::Tensor& g, const c10::optional<
 #define RWKVTUNE_TORCH_LIBRARY_IMPL(ns, k, m) TORCH_LIBRARY_IMPL(ns, k, m)
 
 RWKVTUNE_TORCH_LIBRARY(RWKVTUNE_OP_NAMESPACE, m) {
-    m.def("forward(Tensor x, Tensor x_r, Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, int vec) -> Tensor[]");
+    m.def("forward(Tensor x, Tensor x_r, Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, int vec, "
+          "Tensor? prev=None) -> Tensor[]");
     m.def("backward(Tensor g_r, Tensor g_w, Tensor g_k, Tensor g_v, Tensor g_a, Tensor g_g, Tensor? x, Tensor x_r, "
-          "Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, bool param_grad, int vec, int tile) -> Tensor[]");
-    m.def("shift_forward(Tensor x, Tensor x_k, int vec) -> Tensor");
-    m.def("shift_backward(Tensor g, Tensor? x, Tensor x_k, int vec) -> Tensor[]");
+          "Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, bool param_grad, int vec, int tile, Tensor? prev=None, "
+          "Tensor? next=None) -> Tensor[]");
+    m.def("shift_forward(Tensor x, Tensor x_k, int vec, Tensor? prev=None) -> Tensor");
+    m.def("shift_backward(Tensor g, Tensor? x, Tensor x_k, int vec, Tensor? prev=None, Tensor? next=None) -> Tensor[]");
 }
 
 RWKVTUNE_TORCH_LIBRARY_IMPL(RWKVTUNE_OP_NAMESPACE, CUDA, m) {

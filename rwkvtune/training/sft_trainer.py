@@ -15,6 +15,7 @@ from rwkvtune.training.lightning_module import RWKV7LightningModule
 from rwkvtune.training.lightning_module_infctx import RWKV7InfctxLightningModule
 from rwkvtune.training.callbacks import TrainingCallback
 from rwkvtune.models.rwkv7.operators import load_wkv_operator
+from rwkvtune.models.rwkv7.packed import packing
 
 # torch.compile configuration
 # Following RWKV-PEFT: do not set allow_unspec_int_on_nn_module
@@ -621,6 +622,7 @@ class SFTTrainer:
             else:
                 return torch.cat([t, torch.full((length - len(t),), value, dtype=t.dtype)], dim=0)
         
+        lengths = [len(ids) for ids in input_ids]
         input_ids = [pad_to_len(ids, pad_max_len, pad_token_id) for ids in input_ids]
         labels = [pad_to_len(lab, pad_max_len, IGNORE_INDEX) for lab in labels]
         
@@ -629,6 +631,8 @@ class SFTTrainer:
         labels = torch.stack(labels)
 
         out_batch = {"input_ids": input_ids, "labels": labels}
+        if not self.vision_model and packing(self.model):
+            out_batch["lengths"] = lengths
 
         if self.vision_model:
             from rwkvtune.vision.processing import collate_vision_fields, counterpart_indices, first_answer_difference

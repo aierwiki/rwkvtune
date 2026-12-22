@@ -18,6 +18,7 @@ from rwkvtune.training.lightning_module import RWKV7LightningModule
 from rwkvtune.training.lightning_module_infctx import RWKV7InfctxLightningModule
 from rwkvtune.training.callbacks import TrainingCallback
 from rwkvtune.models.rwkv7.operators import load_wkv_operator
+from rwkvtune.models.rwkv7.packed import packing
 
 # HuggingFace Dataset support
 try:
@@ -384,6 +385,8 @@ class PretrainTrainer:
         input_ids = [torch.tensor(item['input_ids'], dtype=torch.long) for item in batch]
         labels = [torch.tensor(item['labels'], dtype=torch.long) for item in batch]
 
+        lengths = [len(ids) for ids in input_ids]
+
         # Pad to longest sequence in batch
         input_ids = torch.nn.utils.rnn.pad_sequence(
             input_ids, batch_first=True, padding_value=pad_token_id
@@ -403,6 +406,7 @@ class PretrainTrainer:
         return {
             'input_ids': input_ids,
             'labels': labels,
+            **({'lengths': lengths} if packing(self.model) else {}),
         }
 
     def train(self):

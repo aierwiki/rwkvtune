@@ -9,6 +9,9 @@
 //   post_forward  xg = (y + sum_head(r * k2 * r_k) * v2) * g
 //   post_backward, pre_backward: their gradients, as autograd computes them for the eager code.
 //
+// w_pre, a_pre and v_gate can come without the terms added to the low-rank maps' outputs (struct Sums): a bias per channel,
+// and at the rows of low-rank adapters an offset of their own.
+//
 // Numerics. Every bf16 op of the eager code (model.py, RWKV7TimeMix.forward) is evaluated as PyTorch evaluates it: in
 // fp32, rounded to bf16 (nearest even) after each op, with contributions to a tensor's gradient added in autograd's
 // order; the formulas are those of PyTorch's kernels and derivatives.yaml (sigmoid_backward rounds after each of its
@@ -96,6 +99,31 @@ struct Place {   // what thread, head and channel a thread works on
     }
 };
 
+constexpr int MAXJ = 4;   // adapters
+
+// Terms of w_pre (0), a_pre (1) and v_gate (2): bias (null: it is in there already), then at the rows of adapter j
+// off[j] * scale[j] (w_pre and a_pre). slot[row]: the row's place in the adapters' list of rows, whose entries from end[j - 1] to
+// end[j] are adapter j's; -1: none. slot null: no adapters.
+struct Sums {
+    const uint16_t *bias[3], *off[MAXJ][2];
+    float scale[MAXJ];
+    int64_t end[MAXJ];
+    const int32_t* slot;
+
+    __device__ __forceinline__ int adapter(int64_t bt) const {
+        const int32_t s = slot != nullptr ? slot[bt] : -1;
+        if (s < 0) return -1;
+        int j = 0;
+        while (s >= end[j]) j++;
+        return j;
+    }
+    __device__ __forceinline__ float add(int k, float x, float b, int j, int c) const {
+        if (bias[k] != nullptr) x = rnd(b + x);
+        if (k < 2 && j >= 0 && off[j][k] != nullptr) x = rnd(x + rnd(ld(off[j][k] + c) * scale[j]));
+        return x;
+    }
+};
+
 #define FOR_ROWS(bt, BT) \
     for (int64_t bt = static_cast<int64_t>(blockIdx.y) * ROWS, bt##_end = bt + ROWS < (BT) ? bt + ROWS : (BT); bt < bt##_end; bt++)
 
@@ -103,7 +131,13 @@ struct Place {   // what thread, head and channel a thread works on
 struct PreForward {
     const uint16_t *k, *v, *w_pre, *a_pre, *v_gate, *v_first, *k_k, *k_a;
     uint16_t *w, *z, *b, *k2, *v2, *norm;
+    Sums sums;
 };
+
+// The three biases of channel c.
+#define LOAD_BIASES(name) \
+    float name[3]; \
+    for (int k_ = 0; k_ < 3; k_++) name[k_] = at.active && p.sums.bias[k_] != nullptr ? ld(p.sums.bias[k_] + c) : 0.f
 
 template <int ORDER>
 __global__ void __launch_bounds__(THREADS) pre_forward_kernel(PreForward p, int64_t BT, int H) {
@@ -112,6 +146,7 @@ __global__ void __launch_bounds__(THREADS) pre_forward_kernel(PreForward p, int6
     const int c = at.h * N + at.i;
     const float k_k = at.active ? ld(p.k_k + c) : 0.f, k_a = at.active ? ld(p.k_a + c) : 0.f;
     const float eps = rnd(1e-12f);
+    LOAD_BIASES(bias);
     FOR_ROWS(bt, BT) {
         const int64_t j = bt * H * N + c;
         const float k = at.active ? ld(p.k + j) : 0.f;
@@ -120,16 +155,17 @@ __global__ void __launch_bounds__(THREADS) pre_forward_kernel(PreForward p, int6
         if (!at.active) continue;
         if (at.i == 0) st(p.norm + bt * H + at.h, n);
         const float kk = rnd(kk0 / (n < eps ? eps : n));
-        const float a = sigmoid(ld(p.a_pre + j));
+        const int lora = p.sums.adapter(bt);
+        const float a = sigmoid(p.sums.add(1, ld(p.a_pre + j), bias[1], lora, c));
         st(p.z + j, -kk);
         st(p.b + j, kk * a);
         st(p.k2 + j, k * rnd(1.f + rnd(rnd(a - 1.f) * k_a)));
-        const float m = -ld(p.w_pre + j);
+        const float m = -p.sums.add(0, ld(p.w_pre + j), bias[0], lora, c);
         const float s = rnd(m > 20.f ? m : log1pf(expf(m)));
         st(p.w + j, -s - 0.5f);
         if (p.v_gate != nullptr) {
             const float v = ld(p.v + j);
-            st(p.v2 + j, v + rnd(rnd(ld(p.v_first + j) - v) * sigmoid(ld(p.v_gate + j))));
+            st(p.v2 + j, v + rnd(rnd(ld(p.v_first + j) - v) * sigmoid(p.sums.add(2, ld(p.v_gate + j), bias[2], -1, c))));
         }
     }
 }
@@ -192,6 +228,7 @@ struct PreBackward {
     const uint16_t *r, *k, *v, *w_pre, *a_pre, *v_gate, *v_first, *z, *norm, *bonus, *k_k, *k_a, *r_k;
     uint16_t *g_r, *g_k, *g_v, *g_w, *g_a, *g_gate, *g_first;
     uint16_t *p_kk, *p_ka, *p_rk;   // per-position terms of the gradients of k_k, k_a, r_k; or null
+    Sums sums;
 };
 
 template <int ORDER>
@@ -202,13 +239,15 @@ __global__ void __launch_bounds__(THREADS) pre_backward_kernel(PreBackward p, in
     const float k_k = at.active ? ld(p.k_k + c) : 0.f, k_a = at.active ? ld(p.k_a + c) : 0.f;
     const float r_k = at.active ? ld(p.r_k + c) : 0.f;
     const float eps = rnd(1e-12f);
+    LOAD_BIASES(bias);
     FOR_ROWS(bt, BT) {
         const int64_t j = bt * H * N + c, jh = bt * H + at.h;
+        const int lora = at.active ? p.sums.adapter(bt) : -1;
         float k = 0.f, a = 0.f, kk = 0.f, n = 1.f, n1 = 1.f, d_k2 = 0.f, d_b = 0.f, d_kk = 0.f, t = 0.f, f = 0.f, am1 = 0.f;
         if (at.active) {
             const float r = ld(p.r + j);
             k = ld(p.k + j);
-            a = sigmoid(ld(p.a_pre + j));
+            a = sigmoid(p.sums.add(1, ld(p.a_pre + j), bias[1], lora, c));
             am1 = rnd(a - 1.f);
             f = rnd(1.f + rnd(am1 * k_a));
             const float k2 = rnd(k * f);
@@ -237,13 +276,13 @@ __global__ void __launch_bounds__(THREADS) pre_backward_kernel(PreBackward p, in
         if (p.p_ka != nullptr) st(p.p_ka + j, d_f * am1);
         st(p.g_a + j, sigmoid_backward(rnd(rnd(d_b * kk) + rnd(d_f * k_a)), a));
         // w = -softplus(-w_pre) - 0.5
-        const float m = -ld(p.w_pre + j), d_s = -ld(p.d_w + j), e = expf(m);
+        const float m = -p.sums.add(0, ld(p.w_pre + j), bias[0], lora, c), d_s = -ld(p.d_w + j), e = expf(m);
         st(p.g_w + j, -rnd(m > 20.f ? d_s : d_s * e / (e + 1.f)));
         // v
         const float d_v2 = rnd(ld(p.d_y + j) * ld(p.bonus + jh));
         if (p.v_gate != nullptr) {
             const float g = rnd(d_v2 + ld(p.d_v + j)), v = ld(p.v + j);
-            const float s_v = sigmoid(ld(p.v_gate + j));
+            const float s_v = sigmoid(p.sums.add(2, ld(p.v_gate + j), bias[2], -1, c));
             const float d_diff = rnd(g * s_v);
             st(p.g_gate + j, sigmoid_backward(rnd(g * rnd(ld(p.v_first + j) - v)), s_v));
             st(p.g_first + j, d_diff);
@@ -288,6 +327,21 @@ struct Shape {
     }
 };
 
+Sums make_sums(const std::vector<at::Tensor>& bias, const std::vector<at::Tensor>& off, at::ArrayRef<double> scales,
+               at::IntArrayRef ends, const c10::optional<at::Tensor>& slot) {
+    Sums s{};
+    TORCH_CHECK(bias.size() <= 3 && ends.size() <= MAXJ && off.size() == 2 * ends.size() && scales.size() == ends.size(),
+                "expected up to 3 biases and up to ", MAXJ, " adapters with 2 offsets, a scale and an end each");
+    for (size_t k = 0; k < bias.size(); k++) s.bias[k] = cptr(bias[k]);
+    for (size_t j = 0; j < ends.size(); j++) {
+        for (int k = 0; k < 2; k++) s.off[j][k] = off[2 * j + k].defined() && off[2 * j + k].numel() ? cptr(off[2 * j + k]) : nullptr;
+        s.scale[j] = static_cast<float>(scales[j]);
+        s.end[j] = ends[j];
+    }
+    s.slot = !ends.empty() && slot.has_value() && slot->defined() ? slot->data_ptr<int32_t>() : nullptr;
+    return s;
+}
+
 at::Tensor per_head(const at::Tensor& x) { return at::empty({x.size(0), x.size(1), x.size(2) / N}, x.options()); }
 
 #define LAUNCH(kernel, order, s, ...)                                                                              \
@@ -308,7 +362,9 @@ using OptTensor = c10::optional<at::Tensor>;
 // (w, z, b, k2, v2 or an undefined tensor, norm)
 std::vector<at::Tensor> tmix_pre_forward_cuda(const at::Tensor& k, const OptTensor& v, const at::Tensor& w_pre,
                                               const at::Tensor& a_pre, const OptTensor& v_gate, const OptTensor& v_first,
-                                              const at::Tensor& k_k, const at::Tensor& k_a, int64_t order) {
+                                              const at::Tensor& k_k, const at::Tensor& k_a, int64_t order,
+                                              const std::vector<at::Tensor>& bias, const std::vector<at::Tensor>& off,
+                                              at::ArrayRef<double> scales, at::IntArrayRef ends, const OptTensor& slot) {
     const at::cuda::OptionalCUDAGuard device_guard(k.device());
     const Shape s(k);
     const bool gate = cptr(v_gate) != nullptr;
@@ -317,7 +373,8 @@ std::vector<at::Tensor> tmix_pre_forward_cuda(const at::Tensor& k, const OptTens
     o.push_back(gate ? at::empty_like(k) : at::empty({0}, k.options()));
     o.push_back(per_head(k));
     const PreForward p{cptr(k), cptr(v), cptr(w_pre), cptr(a_pre), cptr(v_gate), cptr(v_first), cptr(k_k), cptr(k_a),
-                       mptr(o[0]), mptr(o[1]), mptr(o[2]), mptr(o[3]), mptr(o[4]), mptr(o[5])};
+                       mptr(o[0]), mptr(o[1]), mptr(o[2]), mptr(o[3]), mptr(o[4]), mptr(o[5]),
+                       make_sums(bias, off, scales, ends, slot)};
     LAUNCH(pre_forward_kernel, order, s, p);
     return o;
 }
@@ -351,7 +408,9 @@ std::vector<at::Tensor> tmix_pre_backward_cuda(const std::vector<at::Tensor>& d,
                                                const OptTensor& v, const at::Tensor& w_pre, const at::Tensor& a_pre,
                                                const OptTensor& v_gate, const OptTensor& v_first, const at::Tensor& z,
                                                const at::Tensor& norm, const at::Tensor& bonus, const at::Tensor& k_k,
-                                               const at::Tensor& k_a, const at::Tensor& r_k, bool param_grad, int64_t order) {
+                                               const at::Tensor& k_a, const at::Tensor& r_k, bool param_grad, int64_t order,
+                                               const std::vector<at::Tensor>& bias, const std::vector<at::Tensor>& off,
+                                               at::ArrayRef<double> scales, at::IntArrayRef ends, const OptTensor& slot) {
     const at::cuda::OptionalCUDAGuard device_guard(k.device());
     const Shape s(k);
     const bool gate = cptr(v_gate) != nullptr;
@@ -365,7 +424,8 @@ std::vector<at::Tensor> tmix_pre_backward_cuda(const std::vector<at::Tensor>& d,
                         cptr(r), cptr(k), cptr(v), cptr(w_pre), cptr(a_pre), cptr(v_gate), cptr(v_first), cptr(z),
                         cptr(norm), cptr(bonus), cptr(k_k), cptr(k_a), cptr(r_k),
                         mptr(o[0]), mptr(o[1]), mptr(o[2]), mptr(o[3]), mptr(o[4]),
-                        gate ? mptr(o[5]) : nullptr, gate ? mptr(o[6]) : nullptr, extra[0], extra[1], extra[2]};
+                        gate ? mptr(o[5]) : nullptr, gate ? mptr(o[6]) : nullptr, extra[0], extra[1], extra[2],
+                        make_sums(bias, off, scales, ends, slot)};
     LAUNCH(pre_backward_kernel, order, s, p);
     return o;
 }

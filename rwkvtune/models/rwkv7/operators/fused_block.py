@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from ..image_context import ImageContext
+from ..packed import PackedPass
 from . import fused_tmix
 from .plain import is_plain
 
@@ -44,14 +45,15 @@ def _ops():
 class _Call:
     """What a block's node needs besides its autograd inputs: the weights p (order of ``Weight`` in block_op.cpp), the
     adapters' tensors (order of ``Lora`` there), their rows, and which weights train."""
-    __slots__ = ('p', 'train', 'lora', 'rows', 'slot', 'cuts', 'scales', 'eps', 'order')
+    __slots__ = ('p', 'train', 'lora', 'rows', 'slot', 'cuts', 'scales', 'eps', 'order', 'lists', 'sizes')
 
     def args(self):
-        return self.p, self.lora, self.rows, self.slot, self.cuts, self.scales, self.eps, self.order
+        return self.p, self.lora, self.rows, self.slot, self.cuts, self.scales, self.eps, self.order, self.lists, self.sizes
 
 
-def _collect(block, x, img):
-    """The block's ``_Call``, or None if a part of it is not what the node computes."""
+def _collect(block, x, img, rows):
+    """The block's ``_Call``, or None if a part of it is not what the node computes. rows: x holds packed rows
+    (``packed.PackedRows``)."""
     att, ffn, none = block.att, block.ffn, _empty.get(x.device)
     if none is None:
         none = _empty[x.device] = x.new_empty(0)
@@ -95,10 +97,22 @@ def _collect(block, x, img):
                     c.lora += stacks.low_rank(name, block.layer_id, x.dtype)
                 c.lora += [stacks(name, block.layer_id, x.dtype) for name in ('w0', 'a0')]
                 c.scales.append(float(stacks.lora.scale))
-            c.rows, c.slot, c.cuts = img.rows, img.slot, img.cuts
+            c.rows, c.slot, c.cuts = (img.rows, img.slot, img.cuts) if rows is None else (None, rows.slot, rows.cuts)
     if any(t is None for t in c.p):
         return None
     c.eps, c.order = [ln1.eps, ln_x.eps, ln2.eps], fused_tmix.reduction_order(x.device)
+    c.lists, c.sizes = ([], []) if rows is None else (rows.lists, rows.sizes)
+    return c
+
+
+def prepare(block, x, v_first, img=None, rows=None):
+    """What the node of ``block`` is called with for an input like x (after ``ln0``) and v_first, or None where this path does
+    not apply. rows: x holds packed rows (``packed.PackedRows``)."""
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 3) or torch.is_autocast_enabled():
+        return None
+    c = _collect(block, x, img, rows)
+    if c is None or c.order is None or not _ops().supported(x, None if block.layer_id == 0 else v_first, c.p, c.lora):
+        return None
     return c
 
 
@@ -135,14 +149,15 @@ class _Block(torch.autograd.Function):
 
 def fused_block(block, x, v_first, img=None):
     """(output, v_first) of ``block`` for its input x after ``ln0`` and v_first (ignored in layer 0), or None where this path
-    does not apply."""
-    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 3) or torch.is_autocast_enabled():
-        return None
-    c = _collect(block, x, img)
+    does not apply. img: an ``ImageContext``, or the ``PackedPass`` that x's rows belong to."""
+    if type(img) is PackedPass:
+        c = img.calls[block.layer_id]
+    else:
+        c = prepare(block, x, v_first, img)
+        if c is None:
+            return None
     if block.layer_id == 0:
         v_first = None
-    if c is None or c.order is None or not _ops().supported(x, v_first, c.p, c.lora):
-        return None
     if torch.is_grad_enabled():
         c.train = [i for i, t in enumerate(c.p) if t.requires_grad]
         given = [t for t in c.lora if t.numel()]

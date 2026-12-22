@@ -1,12 +1,12 @@
 // Small bf16 kernels for the fused RWKV-7 block (block_op.cpp): work on selected rows of [B * T, C] tensors (positions with
-// a low-rank adapter) and the sums around the low-rank gates. `rows` lists the selected rows (int64, no row twice);
+// a low-rank adapter). `rows` lists the selected rows (int64, no row twice);
 // `slot[row]` is a row's place in that list, -1 for the others (int32).
 //
-//   shift_rows   out[k][i] = x + (x[t - 1] - x) * p_k  at row i of the list: the token shift, for those rows only
+//   shift_rows   out[k][i] = x + (x[t - 1] - x) * p_k  at row i of the list (without one: at row i): the token shift, for
+//                those rows only; prev: per row of x the row one step earlier, -1 for none (without it: T steps a sequence)
 //   take_rows    out[k][i] = x_k[rows[i]], or relu(x_k[rows[i]]) ** 2
 //   add_rows     y_k[rows[i]] += d[k][i]
 //   add_tap      y += tap, with d[slot] added to tap first at the selected rows
-//   gate_sums    y_k = y_k + bias_k, then + offset_k[j] * scale_j at the rows of adapter j
 //
 // Every op rounds to bf16 (nearest even) after each +, - and *, as PyTorch's eager code does. No fast-math.
 
@@ -51,7 +51,7 @@ __device__ __forceinline__ Pack<V> ld(const uint16_t* p) { return *reinterpret_c
 template <int V>
 __device__ __forceinline__ void st(uint16_t* p, const Pack<V>& v) { *reinterpret_cast<Pack<V>*>(p) = v; }
 
-constexpr int MAXK = 3, MAXJ = 4;   // tensors per call, adapters
+constexpr int MAXK = 3;   // tensors per call
 struct Srcs { const uint16_t* p[MAXK]; };
 struct Dsts { uint16_t* p[MAXK]; };
 
@@ -70,15 +70,16 @@ struct Place {
 
 template <int V>
 __global__ void __launch_bounds__(THREADS) shift_rows_kernel(
-    const uint16_t* __restrict__ x, const int64_t* __restrict__ rows, Srcs p, uint16_t* __restrict__ out, int K, int64_t n,
-    int64_t T, int64_t C) {
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ rows, const int32_t* __restrict__ prev, Srcs p,
+    uint16_t* __restrict__ out, int K, int64_t n, int64_t T, int64_t C) {
     const Place<V> at(n, C);
     if (!at.active) return;
-    const int64_t row = rows[at.row], idx = row * C + at.c;
+    const int64_t row = rows != nullptr ? rows[at.row] : at.row, idx = row * C + at.c;
+    const int64_t before = prev != nullptr ? prev[row] : row % T != 0 ? row - 1 : -1;
     const Pack<V> xn = ld<V>(x + idx);
     Pack<V> xp;
-    if (row % T != 0) {
-        xp = ld<V>(x + idx - C);
+    if (before >= 0) {
+        xp = ld<V>(x + before * C + at.c);
     } else {
 #pragma unroll
         for (int j = 0; j < V; j++) xp.h[j] = 0;
@@ -151,38 +152,6 @@ __global__ void __launch_bounds__(THREADS) add_tap_kernel(
     st<V>(y + idx, v);
 }
 
-struct Offsets {
-    const uint16_t* p[MAXJ][MAXK];   // adapter j's vector for output k, or null
-    float scale[MAXJ];
-    int64_t end[MAXJ];               // entry s of the row list belongs to the first adapter with s < end
-};
-
-template <int V>
-__global__ void __launch_bounds__(THREADS) gate_sums_kernel(
-    Dsts y, Srcs bias, Offsets off, const int32_t* __restrict__ slot, int K, int64_t BT, int64_t C) {
-    const Place<V> at(BT, C);
-    if (!at.active) return;
-    const int64_t idx = at.row * C + at.c;
-    const int32_t s = slot != nullptr ? slot[at.row] : -1;
-    int j = 0;
-    if (s >= 0)
-        while (s >= off.end[j]) j++;
-    for (int k = 0; k < K; k++) {
-        Pack<V> v = ld<V>(y.p[k] + idx);
-        const Pack<V> b = ld<V>(bias.p[k] + at.c);
-        const uint16_t* more = s >= 0 ? off.p[j][k] : nullptr;
-        Pack<V> o;
-        if (more != nullptr) o = ld<V>(more + at.c);
-#pragma unroll
-        for (int i = 0; i < V; i++) {
-            float f = rnd(bf2f(b.h[i]) + bf2f(v.h[i]));
-            if (more != nullptr) f = f + rnd(bf2f(o.h[i]) * off.scale[j]);
-            v.h[i] = static_cast<uint16_t>(f2bf(f));
-        }
-        st<V>(y.p[k] + idx, v);
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // host side
 // ---------------------------------------------------------------------------------------------------------------
@@ -226,13 +195,16 @@ bool wide(int64_t C, std::initializer_list<const void*> one, const std::vector<a
 
 } // namespace
 
-at::Tensor block_shift_rows(const at::Tensor& x, const at::Tensor& rows, const std::vector<at::Tensor>& p) {
+// n: how many rows; rows, prev: see above, undefined for none
+at::Tensor block_shift_rows(const at::Tensor& x, const at::Tensor& rows, int64_t n, const at::Tensor& prev,
+                            const std::vector<at::Tensor>& p) {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
-    const int64_t n = rows.numel(), T = x.size(1), C = x.size(2);
+    const int64_t T = x.size(1), C = x.size(2);
     const int K = static_cast<int>(p.size());
     at::Tensor out = at::empty({K, n, C}, x.options());
     const bool w = wide(C, {x.data_ptr(), out.data_ptr()}, p);
-    LAUNCH(shift_rows_kernel, w, n, C, cptr(x), rows.data_ptr<int64_t>(), srcs(p), mptr(out), K, n, T, C);
+    LAUNCH(shift_rows_kernel, w, n, C, cptr(x), rows.defined() ? rows.data_ptr<int64_t>() : nullptr,
+           prev.defined() ? prev.data_ptr<int32_t>() : nullptr, srcs(p), mptr(out), K, n, T, C);
     return out;
 }
 
@@ -259,29 +231,4 @@ void block_add_tap(const at::Tensor& y, const at::Tensor& tap, const at::Tensor&
     const int64_t C = y.size(-1), BT = y.numel() / C;
     const bool w = wide(C, {y.data_ptr(), tap.data_ptr(), d.data_ptr()}, {});
     LAUNCH(add_tap_kernel, w, BT, C, mptr(y), cptr(tap), slot.data_ptr<int32_t>(), cptr(d), BT, C);
-}
-
-// off: per adapter one tensor (undefined or empty: none) for each y; ends: the row list's end of each adapter.
-void block_gate_sums(const std::vector<at::Tensor>& y, const std::vector<at::Tensor>& bias, const std::vector<at::Tensor>& off,
-                     at::ArrayRef<double> scales, at::IntArrayRef ends, const at::Tensor& slot) {
-    const at::cuda::OptionalCUDAGuard device_guard(y[0].device());
-    const int64_t C = y[0].size(-1), BT = y[0].numel() / C;
-    const int K = static_cast<int>(y.size()), J = static_cast<int>(ends.size());
-    TORCH_CHECK(K <= MAXK && J <= MAXJ && static_cast<int>(off.size()) == J * K, "at most ", MAXJ, " adapters");
-    std::vector<at::Tensor> all(y);
-    all.insert(all.end(), bias.begin(), bias.end());
-    Offsets o{};
-    for (int j = 0; j < J; j++) {
-        o.scale[j] = static_cast<float>(scales[j]);
-        o.end[j] = ends[j];
-        for (int k = 0; k < K; k++) {
-            const at::Tensor& t = off[j * K + k];
-            if (!t.defined() || t.numel() == 0) continue;
-            o.p[j][k] = cptr(t);
-            all.push_back(t);
-        }
-    }
-    const bool w = wide(C, {}, all);
-    const int32_t* s = J > 0 && slot.defined() ? slot.data_ptr<int32_t>() : nullptr;
-    LAUNCH(gate_sums_kernel, w, BT, C, dsts(y), srcs(bias), o, s, K, BT, C);
 }

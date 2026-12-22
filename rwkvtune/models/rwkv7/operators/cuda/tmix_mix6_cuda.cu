@@ -21,6 +21,8 @@
 //   bf16 products of the eager code and accumulate in fp32; only the summation order differs from eager.
 // - V channels per thread with 2V-byte loads (forward V <= 8, backward V <= 4; 1 for odd C), for AMD (HIP) too.
 // - The same forward with one branch, and a backward of its own, serve the channel mix's token shift (cmix_shift_*).
+// - The rows may come in any order (`prev`, `next`: int32, the row one step earlier or later in the same sequence, -1 for
+//   none), for batches of sequences of different lengths without padding. Without these lists: B sequences of T rows.
 // - No bf16 vector intrinsics: on ROCm 7 (W7900D, 2026-12-17) the official intrinsics code did not round each op
 //   (its cmix token shift differed from eager in 21% of elements). Compiled without fast-math, so fp32 denormals
 //   are kept as in PyTorch's own kernels.
@@ -75,19 +77,20 @@ using Ptr6 = Ptrs<6>;
 // ---------------------------------------------------------------------------------------------------------------
 template <int V, int K>
 __global__ void __launch_bounds__(THREADS) mix_forward_kernel(
-    const uint16_t* __restrict__ x, Ptrs<K> p, MutPtrs<K> o, int64_t n_groups, int64_t T, int64_t C) {
+    const uint16_t* __restrict__ x, Ptrs<K> p, MutPtrs<K> o, const int32_t* __restrict__ prev, int64_t n_groups, int64_t T,
+    int64_t C) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_groups) return;
     const int64_t groups_per_row = C / V;
     const int64_t bt = i / groups_per_row;
     const int64_t c = (i - bt * groups_per_row) * V;
     const int64_t idx = bt * C + c;
-    const bool has_prev = (bt % T) != 0;
+    const int64_t before = prev != nullptr ? prev[bt] : (bt % T) != 0 ? bt - 1 : -1;
 
     const Pack<V> xn = ld<V>(x + idx);
     Pack<V> xp;
-    if (has_prev) {
-        xp = ld<V>(x + idx - C);
+    if (before >= 0) {
+        xp = ld<V>(x + before * C + c);
     } else {
 #pragma unroll
         for (int j = 0; j < V; j++) xp.h[j] = 0;
@@ -134,7 +137,7 @@ __device__ __forceinline__ void grad_xx(const Pack<V> (&g)[6], const Pack<V> (&p
 template <int V, bool PARAM>
 __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
     Ptr6 g, const uint16_t* __restrict__ x, Ptr6 p, uint16_t* __restrict__ gx, float* __restrict__ gp,
-    int64_t BT, int64_t T, int64_t C, int64_t tile) {
+    const int32_t* __restrict__ prev, const int32_t* __restrict__ next, int64_t BT, int64_t T, int64_t C, int64_t tile) {
     const int64_t c = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
     if (c >= C) return;
     const int64_t bt0 = static_cast<int64_t>(blockIdx.y) * tile;
@@ -160,16 +163,16 @@ __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
 
     for (int64_t bt = bt0; bt < bt1; bt++) {
         const int64_t idx = bt * C + c;
-        const int64_t t = bt % T;
+        const int64_t after = next != nullptr ? next[bt] : (bt + 1) % T != 0 ? bt + 1 : -1;
         if (!have_cur) {
             load6<V>(g, idx, gc);
             grad_xx<V>(gc, pp, dxx_cur);
         }
-        const bool has_next = (t + 1 < T);
+        const bool has_next = after >= 0, carry = after == bt + 1;
         Pack<V> gn[6];
         float dxx_next[V];
         if (has_next) {
-            load6<V>(g, idx + C, gn);
+            load6<V>(g, after * C + c, gn);
             grad_xx<V>(gn, pp, dxx_next);
         } else {
 #pragma unroll
@@ -188,29 +191,30 @@ __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
         st<V>(gx + idx, out);
 
         if (PARAM) {
+            const int64_t before = prev != nullptr ? prev[bt] : (bt % T) != 0 ? bt - 1 : -1;
             const Pack<V> xn = ld<V>(x + idx);
             Pack<V> xp;
-            const bool load_prev = (t > 0) && !have_prev_x;
-            if (load_prev) xp = ld<V>(x + idx - C);
+            const bool load_prev = before >= 0 && !have_prev_x;
+            if (load_prev) xp = ld<V>(x + before * C + c);
 #pragma unroll
             for (int j = 0; j < V; j++) {
                 const float xnf = bf2f(xn.h[j]);
-                const float xpf = (t == 0) ? 0.f : (load_prev ? bf2f(xp.h[j]) : x_prev[j]);
+                const float xpf = before < 0 ? 0.f : (load_prev ? bf2f(xp.h[j]) : x_prev[j]);
                 const float xx = rnd(xpf - xnf);
 #pragma unroll
                 for (int k = 0; k < (PARAM ? 6 : 1); k++) acc[k][j] += rnd(bf2f(gc[k].h[j]) * xx);
                 x_prev[j] = xnf;
             }
-            have_prev_x = has_next;
+            have_prev_x = carry;
         }
 
-        if (has_next) {
+        if (carry) {
 #pragma unroll
             for (int k = 0; k < 6; k++) gc[k] = gn[k];
 #pragma unroll
             for (int j = 0; j < V; j++) dxx_cur[j] = dxx_next[j];
         }
-        have_cur = has_next;
+        have_cur = carry;
     }
 
     if (PARAM) {
@@ -228,18 +232,20 @@ __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
 template <int V>
 __global__ void __launch_bounds__(THREADS) shift_backward_kernel(
     const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, const uint16_t* __restrict__ p,
-    uint16_t* __restrict__ gx, uint16_t* __restrict__ px, int64_t n_groups, int64_t T, int64_t C) {
+    uint16_t* __restrict__ gx, uint16_t* __restrict__ px, const int32_t* __restrict__ prev, const int32_t* __restrict__ next,
+    int64_t n_groups, int64_t T, int64_t C) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_groups) return;
     const int64_t groups_per_row = C / V;
-    const int64_t bt = i / groups_per_row, t = bt % T;
+    const int64_t bt = i / groups_per_row;
     const int64_t c = (i - bt * groups_per_row) * V;
     const int64_t idx = bt * C + c;
+    const int64_t after = next != nullptr ? next[bt] : (bt + 1) % T != 0 ? bt + 1 : -1;
 
     const Pack<V> pv = ld<V>(p + c), gc = ld<V>(g + idx);
     Pack<V> gn, out;
-    const bool has_next = t + 1 < T;
-    if (has_next) gn = ld<V>(g + idx + C);
+    const bool has_next = after >= 0;
+    if (has_next) gn = ld<V>(g + after * C + c);
 #pragma unroll
     for (int j = 0; j < V; j++) {
         const float pf = bf2f(pv.h[j]), gf = bf2f(gc.h[j]);
@@ -248,12 +254,13 @@ __global__ void __launch_bounds__(THREADS) shift_backward_kernel(
     }
     st<V>(gx + idx, out);
     if (px != nullptr) {
+        const int64_t before = prev != nullptr ? prev[bt] : (bt % T) != 0 ? bt - 1 : -1;
         const Pack<V> xn = ld<V>(x + idx);
         Pack<V> xp;
-        if (t > 0) xp = ld<V>(x + idx - C);
+        if (before >= 0) xp = ld<V>(x + before * C + c);
 #pragma unroll
         for (int j = 0; j < V; j++) {
-            const float xx = rnd((t > 0 ? bf2f(xp.h[j]) : 0.f) - bf2f(xn.h[j]));
+            const float xx = rnd((before >= 0 ? bf2f(xp.h[j]) : 0.f) - bf2f(xn.h[j]));
             out.h[j] = static_cast<uint16_t>(f2bf(bf2f(gc.h[j]) * xx));
         }
         st<V>(px + idx, out);
@@ -265,6 +272,7 @@ __global__ void __launch_bounds__(THREADS) shift_backward_kernel(
 // ---------------------------------------------------------------------------------------------------------------
 const uint16_t* cptr(const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.data_ptr()); }
 uint16_t* mptr(const at::Tensor& t) { return reinterpret_cast<uint16_t*>(t.data_ptr()); }
+const int32_t* list(const c10::optional<at::Tensor>& t) { return t.has_value() && t->defined() ? t->data_ptr<int32_t>() : nullptr; }
 
 bool aligned(const std::vector<const void*>& ptrs, int bytes) {
     for (const void* q : ptrs)
@@ -284,28 +292,28 @@ int pick_vec(int64_t C, const std::vector<const void*>& ptrs, int64_t vmax) {
 int64_t ceil_div(int64_t n, int64_t d) { return (n + d - 1) / d; }
 
 template <int V, int K>
-void launch_forward(const at::Tensor& x, const Ptrs<K>& p, const MutPtrs<K>& o, int64_t BT, int64_t T, int64_t C,
-                    cudaStream_t stream) {
+void launch_forward(const at::Tensor& x, const Ptrs<K>& p, const MutPtrs<K>& o, const int32_t* prev, int64_t BT, int64_t T,
+                    int64_t C, cudaStream_t stream) {
     const int64_t n_groups = BT * (C / V);
     mix_forward_kernel<V, K><<<static_cast<unsigned int>(ceil_div(n_groups, THREADS)), THREADS, 0, stream>>>(
-        cptr(x), p, o, n_groups, T, C);
+        cptr(x), p, o, prev, n_groups, T, C);
 }
 
 template <int V>
-void launch_backward(const Ptr6& g, const uint16_t* x, const Ptr6& p, uint16_t* gx, float* gp, int64_t BT,
-                     int64_t T, int64_t C, int64_t tile, cudaStream_t stream) {
+void launch_backward(const Ptr6& g, const uint16_t* x, const Ptr6& p, uint16_t* gx, float* gp, const int32_t* prev,
+                     const int32_t* next, int64_t BT, int64_t T, int64_t C, int64_t tile, cudaStream_t stream) {
     const int64_t groups = C / V;
     const int threads = static_cast<int>(groups < THREADS ? ceil_div(groups, 32) * 32 : THREADS);
     const dim3 grid(static_cast<unsigned int>(ceil_div(groups, threads)),
                     static_cast<unsigned int>(ceil_div(BT, tile)));
     if (gp != nullptr)
-        mix6_backward_kernel<V, true><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, BT, T, C, tile);
+        mix6_backward_kernel<V, true><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, prev, next, BT, T, C, tile);
     else
-        mix6_backward_kernel<V, false><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, BT, T, C, tile);
+        mix6_backward_kernel<V, false><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, prev, next, BT, T, C, tile);
 }
 
 template <int K>
-std::vector<at::Tensor> mix_forward(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec) {
+std::vector<at::Tensor> mix_forward(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec, const int32_t* prev) {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
     const int64_t T = x.size(1), C = x.size(2), BT = x.size(0) * T;
     std::vector<at::Tensor> out;
@@ -322,10 +330,10 @@ std::vector<at::Tensor> mix_forward(const at::Tensor& x, const std::vector<at::T
     if (BT == 0 || C == 0) return out;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     switch (pick_vec(C, ptrs, vec > 0 ? vec : 8)) {
-        case 8: launch_forward<8, K>(x, pp, oo, BT, T, C, stream); break;
-        case 4: launch_forward<4, K>(x, pp, oo, BT, T, C, stream); break;
-        case 2: launch_forward<2, K>(x, pp, oo, BT, T, C, stream); break;
-        default: launch_forward<1, K>(x, pp, oo, BT, T, C, stream); break;
+        case 8: launch_forward<8, K>(x, pp, oo, prev, BT, T, C, stream); break;
+        case 4: launch_forward<4, K>(x, pp, oo, prev, BT, T, C, stream); break;
+        case 2: launch_forward<2, K>(x, pp, oo, prev, BT, T, C, stream); break;
+        default: launch_forward<1, K>(x, pp, oo, prev, BT, T, C, stream); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -333,25 +341,27 @@ std::vector<at::Tensor> mix_forward(const at::Tensor& x, const std::vector<at::T
 
 template <int V>
 void launch_shift_backward(const at::Tensor& g, const uint16_t* x, const at::Tensor& p, uint16_t* gx, uint16_t* px,
-                           cudaStream_t stream) {
+                           const int32_t* prev, const int32_t* next, cudaStream_t stream) {
     const int64_t C = g.size(2), n_groups = g.size(0) * g.size(1) * (C / V);
     shift_backward_kernel<V><<<static_cast<unsigned int>(ceil_div(n_groups, THREADS)), THREADS, 0, stream>>>(
-        cptr(g), x, cptr(p), gx, px, n_groups, g.size(1), C);
+        cptr(g), x, cptr(p), gx, px, prev, next, n_groups, g.size(1), C);
 }
 
 } // namespace
 
-std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec) {
-    return mix_forward<6>(x, p, vec);
+std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec,
+                                               const c10::optional<at::Tensor>& prev) {
+    return mix_forward<6>(x, p, vec, list(prev));
 }
 
-at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec) {
-    return mix_forward<1>(x, {p}, vec)[0];
+at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec, const c10::optional<at::Tensor>& prev) {
+    return mix_forward<1>(x, {p}, vec, list(prev))[0];
 }
 
 // (gradient of x) or, with x given, (gradient of x, per-position terms of p's gradient)
 std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10::optional<at::Tensor>& x,
-                                                 const at::Tensor& p, int64_t vec) {
+                                                 const at::Tensor& p, int64_t vec, const c10::optional<at::Tensor>& prev,
+                                                 const c10::optional<at::Tensor>& next) {
     const at::cuda::OptionalCUDAGuard device_guard(g.device());
     const bool param = x.has_value() && x->defined();
     std::vector<at::Tensor> out{at::empty_like(g)};
@@ -366,10 +376,10 @@ std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10:
     uint16_t* pxp = param ? mptr(out[1]) : nullptr;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     switch (pick_vec(g.size(2), ptrs, vec > 0 ? vec : 8)) {
-        case 8: launch_shift_backward<8>(g, xp, p, mptr(out[0]), pxp, stream); break;
-        case 4: launch_shift_backward<4>(g, xp, p, mptr(out[0]), pxp, stream); break;
-        case 2: launch_shift_backward<2>(g, xp, p, mptr(out[0]), pxp, stream); break;
-        default: launch_shift_backward<1>(g, xp, p, mptr(out[0]), pxp, stream); break;
+        case 8: launch_shift_backward<8>(g, xp, p, mptr(out[0]), pxp, list(prev), list(next), stream); break;
+        case 4: launch_shift_backward<4>(g, xp, p, mptr(out[0]), pxp, list(prev), list(next), stream); break;
+        case 2: launch_shift_backward<2>(g, xp, p, mptr(out[0]), pxp, list(prev), list(next), stream); break;
+        default: launch_shift_backward<1>(g, xp, p, mptr(out[0]), pxp, list(prev), list(next), stream); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -377,7 +387,8 @@ std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10:
 
 std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g, const c10::optional<at::Tensor>& x,
                                                 const std::vector<at::Tensor>& p, bool param_grad, int64_t vec,
-                                                int64_t tile) {
+                                                int64_t tile, const c10::optional<at::Tensor>& prev,
+                                                const c10::optional<at::Tensor>& next) {
     const at::Tensor& g0 = g[0];
     const at::cuda::OptionalCUDAGuard device_guard(g0.device());
     const int64_t T = g0.size(1), C = g0.size(2), BT = g0.size(0) * T;
@@ -405,9 +416,9 @@ std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g
     // parameter gradients). Measured on W7900D: V=4 (2 with parameter gradients) is as fast as any other choice.
     const int64_t vmax = vec > 0 ? (vec < 4 ? vec : 4) : (param_grad ? 2 : 4);
     switch (pick_vec(C, ptrs, vmax)) {
-        case 4: launch_backward<4>(gg, xp, pp, mptr(gx), gpp, BT, T, C, tile, stream); break;
-        case 2: launch_backward<2>(gg, xp, pp, mptr(gx), gpp, BT, T, C, tile, stream); break;
-        default: launch_backward<1>(gg, xp, pp, mptr(gx), gpp, BT, T, C, tile, stream); break;
+        case 4: launch_backward<4>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
+        case 2: launch_backward<2>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
+        default: launch_backward<1>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return param_grad ? std::vector<at::Tensor>{gx, gp} : std::vector<at::Tensor>{gx};

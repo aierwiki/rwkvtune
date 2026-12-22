@@ -85,6 +85,38 @@ def test_kernel_matches_eager(B, T, C):
 
 
 @gpu
+@pytest.mark.parametrize("C", [256, 30])
+def test_rows_in_any_order(C):
+    """Sequences of different lengths as rows in any order (lists of the previous and the next row) against the same
+    sequences padded: both token shifts, their input gradients, and the mixing vectors' gradients."""
+    lengths, T = [19, 1, 40, 33], 40
+    x, params, grads = random_mix(len(lengths), T, C)
+    real = torch.arange(T)[None] < torch.tensor(lengths)[:, None]
+    for g in grads:
+        g[~real] = 0
+    flat = real.view(-1).nonzero()[:, 0]
+    flat = flat[torch.randperm(len(flat), generator=torch.Generator().manual_seed(2))]
+    place = torch.full((real.numel() + 1,), -1, dtype=torch.int32)
+    place[flat] = torch.arange(len(flat), dtype=torch.int32)
+    prev = torch.where(flat % T == 0, -1, place[flat - 1]).int().cuda()
+    after = torch.where((flat + 1) % T == 0, -1, place[flat + 1]).int().cuda()
+    pick = lambda t: t.flatten(0, 1)[flat.cuda()][None].contiguous()
+    close = lambda a, b: torch.testing.assert_close(a.float(), b.float(), rtol=2e-2, atol=2e-2)
+    ops = wkv_loader.load_cuda_operator_tmix_mix6()
+    xp, gp = pick(x), [pick(g) for g in grads]
+    for a, b in zip(ops.forward(x, *params, 0), ops.forward(xp, *params, 0, prev)):
+        assert torch.equal(pick(a), b)
+    a, b = ops.backward(*grads, None, *params, False, 0, 16), ops.backward(*gp, None, *params, False, 0, 16, None, after)
+    assert torch.equal(pick(a[0]), b[0])
+    a, b = ops.backward(*grads, x, *params, True, 0, 16), ops.backward(*gp, xp, *params, True, 0, 16, prev, after)
+    assert torch.equal(pick(a[0]), b[0])
+    close(a[1], b[1])
+    assert torch.equal(pick(ops.shift_forward(x, params[0], 0)), ops.shift_forward(xp, params[0], 0, prev))
+    a, b = ops.shift_backward(grads[0], x, params[0], 0), ops.shift_backward(gp[0], xp, params[0], 0, prev, after)
+    assert torch.equal(pick(a[0]), b[0]) and torch.equal(pick(a[1]), b[1])
+
+
+@gpu
 def test_parameter_gradients_close_to_eager():
     from rwkvtune.models.rwkv7.operators.fused_mix import tmix_mix6
     x, params, grads = random_mix(2, 48, 128, seed=3)

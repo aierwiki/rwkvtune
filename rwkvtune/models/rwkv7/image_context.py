@@ -187,6 +187,7 @@ class ImageContext:
         self.lora, self.lora2 = lora, lora2
         # the adapters in use: (its stacks, its positions as (batch rows, positions), as rows of [B * T, C])
         self.adapters, self.runs = [], []                 # runs: the ``stretches`` of each one's rows
+        self.host_rows = []                               # each one's rows as host data (numpy: no device computes with it)
         self.mask, _ = self._add(mask, lora, put)         # [B, T, 1]; None if it sets no position
         self.mask2, self.at = self._add(mask2, lora2, put)
         self.rows, self.cuts = None, [0]                  # all their rows, adapter by adapter, and where each one starts
@@ -203,7 +204,9 @@ class ImageContext:
         if at is None or not at.shape[0]:
             return None, None
         rows = at[:, 0] * mask.shape[1] + at[:, 1]
-        self.runs.append(stretches(rows))
+        host = rows.cpu()
+        self.host_rows.append(host.numpy())
+        self.runs.append(stretches(host))
         *at, rows = put(torch.stack([at[:, 0], at[:, 1], rows]))
         at = tuple(at)
         self.adapters.append((_Layers(lora), at, rows))

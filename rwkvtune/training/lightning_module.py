@@ -168,9 +168,9 @@ class RWKV7LightningModule(pl.LightningModule):
 
         self.resume_checkpoint_path = None  # Prevent repeated loading
 
-    def forward(self, idx):
-        """Forward pass"""
-        return self.model(idx)
+    def forward(self, idx, lengths=None):
+        """Forward pass. lengths: tokens of every row of a batch padded on the right (``models/rwkv7/packed.py``)."""
+        return self.model(idx) if lengths is None else self.model(idx, lengths=lengths)
 
     def training_step(self, batch, batch_idx):
         """Training step - following official RWKV-LM implementation"""
@@ -207,7 +207,7 @@ class RWKV7LightningModule(pl.LightningModule):
 
     def _forward_batch(self, batch) -> torch.Tensor:
         """Batch -> logits. 多模态子类覆写此钩子注入 pixel_values/grid_thw。"""
-        return self(batch["input_ids"])
+        return self(batch["input_ids"], batch.get("lengths"))
 
     def _pre_step_checks(self):
         """Device-side (flag, error message) pairs checked together with the gradients before each optimizer
