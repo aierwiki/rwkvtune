@@ -421,6 +421,7 @@ config = SFTConfig(
 | `save_every_n_batches` | int | 0 | Save interval by batch (0 = disabled) |
 | `save_total_limit` | int | 2 | Max checkpoints to keep |
 | `background_save` | bool | False | Write checkpoints in a thread (also pretraining): training waits for the copies to host memory only, which needs room for one checkpoint. Older checkpoints go once the new one is whole. DeepSpeed writes its own files and is not affected |
+| `robust_loss` | str | None | `huber:0.05` or `gce:0.5`: bound the loss of target tokens the model finds nearly impossible (wrong or ambiguous labels), also pretraining and `--robust-loss` of the vision reader. None = cross-entropy |
 | `lr_init` | float | 3e-4 | Initial learning rate |
 | `lr_final` | float | 1e-5 | Final learning rate |
 | `warmup_steps` | int | 50 | Warmup steps |

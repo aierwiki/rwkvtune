@@ -92,6 +92,10 @@ Several questions per image (2026-12-22): a row of kind 'multi' (``turns`` = mor
 image) is asked in a new random order at every draw (``data.SampleFormat``). Reading an image costs a thousand
 tokens and a short answer trains a few, so such rows train several answers per reading. --turn-power Q weighs the
 answers of every multi-turn row one by one (``model.answer_loss``); without it they share one answer's weight.
+
+Loss: --robust-loss huber:K or gce:Q bounds the loss of the tokens the model finds nearly impossible, for the late part of
+a training on data with noisy labels (``utils/robust_loss.py``). The logged loss is then this one, not cross-entropy.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
@@ -109,6 +113,7 @@ import torch
 
 from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
+from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
 from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
@@ -204,7 +209,8 @@ def accumulate(model, feed, args, samples=None, back=None):
             loss, info = model.loss(batch, use_state=not args.no_state,
                                     grad_ckpt='auto' if args.grad_ckpt else False,
                                     prepared=prepared, len_power=args.len_power, grids=grids,
-                                    turn_power=getattr(args, 'turn_power', None))
+                                    turn_power=getattr(args, 'turn_power', None),
+                                    robust_loss=getattr(args, 'robust_loss', None))
         part = loss.detach().float() * w
         if back is None:
             (loss * w).backward()
@@ -380,6 +386,9 @@ def parse_args(argv=None):
                     'over question + first look (1, the default of a new run) or on the question pass (0)')
     ap.add_argument('--turn-power', type=float, default=None, metavar='Q', help='weigh the T answers of a multi-turn row '
                     'one by one: their sum / T ** Q (default: all their tokens as one answer)')
+    ap.add_argument('--robust-loss', default=None, metavar='huber:K|gce:Q', help='bound the loss of target tokens the model '
+                    'finds nearly impossible (wrong labels, questions out of reach): huber:0.05 is linear below a probability '
+                    'of 0.05 (default: cross-entropy; rwkvtune.utils.robust_loss)')
     ap.add_argument('--prefix', type=int, default=0, help='learned prefix vectors of image samples (grows on resume)')
     ap.add_argument('--prefix-lr-mult', type=float, default=1.0)
     ap.add_argument('--boundary', action='store_true',
@@ -447,6 +456,10 @@ def parse_args(argv=None):
         parse_think_open(args.think_open)
     except (ValueError, re.error) as e:
         ap.error(f'--think-open: {e}')
+    try:
+        parse_robust_loss(args.robust_loss)
+    except ValueError as e:
+        ap.error(f'--robust-loss: {e}')
     return args
 
 

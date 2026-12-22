@@ -80,6 +80,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
+from rwkvtune.utils.robust_loss import robust
 from rwkvtune.utils.transfer import upload
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from rwkvtune.models.rwkv7.packed import packing
@@ -216,22 +217,25 @@ def turn_spans(mask):
     return list(zip(edges[::2], edges[1::2]))
 
 
-def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power, turn_power=None):
+def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power, turn_power=None, robust_loss=None):
     """The training loss from the last block's output h [B, T, C] (``VisionReaderRWKV.loss``; with pipeline parallel
     the last stage's): per sample the answer tokens' summed CE / n_tokens**len_power, mean over the batch.
     tgt: per sample (target start, length); idx [B, T] token ids; tmasks: per sample None or the multi-turn mask.
     turn_power: weigh the answers of a multi-turn sample one by one, sum over its T answers of CE / n_tokens**len_power,
     / T**turn_power (0: every answer counts as a sample of its own, 1: their mean). None: all its answer tokens as
     one answer, i.e. eight short answers weigh about 1.7 times one.
+    robust_loss: "huber:K" or "gce:Q", every token's CE with a bounded tail (``utils.robust_loss``); None: CE.
     Returns (loss, answer tokens)."""
+    def token_ce(logits, i, s, n):
+        return robust(F.cross_entropy(logits, idx[i, s:s + n], reduction='none'), robust_loss)
     losses, ntok = [], 0
     for i, (s, n) in enumerate(tgt):
         logits = logits_fn(h[i, s - 1:s - 1 + n]).float()
         if tmasks[i] is None:
-            ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
+            ce = token_ce(logits, i, s, n).sum() if robust_loss else F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
         else:   # multi-turn: only the assistant tokens count
             m = upload(torch.tensor(tmasks[i], dtype=logits.dtype), logits.device)
-            ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='none') * m
+            ce = token_ce(logits, i, s, n) * m
             if turn_power is not None:
                 spans = turn_spans(tmasks[i])
                 losses.append(sum(ce[a:b].sum() / (b - a) ** len_power for a, b in spans) / len(spans) ** turn_power)
@@ -734,12 +738,13 @@ class VisionReaderRWKV(nn.Module):
             items.append(it)
         return items
 
-    def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None):
+    def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
+             robust_loss=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
         message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
-        Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power: see ``answer_loss``); mean over the
-        batch."""
+        Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``);
+        mean over the batch."""
         imgs = [b for b in batch if sample_images(b)]
         embeds, state = [], None
         if imgs:
@@ -755,7 +760,7 @@ class VisionReaderRWKV(nn.Module):
             kept = sum(lengths) if packing(self.rwkv) else x.shape[0] * x.shape[1]   # positions a block keeps
             layers = blocks_to_recompute(kept, self.grad_ckpt_tokens, self.rwkv.config.n_layer)
         h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16, grad_ckpt_layers=layers, lengths=lengths)
-        loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power)
+        loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power, robust_loss)
         return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
 
     # ---------------------------------------------------------------- generation

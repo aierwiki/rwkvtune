@@ -18,7 +18,6 @@ Both modes force torch_checkpoint to save memory on layer activations.
 import os
 import math
 import torch
-import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 import lightning as pl
 from lightning.pytorch.strategies import DeepSpeedStrategy
@@ -36,6 +35,7 @@ except ImportError:
 from rwkvtune.models.rwkv7.model_infctx import RWKV7Infctx
 from rwkvtune.models.rwkv7.infctx_module import BlockStateList
 from rwkvtune.training.resume import restore_optimizer_state
+from rwkvtune.utils.robust_loss import criterion
 
 class L2Wrap(torch.autograd.Function):
     """
@@ -93,7 +93,7 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
             lc = lora_config if isinstance(lora_config, _LoraConfig) else _LoraConfig(**lora_config)
             self.model = _get_peft_model(self.model, lc)
         # Loss function (ignore_index=-100 ignores padding/prompt)
-        self.criterion = nn.CrossEntropyLoss(ignore_index=-100)
+        self.criterion = criterion(getattr(config, 'robust_loss', None))
 
         # Disable Lightning auto-optimization, manual backward control
         self.automatic_optimization = False

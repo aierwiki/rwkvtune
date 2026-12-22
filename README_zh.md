@@ -339,6 +339,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `save_every_n_batches` | int | 0 | batch 保存间隔 |
 | `save_total_limit` | int | 2 | 最大 checkpoint 数 |
 | `background_save` | bool | False | 由后台线程写 checkpoint（预训练同样可用）：训练只等拷到内存这一步，内存要放得下一份 checkpoint。新的写完整之后才删旧的。DeepSpeed 自己写盘，不受影响 |
+| `robust_loss` | str | None | `huber:0.05` 或 `gce:0.5`：给模型认为几乎不可能的目标 token 的损失封顶（标注有错或有歧义时用），预训练同样可用，读图器训练用 `--robust-loss`。None = 交叉熵 |
 | `lr_init` | float | 3e-4 | 初始学习率 |
 | `lr_final` | float | 1e-5 | 最终学习率 |
 | `warmup_steps` | int | 50 | 预热步数 |

@@ -20,6 +20,7 @@ except ImportError:
 
 from rwkvtune.models.rwkv7 import RWKV7Model
 from rwkvtune.training.resume import restore_optimizer_state
+from rwkvtune.utils.robust_loss import criterion
 
 class L2Wrap(torch.autograd.Function):
     """L2 regularization wrapper - encourages logits to stay near 0"""
@@ -68,7 +69,7 @@ class RWKV7LightningModule(pl.LightningModule):
             self.model = RWKV7Model(config)
 
         # Loss function (ignore_index=-100 ignores padding/prompt)
-        self.criterion = nn.CrossEntropyLoss(ignore_index=-100)
+        self.criterion = criterion(getattr(config, 'robust_loss', None))
 
         # Resume training state
         self.skip_until_step = 0

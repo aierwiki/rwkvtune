@@ -993,7 +993,7 @@ class Pipeline:
             return
         rwkv = self.rwkv
         loss, _ = answer_loss(lambda h: rwkv.head(rwkv.ln_out(h)), xo, meta['tgt'], idx, meta['tmasks'],
-                              args.len_power, getattr(args, 'turn_power', None))
+                              args.len_power, getattr(args, 'turn_power', None), getattr(args, 'robust_loss', None))
         with torch.autocast('cuda', enabled=False):   # as train.accumulate: (loss * w).backward() after its region
             weighted = loss * meta['weight']
         _backward([weighted], [None])

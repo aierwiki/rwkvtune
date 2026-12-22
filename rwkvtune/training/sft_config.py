@@ -4,6 +4,8 @@ SFT (Supervised Fine-Tuning) training config
 from dataclasses import dataclass, field
 from typing import Optional
 
+from rwkvtune.utils.robust_loss import parse as parse_robust_loss
+
 
 @dataclass
 class SFTConfig:
@@ -89,6 +91,7 @@ class SFTConfig:
     save_total_limit: int = 2  # Max checkpoints to keep (0=no limit)
     save_optimizer_state: bool = True  # Save optimizer state (False saves only weights)
     background_save: bool = False  # Write checkpoints in a thread: training waits for the copies to host memory, not for the disk
+    robust_loss: Optional[str] = None  # "huber:0.05" / "gce:0.5": bound the loss of nearly impossible target tokens (None: cross-entropy)
     resume_from_checkpoint: Optional[str] = None  # Resume checkpoint path (.ckpt file)
     accumulate_grad_batches: int = 1  # Gradient accumulation
     
@@ -137,6 +140,7 @@ class SFTConfig:
     
     def __post_init__(self):
         """Post-initialization validation"""
+        parse_robust_loss(self.robust_loss)
         if self.npu_chunked_wkv and self.accelerator != "npu":
             raise ValueError("npu_chunked_wkv requires accelerator='npu'")
         if self.npu_host_loss_mean and (self.accelerator != "npu" or self.precision != "fp32"):
