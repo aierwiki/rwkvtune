@@ -69,10 +69,12 @@ def _infctx_cuda_cflags() -> list:
     # -std and the C++ ABI are left to torch.utils.cpp_extension: recent PyTorch
     # requires C++20 and sets its own ABI flag, so forcing -std=c++17 or
     # -D_GLIBCXX_USE_CXX11_ABI=0 breaks the build.
+    # So is the GPU architecture, as for the other kernels: PyTorch builds for the cards it sees. A list of architectures
+    # given here began with compute_70, which CUDA 13 no longer has: the kernel was not built, and training went on with
+    # the PyTorch recurrence after one line of output.
     if _is_hip():
         return ['-O3', '-ffast-math']
-    return ['-O3', '--use_fast_math'] + [
-        f'-gencode=arch=compute_{a},code=sm_{a}' for a in (70, 75, 80, 86, 89, 90)]
+    return ['-O3', '--use_fast_math']
 
 
 # ============================================================================

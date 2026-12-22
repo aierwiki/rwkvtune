@@ -34,6 +34,15 @@ def token_rows(n, length=16, vocab=64, seed=1):
     return rows
 
 
+def test_the_kernel_of_infinite_context_training_is_built_for_the_cards_that_are_there(monkeypatch):
+    """Its flags named the architectures to build for, compute_70 first, which CUDA 13 no longer has: the kernel was not
+    built there, and training went on with the PyTorch recurrence after one line of output."""
+    for hip in (False, True):
+        monkeypatch.setattr(wkv_loader, '_is_hip', lambda: hip)
+        flags = wkv_loader._infctx_cuda_cflags()
+        assert flags and not any('arch' in flag or 'sm_' in flag for flag in flags)   # 'arch' stops PyTorch's own choice
+
+
 # ------------------------------------------------------------------------------------------------ 1. kernel names
 def test_extension_names_are_package_and_head_size_specific():
     names = {wkv_loader.extension_name(kind, hs) for kind in ('wkv7', 'wkv7s') for hs in (32, 64)}
