@@ -136,6 +136,22 @@ def test_an_adapter_that_does_not_fit_is_an_error_that_names_the_tensors(tmp_pat
     assert same(base.state_dict(), before)   # nothing of it is loaded
 
 
+def test_a_model_with_buffers(tmp_path):
+    """Any module may be given LoRA layers. Its buffers are tensors of its state and not parameters."""
+    def wrapped():
+        torch.manual_seed(0)
+        layers = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.BatchNorm1d(8))
+        return get_peft_model(layers, LoraConfig(r=2, lora_alpha=4, target_modules=['0']))
+    a = wrapped()
+    with torch.no_grad():
+        a[0].lora_B.normal_()
+        a[1].running_mean.fill_(3.)
+    a.save_lora_weights(str(tmp_path / 'lora_weights.pth'))
+    b = wrapped()
+    b.load_lora_weights(str(tmp_path / 'lora_weights.pth'))
+    assert torch.equal(b[0].lora_B, a[0].lora_B) and not b[1].running_mean.any()   # the buffer is not what was trained
+
+
 def test_an_adapter_as_safetensors(tmp_path):
     from safetensors.torch import save_file
     module, folder = trained(tmp_path / 'run', SOME)

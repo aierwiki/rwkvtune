@@ -378,8 +378,8 @@ def _add_peft_methods(model: nn.Module, config: LoraConfig):
             warnings.warn(f"Missing LoRA weights: {missing_keys}")
         
         # An adapter written before 2026-12-23 holds the LoRA matrices only, whatever was trained along with them
-        names = base_names(model)
-        along = [name for name, own in names.items() if 'lora_' not in own.lower() and model.get_parameter(own).requires_grad]
+        trained = {name for name, p in model.named_parameters() if p.requires_grad}
+        along = [name for name, own in base_names(model).items() if 'lora_' not in own.lower() and own in trained]
         absent = [name for name in along if name not in state_dict]
         if absent:
             print(f"Not in {path}, left as in the base model: {len(absent)} of the {len(along)} tensors that its settings "
