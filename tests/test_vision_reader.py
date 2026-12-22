@@ -19,8 +19,9 @@ from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.models.rwkv7.model import RWKV7Model
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
+from rwkvtune.vision.reader.data import REREAD, pool_order
 from rwkvtune.vision.reader.export import build_reader, reader_config
-from rwkvtune.vision.reader.modules import Bottleneck, ImageLoRA, Reader, grid_for
+from rwkvtune.vision.reader.modules import Bottleneck, ImageLoRA, Reader, _MixSum, grid_for, mix_sum, size_groups
 from rwkvtune.vision.reader.train import accumulate, grow_lora, lr_at, official_tokenizer
 
 L, C, FFN = 3, 128, 256
@@ -220,12 +221,40 @@ def test_bottleneck_is_the_plain_convolution_on_each_image():
         torch.testing.assert_close(p.grad, g, rtol=1e-12, atol=1e-12)
 
 
-def test_reader_reads_every_image_as_if_it_were_alone():
-    """Images of other shapes in the batch change nothing: pooling, position codes, the convolutions' borders, padding."""
+def test_size_groups():
+    """The cheapest split of all, every sequence once; one group more only where it saves more than its overhead."""
+    lengths = [170, 1764, 169, 170, 1700, 170]
+    assert size_groups(lengths, 100) == [[1, 4], [0, 2, 3, 5]]
+    assert size_groups(lengths, 10 ** 6) == [[0, 1, 2, 3, 4, 5]]
+    assert size_groups([5], 100) == [[0]]
+
+    def splits(items):
+        if not items:
+            yield []
+        for rest in splits(items[1:]) if items else ():
+            yield [[items[0]], *rest]
+            for i, group in enumerate(rest):
+                yield [*rest[:i], [items[0], *group], *rest[i + 1:]]
+
+    rng = random.Random(0)
+    for _ in range(40):
+        lengths, overhead = [rng.randint(1, 60) for _ in range(rng.randint(1, 6))], rng.choice([0, 7, 40])
+        cost = lambda groups: sum(len(g) * max(lengths[i] for i in g) + overhead for g in groups)   # noqa: E731, B023
+        groups = size_groups(lengths, overhead)
+        assert sorted(i for g in groups for i in g) == list(range(len(lengths))) and all(g == sorted(g) for g in groups)
+        assert cost(groups) == min(map(cost, splits(list(range(len(lengths))))))
+
+
+@pytest.mark.parametrize('overhead, n_groups', [(0, 4), (80, 2), (10 ** 6, 1)])
+def test_reader_reads_every_image_as_if_it_were_alone(overhead, n_groups):
+    """Images of other shapes in the batch change nothing: pooling, position codes, the convolutions' borders, padding,
+    which images are padded together."""
     torch.manual_seed(1)
     reader = Reader(rwkv_layers=2, d_rwkv=32, d_vis=16, d=32, n_refine=2, heads=2, state_layers=(1,))
     torch.nn.init.normal_(reader.state_heads[0].weight)
-    sizes, Ks = [(13, 16), (4, 30), (22, 9), (1, 7)], [64, 1764, 100, 1764]
+    reader.group_overhead = overhead
+    sizes, Ks = [(13, 16), (4, 30), (22, 9), (1, 7)], [64, 1764, 100, 1764]   # 63, 120, 105 and 7 tokens
+    assert len(size_groups([math.prod(grid_for(K, *s)) for K, s in zip(Ks, sizes)], overhead)) == n_groups
     grids, q = [torch.randn(h, w, 16) for h, w in sizes], torch.randn(4, 6, 32)
     mask = torch.arange(6)[None] < torch.tensor([6, 3, 1, 5])[:, None]
     out, state = reader(grids, Ks, q, mask)
@@ -234,6 +263,31 @@ def test_reader_reads_every_image_as_if_it_were_alone():
         assert one[0].shape[0] == math.prod(grid_for(K, *g.shape[:2]))
         torch.testing.assert_close(out[i], one[0], rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(state[0][i], one_state[0][0], rtol=1e-4, atol=1e-5)
+
+
+def test_pool_order_puts_images_of_like_sizes_together():
+    """Micro-batches are cut from the pool in this order: one image, one image read twice, several images; in each by
+    length."""
+    shapes = [{'image': 0}, {'images': [0, 1, 2]}, {'image': 0, 'fmt': REREAD}, {'images': [0]}]
+    pool = sorted((dict(x, est=est) for est in (30, 10, 20) for x in shapes), key=pool_order)
+    assert [(len(x.get('images', [0])), x.get('fmt')) for x in pool] == [(1, None)] * 6 + [(1, REREAD)] * 3 + [(3, None)] * 3
+    assert [x['est'] for x in pool] == [10, 10, 20, 20, 30, 30] + [10, 20, 30] * 2
+
+
+def test_question_mix_keeps_the_hidden_states_alone():
+    """The layer mix of the question: autograd's value and gradient, and only the hidden states wait for the backward."""
+    torch.manual_seed(0)
+    hidden, kept = [torch.randn(2, 5, 16).bfloat16() for _ in range(6)], []
+    w = torch.randn(6, requires_grad=True)
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: kept.append(t) or t, lambda t: t):
+        mixed = _MixSum.apply(w, *hidden)
+    assert [t.data_ptr() for t in kept] == [t.data_ptr() for t in hidden]
+    g = torch.randn_like(mixed)
+    mixed.backward(g)
+    grad, w.grad = w.grad, None
+    reference = mix_sum(w, hidden)
+    reference.backward(g)
+    assert torch.equal(mixed, reference) and torch.equal(grad, w.grad)
 
 
 def test_image_tokens_are_the_cells_the_reader_returns(rwkv, tok):

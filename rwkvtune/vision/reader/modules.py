@@ -41,6 +41,21 @@ def look_tokens(K, h, w):
     return gh * gw
 
 
+def size_groups(lengths, overhead):
+    """Which sequences to pad together: the split of range(len(lengths)) into groups with the fewest places in total,
+    a sequence taking as many as the longest of its group and every group ``overhead`` more. Indices ascend in a group."""
+    order = sorted(range(len(lengths)), key=lengths.__getitem__)   # stable; the best groups are runs of this order
+    best = [(0, 0)]   # best[j]: the places of the first j sequences, where the last of their groups starts
+    for j in range(1, len(order) + 1):
+        best.append(min((best[i][0] + (j - i) * lengths[order[j - 1]] + overhead, i) for i in range(j)))
+    groups, j = [], len(order)
+    while j:
+        i = best[j][1]
+        groups.append(sorted(order[i:j]))
+        j = i
+    return groups
+
+
 def strip_order(gh, gw, W, device=None):
     """Reading order of a gh x gw token grid in vertical strips of W columns: strips left to right, in a strip the rows
     top to bottom, in a row left to right; the last strip has the columns that are left. Returns the row-major indices
@@ -144,6 +159,8 @@ class RefineLayer(nn.Module):
 
 
 class Reader(nn.Module):
+    group_overhead = 2048   # the refinement layers launched once more cost about this many padded image tokens
+
     def __init__(self, rwkv_layers=24, d_rwkv=2048, d_vis=1024, d=1024, n_refine=5, heads=16,
                  state_layers=(2, 5, 8, 11, 14, 17, 20, 23)):
         super().__init__()
@@ -188,16 +205,24 @@ class Reader(nn.Module):
     def question(self, hidden, mask):
         """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]."""
         w = torch.softmax(self.layer_mix, 0)
-        return self.q_in(mix_sum(w, hidden)), mask
+        mixed = mix_sum(w, hidden) if any(x.requires_grad for x in hidden) else _MixSum.apply(w, *hidden)
+        return self.q_in(mixed), mask
 
     def forward(self, grids, Ks, q, q_mask):
         """grids: list of [h, w, d_vis] tower features (one per sample); Ks: target K per sample;
         q [B, Tq, d] question vectors. Returns (embeds list of [K_i, d_rwkv],
         state list (per state layer) of lists [K_i, d_rwkv])."""
         # All images at once, their cells in a row: what is done per image is launched per image, forward and backward.
+        # Images of like sizes are padded together: next to one of 1764 tokens, ten of 170 would hold ten times theirs.
         dev = q.device
         full = [tuple(g.shape[:2]) for g in grids]
         size = [grid_for(K, h, w) for K, (h, w) in zip(Ks, full)]   # look_tokens(K, h, w) cells
+        groups = size_groups([h * w for h, w in size], self.group_overhead)
+        order = [i for group in groups for i in group]
+        if len(groups) > 1:
+            grids, full, size = ([s[i] for i in order] for s in (grids, full, size))
+            at = upload(torch.tensor(order), dev)
+            q, q_mask = q.index_select(0, at), q_mask.index_select(0, at)
         n_full, n = ([h * w for h, w in s] for s in (full, size))
         f = self.vis_in(torch.cat([g.flatten(0, 1).to(dev) for g in grids]).float())
         x = torch.cat([t if a == b else
@@ -209,13 +234,32 @@ class Reader(nn.Module):
         cells = upload(cells, dev)
         for block in self.base:
             x = block(x, cells, (len(size), H, W))
-        x, x_mask, at = _pad(x + sincos_2d(size, self.d, dev), n)
-        f, f_mask, _ = _pad(f + sincos_2d(full, self.d, dev), n_full)
+        x, f = x + sincos_2d(size, self.d, dev), f + sincos_2d(full, self.d, dev)
+        sizes = [len(group) for group in groups]
+        n, n_full = _runs(n, sizes), _runs(n_full, sizes)
+        out = [self._refine(*part) for part in zip(x.split([sum(k) for k in n]), n, q.split(sizes), q_mask.split(sizes),
+                                                   f.split([sum(k) for k in n_full]), n_full)]
+        place = {i: j for j, i in enumerate(order)}
+        out = [[t for part in parts for t in part] for parts in zip(*out)]   # per output, the images in this order
+        embeds, *state = ([t[place[i]] for i in range(len(order))] for t in out)
+        return embeds, state
+
+    def _refine(self, x, n, q, q_mask, f, n_full):
+        """The refinement layers and the output heads on images padded together: x and f hold their n[i] and n_full[i]
+        cells in a row. Per output (the embeddings, then the state channel's layers) the list of the images' rows."""
+        x, x_mask, at = _pad(x, n)
+        f, f_mask, _ = _pad(f, n_full)
         for layer in self.refine:
             x = layer(x, x_mask, q, q_mask, f, f_mask)
         # One gather for all images: a slice per image has a backward that fills and adds a tensor of the whole batch.
-        images = lambda t: list(t.reshape(-1, t.shape[-1]).index_select(0, at).split(n))   # noqa: E731
-        return images(self.out(x)), [images(head(x)) for head in self.state_heads]
+        return [t.reshape(-1, t.shape[-1]).index_select(0, at).split(n)
+                for t in (self.out(x), *(head(x) for head in self.state_heads))]
+
+
+def _runs(items, sizes):
+    """The list in consecutive pieces of the given sizes."""
+    items = iter(items)
+    return [[next(items) for _ in range(k)] for k in sizes]
 
 
 def mix_sum(w, hidden, acc=0):
@@ -232,6 +276,21 @@ def mix_grads(g, hidden):
     ``(g * LN(hidden_i)).sum()`` autograd computes for each term (MulBackward, then the sum to the 0-dim w_i).
     Pipeline stages compute it for the layers they hold."""
     return torch.stack([(g * F.layer_norm(x.float(), x.shape[-1:])).sum() for x in hidden])
+
+
+class _MixSum(torch.autograd.Function):
+    """``mix_sum`` of hidden states without gradients (the frozen RWKV's), ``mix_grads`` its backward. What waits for the
+    backward are the hidden states as they came (bf16), not a normalised fp32 copy of each: with a second look, whose
+    question is the whole first look, these copies were a tenth of a micro-batch's memory."""
+
+    @staticmethod
+    def forward(ctx, w, *hidden):
+        ctx.save_for_backward(*hidden)
+        return mix_sum(w, hidden)
+
+    @staticmethod
+    def backward(ctx, g):
+        return mix_grads(g, ctx.saved_tensors), *(None for _ in ctx.saved_tensors)
 
 
 def _pad(x, n):
