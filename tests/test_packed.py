@@ -232,6 +232,10 @@ def test_what_an_image_context_adds_and_keeps():
             g[f'h{i}'] = g[f'h{i}'].detach().cpu() * real
     padded, rows = errors(out['padded'], out['ref']), errors(out['rows'], out['ref'])
     assert {n: (rows[n], padded[n]) for n in rows if rows[n] > 2 * padded[n] + 1e-3} == {}
+    # some of the blocks only: the same pass
+    h, _, img = run(case, True, inject={1: vec.to('cuda', BF)}, collect=[1])
+    assert torch.equal(h, out['rows'][0]) and [t is None for t in img.hidden] == [i != 1 for i in range(L)]
+    assert torch.equal(img.hidden[1].cpu() * real, out['rows'][1]['h1'])
 
 
 class Hook:
@@ -270,7 +274,8 @@ def test_logits_and_their_selectors():
 
 
 @gpu
-def test_reader_training_step(seen):
+@pytest.mark.parametrize('places', [False, True])
+def test_reader_training_step(seen, places):
     from rwkvtune.data.tokenizers.rwkv_tokenizer import TRIE_TOKENIZER   # noqa: F401 (the reader's tokenizer needs it)
     from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
     from rwkvtune.vision.reader.modules import Reader
@@ -278,6 +283,8 @@ def test_reader_training_step(seen):
     batch = [{'question': 'What is on the left side of the picture?', 'image': 0, 'answer': 'a red box', 'K': 24},
              {'question': 'Count.', 'image': 1, 'answer': 'three', 'K': 12, 'turns': [('And the colour?', 'blue and green')]},
              {'question': 'What is 2 + 2?', 'answer': '4'}]
+    if places:      # where the answers stand, and those cells once more (rwkvtune.vision.reader, the trainer's --places and --recall)
+        batch[0]['boxes'], batch[1]['boxes'] = [[0.1, 0.1, 0.4, 0.5]], [[0.5, 0.5, 0.9, 0.9], [0, 0, 0.2, 0.2]]
     grads = {}
     for on in (False, True):
         torch.manual_seed(0)
@@ -290,16 +297,22 @@ def test_reader_training_step(seen):
             torch.manual_seed(1)
             for n, p in reader.lora.named_parameters():
                 p.normal_(std=0.05)
+        if places:
+            head = reader.enable_places([2], C, 32)
+            head.fit(0, torch.randn(500, C))
+            torch.nn.init.normal_(head.w, std=0.3)
+            model.recipe.recall, model.recipe.look2_state = 3, True
         reader.cuda()
         model.grad_ckpt_tokens = 0
         RWKV7Block.fused_block, RWKV7Model.packed_rows = True, on
         seen.clear()
         with torch.autocast('cuda', dtype=BF):
-            loss, info = model.loss(batch, grad_ckpt='auto', grids=[g.cuda() for g in model.tower([0, 1])])
+            loss, info = model.loss(batch, grad_ckpt='auto', grids=[g.cuda() for g in model.tower([0, 1])], place_weight=0.5)
         loss.backward()
         shapes = set(seen)
         assert len(shapes) == 1 and all((s[0] == 1 and s[1] < info['seq_tokens']) if on else s[0] == 3 for s in shapes)
         grads[on] = loss.item(), {n: p.grad.float() for n, p in reader.named_parameters() if p.grad is not None}
+        assert ('places.w' in grads[on][1]) == places and (not places or model.place_log[-1] == 2)
     (l0, g0), (l1, g1) = grads[False], grads[True]
     assert abs(l0 - l1) < 2e-3 * abs(l0) and g0.keys() == g1.keys() and len(g0) > 40
     far = {n: ((g1[n] - g0[n]).norm() / g0[n].norm()).item() for n in g0 if g0[n].norm() > 0}

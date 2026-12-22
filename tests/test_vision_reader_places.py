@@ -9,6 +9,7 @@
 - who learns: the head from the first step, the reader and the LoRA below the block once the head is not zero, nothing
   above the block, never the RWKV; on a toy the best cell becomes the right one;
 - the file: found by the picture's bytes and the question's text, whatever order or options the sample is asked with;
+- the second look's pass with the state channel: only the second look changes;
 - recall: the N cells the head scores best in the second look's pass, once more after the first look, with the LoRA; none in a
   blind reading; as many as ``image_tokens`` says; in strips too; the same in an exported directory;
 - the trainer: a new head is fitted, saved, resumed bit for bit; the recipe carries the recall; the export leaves the head out
@@ -54,12 +55,14 @@ def tok():
     return train.official_tokenizer()
 
 
-def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0):
+def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0, state=False, prefix=0):
     torch.manual_seed(0)
     reader = Reader(L, C, 32, d=64, n_refine=2, heads=4, state_layers=(1, 2))
     recipe = ReaderRecipe(two_look_k=6, k_small=16, k_large=16, reread_strip=strip)
     model = VisionReaderRWKV(rwkv, ComputeTower(), tok, reader, recipe)
     model.enable_lora(4)
+    if prefix:
+        model.enable_prefix(prefix)
     with torch.no_grad():
         for p in model.reader.parameters():
             p.add_(0.02 * torch.randn_like(p))
@@ -68,7 +71,7 @@ def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0):
         model.fit_places([(BATCH, None, None)])
         with torch.no_grad():
             head.w.add_(w * torch.randn_like(head.w))
-    recipe.recall = recall
+    recipe.recall, recipe.look2_state = recall, state
     return model
 
 
@@ -110,9 +113,9 @@ def test_box_cells():
 
 
 @pytest.mark.parametrize('blocks', [(AT,), (1, L)])
-@pytest.mark.parametrize('strip', [0, 2])
-def test_the_loss_is_its_definition(rwkv, tok, blocks, strip):
-    model = make_model(rwkv, tok, blocks, w=0.5, strip=strip)
+@pytest.mark.parametrize('strip,state', [(0, False), (2, False), (0, True)])
+def test_the_loss_is_its_definition(rwkv, tok, blocks, strip, state):
+    model = make_model(rwkv, tok, blocks, w=0.5, strip=strip, state=state)
     head = model.reader.places
     plain, with_places = (model.loss(BATCH, place_weight=v)[0].detach() for v in (0.0, 0.3))
     # by hand: the answer pass once more, every state kept
@@ -143,18 +146,22 @@ def second_pass(model, question, grid, K):
         idx, mask = model.question_batch(ids)
         ctx = ImageContext(collect=True)
         model.run_rwkv(model.embed(idx), ctx, lengths=[len(ids[0])])
-        first, _ = model.reader([grid], [K], *model.reader.question(ctx.hidden, mask))
+        first, state = model.reader([grid], [K], *model.reader.question(ctx.hidden, mask))
         x, img, _ = model.second_look_inputs(ids, first)
-        ctx = ImageContext(mask=img, lora=model.reader.lora, collect=True, device=model.device)
+        at = int(img[0].int().argmax())
+        assert torch.equal(x[0, at:at + first[0].shape[0]], first[0].to(x.dtype)) and int(img.sum()) == first[0].shape[0]
+        inject = {layer: torch.zeros_like(x) for layer in model.reader.state_layers} if model.recipe.look2_state else None
+        for layer, vecs in zip(inject or (), state):
+            inject[layer][0, at:at + first[0].shape[0]] = vecs[0].to(x.dtype)
+        ctx = ImageContext(mask=img, lora=model.reader.lora, inject=inject, collect=True, device=model.device)
         model.run_rwkv(x, ctx, lengths=[x.shape[1]])
-        at = len(ids[0]) + len(model.ids_open)
         return first[0], [ctx.hidden[b - 1][0, at:at + first[0].shape[0]] for b in model.reader.places.at]
 
 
 @pytest.mark.parametrize('blocks', [(AT,), (1, L)])
-@pytest.mark.parametrize('recall', [1, 3, 100])
-def test_recall_is_the_best_cells_once_more(rwkv, tok, blocks, recall):
-    old, new = make_model(rwkv, tok, blocks, w=0.5), make_model(rwkv, tok, blocks, w=0.5, recall=recall)
+@pytest.mark.parametrize('recall,state', [(1, False), (3, False), (3, True), (100, False)])
+def test_recall_is_the_best_cells_once_more(rwkv, tok, blocks, recall, state):
+    old, new = make_model(rwkv, tok, blocks, w=0.5, state=state), make_model(rwkv, tok, blocks, w=0.5, recall=recall, state=state)
     grids, Ks = new.tower([0, 1, 2, 0]), [16, 9, 12, 16]
     questions, blind = ['How many?', 'Read it.', 'And again?', 'What is on the left side of it?'], [False, True, False, False]
     (a, sa), (b, sb) = (m.read_images(questions, grids, Ks, blind=blind) for m in (old, new))
@@ -195,6 +202,27 @@ def test_recall_with_a_second_reading_in_strips(rwkv, tok):
     n = a[1].shape[0] - a[1].k2 - 3
     assert torch.equal(a[0], b[0]) and not torch.equal(a[1][:n], b[1][:n])
     assert torch.equal(a[1][:n].sort(0).values, b[1][:n].sort(0).values) and torch.equal(a[1][n:], b[1][n:]) and b[1].recalled == 3
+
+
+@pytest.mark.parametrize('prefix', [0, 3])
+def test_the_state_channel_in_the_second_looks_pass(rwkv, tok, prefix):
+    """Only the second look changes; its pass is the beginning of the answer pass."""
+    old, new = (make_model(rwkv, tok, (AT,), w=0.5, state=v, prefix=prefix) for v in (False, True))
+    grids, Ks = new.tower([0, 1, 2]), [16, 9, 12]
+    (a, sa), (b, sb) = (m.read_images(['How many?', 'Read it.', 'And again?'], grids, Ks, blind=[False, True, False]) for m in (old, new))
+    for i, (x, y) in enumerate(zip(a, b)):
+        n = x.shape[0] - x.k2
+        assert torch.equal(x[:n], y[:n]) and all(torch.equal(v[i][:n], w[i][:n]) for v, w in zip(sa, sb))
+        assert not torch.allclose(x[n:], y[n:], atol=1e-6)
+    batch = [BATCH[0]]
+    embeds, state = new.read_samples(batch, new.tower([0]))
+    x, ctx, _, lengths, _ = new.assemble(new.loss_items(batch), embeds, state)
+    ctx.collect()
+    new.run_rwkv(x, ctx, lengths=lengths)
+    (row, first, k), = new._look[0]
+    s = new._img_pos[0][0][0]
+    assert (row, first) == (0, s) and torch.allclose(new._look[1][0][0, s:s + k], ctx.hidden[AT - 1][0, s:s + k], atol=1e-4)
+    assert 'look2_state' not in ReaderRecipe().to_dict() and ReaderRecipe(**ReaderRecipe(look2_state=True).to_dict()).look2_state
 
 
 def test_recall_needs_the_head(rwkv, tok):
@@ -320,7 +348,7 @@ def test_trainer_recalls_and_the_recipe_carries_it(trainer, tmp_path, capsys):
     run, on = trainer
     with pytest.raises(ValueError, match='--recall needs the head'):
         run(tmp_path / 'none', '--steps', '1', '--recall', '3')
-    run(tmp_path / 'first', '--steps', '3', '--stop-at', '1', '--recall', '3', *on)
+    run(tmp_path / 'first', '--steps', '3', '--stop-at', '1', '--recall', '3', '--look2-state', '1', *on)
     first = load(tmp_path / 'first' / 'last.pt')
     for name in ('whole', 'parts'):
         (tmp_path / name).mkdir()
@@ -329,7 +357,9 @@ def test_trainer_recalls_and_the_recipe_carries_it(trainer, tmp_path, capsys):
     run(tmp_path / 'parts', '--steps', '3', '--stop-at', '2', '--resume', '--recall', '3', *on)
     capsys.readouterr()
     model, _ = run(tmp_path / 'parts', '--steps', '3', '--resume', *on)      # not said again: the checkpoint's
-    assert 'recall of the checkpoint kept: 3 cells' in capsys.readouterr().out and model.recipe.recall == 3
+    out = capsys.readouterr().out
+    assert 'recall of the checkpoint kept: 3 cells' in out and 'its pass has the state channel' in out
+    assert model.recipe.recall == 3 and model.recipe.look2_state
     whole, parts = (load(tmp_path / name / 'last.pt') for name in ('whole', 'parts'))
     assert whole['recipe'] == parts['recipe'] and whole['recipe']['recall'] == 3
     assert all(same(whole[k], parts[k]) for k in ('reader', 'reader_ema', 'opt'))

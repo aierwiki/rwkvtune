@@ -65,7 +65,8 @@ max_pixels so that large images stay unpooled at inference).
 Passes per batch:
   1. RWKV reads "User: {q}" (no grad); every layer's output goes to the reader's question interface.
   2. Reader -> first look (K embeddings + state-channel vectors).
-  3. Second look: RWKV reads "User: {q}\\n<image>" + first look (no grad); the reader, conditioned on that
+  3. Second look: RWKV reads "User: {q}\\n<image>" + first look (no grad; with ``look2_state`` including its state
+     channel, without which the states hardly know which cells matter); the reader, conditioned on that
      reading, adds K2 more embeddings. With ``recall`` N the N cells of the first look whose states in that pass
      say loudest "here is what is asked for" come once more in between (their embeddings as they are): what
      matters of a thousand tokens is then among the last ones the RWKV reads before it answers.
@@ -113,12 +114,14 @@ class ReaderRecipe:
     reread_strip: int = 0             # columns per strip of a re-read's second reading (0 = row by row)
     look2_pass: bool = True           # the second look is conditioned on an RWKV pass over question + first look;
                                       # False: on the question pass, as the first look (one RWKV pass less)
+    look2_state: bool = False         # that pass is the answer pass' own beginning: with the first look's state channel and
+                                      # the learned prefix
     recall: int = 0                   # cells of the first look given once more, those the RWKV's states of that pass
                                       # mark as the answer's place (``modules.PlaceHead``); 0 = off
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip', 'recall'):   # off is not written: recipes without the option stay as they were
+        for k in ('boundary', 'reread_strip', 'look2_state', 'recall'):   # off is not written: recipes without the option stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -511,14 +514,19 @@ class VisionReaderRWKV(nn.Module):
         none for a blind reading: the RWKV does not know yet what to look for)."""
         x, img, mask = self.second_look_inputs(q_ids, embeds)
         with torch.no_grad():
-            ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True, device=self.device)
-            self.run_rwkv(x, ctx, lengths=[len(q) + len(self.ids_open) + e.shape[0] for q, e in zip(q_ids, embeds)])
+            inject = None
+            if self.recipe.look2_state:
+                at = tuple(upload(img.nonzero().T, self.device))   # one first look after the other, cell by cell
+                inject = {layer: torch.zeros_like(x).index_put(at, torch.cat(vecs).to(x.dtype))
+                          for layer, vecs in zip(self.reader.state_layers, state)}
+            ctx = ImageContext(mask=img, lora=self.reader.lora, inject=inject, collect=True, device=self.device)
+            starts = self.first_look_starts(q_ids)
+            self.run_rwkv(x, ctx, lengths=[s + e.shape[0] for s, e in zip(starts, embeds)])
         q2, m2 = self.reader.question(ctx.hidden, mask)
         e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
         head, recalled = self.reader.places, None
         if head is not None:   # where the cells of every first look are in this pass, and the states the head reads
-            look = ([(i, len(q) + len(self.ids_open), e.shape[0]) for i, (q, e) in enumerate(zip(q_ids, embeds))],
-                    [ctx.hidden[b - 1] for b in head.at])
+            look = [(i, s, e.shape[0]) for i, (s, e) in enumerate(zip(starts, embeds))], [ctx.hidden[b - 1] for b in head.at]
             if torch.is_grad_enabled():
                 self._look = look   # for ``place_loss``
         if self.recipe.recall:
@@ -552,11 +560,21 @@ class VisionReaderRWKV(nn.Module):
         best = best.masked_fill(~taken, table.shape[1]).sort(1).values
         return best[taken]
 
+    def look_prefix(self):
+        """Prefix vectors before the question in the second look's pass: the reader's with ``look2_state``, else none."""
+        return self.reader.prefix.shape[0] if self.recipe.look2_state and self.reader.prefix is not None else 0
+
+    def first_look_starts(self, q_ids):
+        """Where the first look's cells start in the second look's pass."""
+        return [self.look_prefix() + len(q) + len(self.ids_open) for q in q_ids]
+
     def second_look_inputs(self, q_ids, embeds):
         """Input of the second-look pass: (x [B, T, C] = question, image opener (the learned boundary vectors when
         the reader has them, as in the answer pass) and the first look's embeddings (detached), image-position mask
-        [B, T] (on the host), attention mask [B, T])."""
-        seqs = [list(q) + self.ids_open for q in q_ids]
+        [B, T] (on the host), attention mask [B, T]). With ``look2_state`` the prefix vectors come first, outside the
+        attention mask: the RWKV reads them, the reader does not."""
+        P = self.look_prefix()
+        seqs = [[0] * P + list(q) + self.ids_open for q in q_ids]
         L = [len(s) + e.shape[0] for s, e in zip(seqs, embeds)]
         T = max(L)
         T += (-T) % CHUNK
@@ -564,12 +582,14 @@ class VisionReaderRWKV(nn.Module):
         mask, img = torch.zeros(len(seqs), T, dtype=torch.bool), torch.zeros(len(seqs), T, dtype=torch.bool)
         for i, s in enumerate(seqs):
             idx[i, :len(s)] = torch.tensor(s)
-            mask[i, :L[i]] = True
+            mask[i, P:L[i]] = True
             img[i, len(s):L[i]] = True
         with torch.no_grad():
             x = self.embed(upload(idx, self.device))
+            if P:
+                x[:, :P] = self.reader.prefix.to(x.dtype)
             if self.reader.boundary is not None:
-                x = self.put_boundary(x, [(i, len(q)) for i, q in enumerate(q_ids)], [])
+                x = self.put_boundary(x, [(i, P + len(q)) for i, q in enumerate(q_ids)], [])
             for i, (s, e) in enumerate(zip(seqs, embeds)):
                 x[i, len(s):L[i]] = e.detach().to(x.dtype)
         return x, img, upload(mask, self.device)

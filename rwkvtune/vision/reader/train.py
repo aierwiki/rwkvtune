@@ -103,6 +103,8 @@ the answer's few tokens leave of it. Costs next to nothing (one matrix-vector pr
 and not exported. A new head is fitted to the states of the first micro-batches and starts from zero with a learning rate of
 its own (--place-lr); the log's "place" is its cross-entropy, how often the best cell touches a box and the share of the
 boxes among the best cells (as many as are recalled, else 48).
+Without the state channel the second look's pass goes over the cells hardly knowing which of them matter;
+--look2-state 1 makes it the answer pass' own beginning, state channel and prefix included (``ReaderRecipe.look2_state``).
 Recall (2026-12-23): --recall N gives the N cells the head marks once more, between the first and the second look
 (``ReaderRecipe.recall``, at most a quarter of a picture's cells; not in a blind reading): of a thousand tokens those that
 matter are then among the last ones the RWKV reads. The recipe carries it; rwkvserve reads the same way.
@@ -403,6 +405,8 @@ def parse_args(argv=None):
     ap.add_argument('--robust-loss', default=None, metavar='huber:K|gce:Q', help='bound the loss of target tokens the model '
                     'finds nearly impossible (wrong labels, questions out of reach): huber:0.05 is linear below a probability '
                     'of 0.05 (default: cross-entropy; rwkvtune.utils.robust_loss)')
+    ap.add_argument('--look2-state', type=int, choices=(0, 1), default=None, help='1: the second look\'s RWKV pass has the '
+                    'first look\'s state channel and the prefix, as the answer pass. Default: 0, or with --resume the checkpoint\'s')
     ap.add_argument('--places', default='', metavar='FILES', help='where the answers of some questions stand on their picture: '
                     'JSON lines {"image": md5 of its bytes, "question", "boxes": shares of width and height} (globs, '
                     'comma-separated); the RWKV\'s states at the picture\'s cells are trained to tell the place (off: none)')
@@ -521,14 +525,14 @@ def main(argv=None):
     assert args.batch % world == 0, f'--batch {args.batch} does not split over {world} processes'
     assert not (args.micro_batches and args.pp > 1), '--micro-batches does not work with --pp'
     assert not (args.overlap_backward and args.pp > 1), '--overlap-backward does not work with --pp'
-    assert not ((args.places or args.recall) and args.pp > 1), '--places and --recall do not work with --pp'
+    assert not ((args.places or args.recall or args.look2_state) and args.pp > 1), '--places, --recall and --look2-state do not work with --pp'
     os.makedirs(args.out, exist_ok=True)
     t_start = time.time()
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
-                          look2_pass=args.look2_pass != 0, recall=args.recall or 0,
+                          look2_pass=args.look2_pass != 0, look2_state=bool(args.look2_state), recall=args.recall or 0,
                           **pixel_budget(args.max_pixels, args.min_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
@@ -593,6 +597,9 @@ def main(argv=None):
         if args.look2_pass is None and not (ck.get('recipe') or {}).get('look2_pass', True):
             recipe.look2_pass = False
             print('second look of the checkpoint kept: conditioned on the question pass', flush=True)
+        if args.look2_state is None and (ck.get('recipe') or {}).get('look2_state'):
+            recipe.look2_state = True
+            print('second look of the checkpoint kept: its pass has the state channel and the prefix', flush=True)
         if args.recall is None and (ck.get('recipe') or {}).get('recall'):
             recipe.recall = ck['recipe']['recall']
             print(f'recall of the checkpoint kept: {recipe.recall} cells', flush=True)
