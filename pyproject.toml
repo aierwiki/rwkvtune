@@ -101,6 +101,8 @@ rwkvtune = [
     "data/tokenizers/vocab/*.txt",
     "models/rwkv7/operators/cuda/*.cu",
     "models/rwkv7/operators/cuda/*.cpp",
+    "vision/cuda/*.cu",
+    "vision/cuda/*.cpp",
     "configs/models/*.json",
     "py.typed",
 ]

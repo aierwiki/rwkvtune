@@ -12,6 +12,8 @@ import os
 import torch
 import torch.nn as nn
 
+from rwkvtune.vision.qwen_tower import fuse_rotary, positions
+
 MIN_PIXELS = 448 * 448
 MAX_PIXELS = 1344 * 1344
 
@@ -34,7 +36,7 @@ class Tower(nn.Module):
                     sd[k] = v.to(dtype)
         missing, unexpected = self.model.load_state_dict(sd, strict=False)
         assert not missing and not unexpected, (missing[:4], unexpected[:4])
-        self.model.requires_grad_(False).eval()
+        fuse_rotary(self.model.requires_grad_(False).eval())
         self.merge = cfg.vision_config.spatial_merge_size
         self.out_dim = cfg.vision_config.out_hidden_size
         self.proc = AutoImageProcessor.from_pretrained(qwen_dir)
@@ -78,7 +80,7 @@ class Tower(nn.Module):
         dev = next(self.model.parameters()).device
         dtype = next(self.model.parameters()).dtype
         grid = batch['image_grid_thw']
-        out = self.model(batch['pixel_values'].to(dev, dtype), grid_thw=grid.to(dev))
+        out = self.model(batch['pixel_values'].to(dev, dtype), **positions(self.model, grid))
         feats = out.pooler_output if hasattr(out, 'pooler_output') and out.pooler_output is not None else out
         sizes = [(int(t), int(h) // self.merge, int(w) // self.merge) for t, h, w in grid.tolist()]
         chunks = feats.split([t * h * w for t, h, w in sizes])

@@ -6,6 +6,8 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
+from rwkvtune.vision.qwen_tower import fuse_rotary, positions
+
 
 class VisionEncoderRegistry:
     _registry: dict = {}
@@ -36,7 +38,7 @@ class Qwen35Tower(nn.Module):
     def __init__(self, vision_config, tower_weights: Path = None, freeze: bool = True):
         super().__init__()
         from transformers.models.qwen3_5 import Qwen3_5VisionModel
-        self.tower = Qwen3_5VisionModel(vision_config)
+        self.tower = fuse_rotary(Qwen3_5VisionModel(vision_config))
         if tower_weights is not None:
             from safetensors.torch import load_file
             sd = load_file(str(tower_weights))
@@ -57,7 +59,7 @@ class Qwen35Tower(nn.Module):
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
         with torch.set_grad_enabled(not self.freeze and torch.is_grad_enabled()):
-            out = self.tower(pixel_values, grid_thw)
+            out = self.tower(pixel_values, **positions(self.tower, grid_thw))
         return out.pooler_output
 
 

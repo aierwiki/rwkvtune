@@ -93,9 +93,10 @@ def extension_name(kind: str, head_size=None) -> str:
     """Module name, build-cache directory and TORCH_LIBRARY namespace of one rwkvtune kernel extension.
 
     kind: 'wkv7' (training), 'wkv7s' (stateful inference), 'wkv7_infctx', 'tmix_mix6' (fused time-mix token
-    shift), 'relu2' (fused channel-mix relu^2), 'tmix_core' (fused time-mix arithmetic) or 'block' (a block in one
-    call); head_size: compiled-in head size (None for kernels that take it at run time or have none)."""
-    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2", "tmix_core", "block"):
+    shift), 'relu2' (fused channel-mix relu^2), 'tmix_core' (fused time-mix arithmetic), 'block' (a block in one
+    call) or a kernel given to ``load_cuda_operator_from``; head_size: compiled-in head size (None for kernels that take
+    it at run time or have none)."""
+    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", *_ELEMENTWISE_SOURCES):
         raise ValueError(f"Unknown RWKV-7 kernel kind: {kind!r}")
     name = f"{_PACKAGE_PREFIX}_{kind}"
     if head_size is not None:
@@ -632,6 +633,13 @@ def _load_cuda_operator_elementwise(kind: str, defines=()):
             print(f"[OK] {what} kernel ready ({load_time:.2f}s)", flush=True)
         _cuda_operator_elementwise[kind] = getattr(torch.ops, module_name)
         return _cuda_operator_elementwise[kind]
+
+
+def load_cuda_operator_from(folder: str, kind: str, what: str):
+    """A fused kernel of another part of the package, ``folder``/``kind``_op.cpp and _cuda.cu, built and loaded like the
+    ones here; returns its ``torch.ops`` namespace."""
+    _ELEMENTWISE_SOURCES.setdefault(kind, (os.path.join(folder, f"{kind}_op.cpp"), os.path.join(folder, f"{kind}_cuda.cu"), what))
+    return _load_cuda_operator_elementwise(kind)
 
 
 def load_cuda_operator_tmix_mix6():
