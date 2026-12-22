@@ -168,15 +168,15 @@ class RWKV7TimeMix(nn.Module):
             xa = x + xx * self.x_a
             xg = x + xx * self.x_g
 
-        r = self.receptance(xr)
+        if img is None:
+            r, k, v = self.receptance(xr), self.key(xk), self.value(xv)
+        else:   # xv has one more consumer below (the gate of v): tap, see ImageContext.project
+            r, k = img.project('r', self.layer_id, xr, self.receptance), img.project('k', self.layer_id, xk, self.key)
+            v, xv = img.project('v', self.layer_id, xv, self.value, tap=True)
         w_pre = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
-        k = self.key(xk)
-        v = self.value(xv)
         a_pre = self.a0 + (xa @ self.a1) @ self.a2
         if img is not None:
-            i = self.layer_id
-            r, k, v = img.linear('r', i, xr, r), img.linear('k', i, xk, k), img.linear('v', i, xv, v)
-            w_pre, a_pre = img.offset('w0', i, w_pre), img.offset('a0', i, a_pre)
+            w_pre, a_pre = img.offset('w0', self.layer_id, w_pre), img.offset('a0', self.layer_id, a_pre)
         w = -F.softplus(-w_pre) - 0.5
 
         if self.layer_id == 0:
@@ -203,9 +203,7 @@ class RWKV7TimeMix(nn.Module):
         x = x + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) *
                  v.view(B, T, H, -1)).view(B, T, C)
         xg = x * g
-        x = self.output(xg)
-        if img is not None:
-            x = img.linear('o', self.layer_id, xg, x)
+        x = self.output(xg) if img is None else img.project('o', self.layer_id, xg, self.output)
 
         return x, v_first
     
@@ -246,15 +244,15 @@ class RWKV7TimeMix(nn.Module):
         xa = x + xx * self.x_a
         xg = x + xx * self.x_g
         
-        r = self.receptance(xr)
+        if img is None:
+            r, k, v = self.receptance(xr), self.key(xk), self.value(xv)
+        else:   # xv has one more consumer below (the gate of v): tap, see ImageContext.project
+            r, k = img.project('r', self.layer_id, xr, self.receptance), img.project('k', self.layer_id, xk, self.key)
+            v, xv = img.project('v', self.layer_id, xv, self.value, tap=True)
         w_pre = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
-        k = self.key(xk)
-        v = self.value(xv)
         a_pre = self.a0 + (xa @ self.a1) @ self.a2
         if img is not None:
-            i = self.layer_id
-            r, k, v = img.linear('r', i, xr, r), img.linear('k', i, xk, k), img.linear('v', i, xv, v)
-            w_pre, a_pre = img.offset('w0', i, w_pre), img.offset('a0', i, a_pre)
+            w_pre, a_pre = img.offset('w0', self.layer_id, w_pre), img.offset('a0', self.layer_id, a_pre)
 
         if self.layer_id == 0:
             v_first = v
@@ -310,9 +308,7 @@ class RWKV7TimeMix(nn.Module):
         y = y + ((r.view(B, T, H, -1) * k.view(B, T, H, -1) * self.r_k).sum(dim=-1, keepdim=True) *
                  v.view(B, T, H, -1)).view(B, T, C)
         yg = y * g
-        y = self.output(yg)
-        if img is not None:
-            y = img.linear('o', self.layer_id, yg, y)
+        y = self.output(yg) if img is None else img.project('o', self.layer_id, yg, self.output)
 
         new_x_prev = x[:, -1, :]
 
@@ -357,17 +353,14 @@ class RWKV7ChannelMix(nn.Module):
     def forward(self, x, img=None):
         xx = self.time_shift(x) - x
         k = x + xx * self.x_k
-        # The eager expressions are kept verbatim (same tensor lifetimes); relu2() falls back to them for non-bf16 h.
         fused = ((self.fused_relu2 if self.fused_relu2 is not None else fused_relu2_requested())
                  and fused_relu2_supported(k))
-        if img is None:
+        if img is None:   # the eager expressions are kept verbatim (same tensor lifetimes)
             k = relu2(self.key(k)) if fused else torch.relu(self.key(k)) ** 2
             return self.value(k)
-        if fused:
-            k = relu2(img.linear('fk', self.layer_id, k, self.key(k)))
-        else:
-            k = torch.relu(img.linear('fk', self.layer_id, k, self.key(k))) ** 2
-        return img.linear('fv', self.layer_id, k, self.value(k))
+        k = img.project('fk', self.layer_id, k, self.key)
+        k = relu2(k) if fused else torch.relu(k) ** 2
+        return img.project('fv', self.layer_id, k, self.value)
     
     def forward_with_state(self, x, x_prev, img=None):
         """
@@ -399,8 +392,8 @@ class RWKV7ChannelMix(nn.Module):
             k = torch.relu(self.key(k)) ** 2
             y = self.value(k)
         else:
-            k = torch.relu(img.linear('fk', self.layer_id, k, self.key(k))) ** 2
-            y = img.linear('fv', self.layer_id, k, self.value(k))
+            k = torch.relu(img.project('fk', self.layer_id, k, self.key)) ** 2
+            y = img.project('fv', self.layer_id, k, self.value)
         
         new_x_prev = x[:, -1, :]
 

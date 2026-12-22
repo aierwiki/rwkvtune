@@ -309,20 +309,9 @@ def run_blocks(rwkv, lo, hi, x, v_first, img, grad_ckpt):
     return x, v_first
 
 
-class _Rows:
-    """``lora.w0[layer]`` / ``lora.a0[layer]`` with global layer indices on a shard."""
-
-    def __init__(self, t, lo):
-        self.t, self.lo = t, lo
-
-    def __getitem__(self, i):
-        return self.t[i - self.lo]
-
-
 class ImageLoRAShard(ImageLoRA):
     """Rows [lo, hi) of the reader's ``ImageLoRA`` on a later pipeline stage, indexed by global layer exactly like the
-    whole (``ImageContext`` calls ``delta(name, layer, x)`` and reads ``w0[layer]`` / ``a0[layer]``). Same parameter
-    names and order as the whole, each [hi - lo, ...]."""
+    whole (``ImageContext`` subtracts ``lo``). Same parameter names and order as the whole, each [hi - lo, ...]."""
 
     def __init__(self, lo, hi, n_embd, ffn_dim, rank):
         super().__init__(hi - lo, n_embd, ffn_dim, rank)
@@ -330,11 +319,6 @@ class ImageLoRAShard(ImageLoRA):
 
     def delta(self, name, i, x):
         return super().delta(name, i - self.lo, x)
-
-    def __getattr__(self, name):
-        if name in ('w0', 'a0') and 'lo' in self.__dict__:
-            return _Rows(super().__getattr__(name), self.__dict__['lo'])
-        return super().__getattr__(name)
 
 
 # ------------------------------------------------------------------------------------------------ messages
