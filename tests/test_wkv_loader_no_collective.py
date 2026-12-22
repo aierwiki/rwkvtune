@@ -6,19 +6,14 @@ then waits forever. With pipeline parallelism that is every run on GPUs: stage 0
 layers while stage 1 waited for stage 0's activations (2 x RTX 5090, benchmarks/pp_check.py, both processes stuck,
 py-spy: rank 0 in wkv_loader._barrier, rank 1 in pipeline Comm.wait). Here rank 0 alone loads an extension (the build
 itself stubbed) while rank 1 takes part in no collective: rank 0 must finish."""
-import multiprocessing as mp
 import os
 import time
 
-import pytest
-import torch
-
-from training_processes import free_port
+from training_processes import launch
 
 
-def _rank(rank, port, tmp, ext_dir):
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE='2', MASTER_ADDR='127.0.0.1',
-                      MASTER_PORT=str(port), TORCH_EXTENSIONS_DIR=ext_dir)
+def _rank(rank, world, tmp, ext_dir):
+    os.environ['TORCH_EXTENSIONS_DIR'] = ext_dir   # the rest of the environment as torchrun sets it: launch()
     import torch.distributed as dist
     import torch.utils.cpp_extension as cpp_ext
     from rwkvtune.models.rwkv7.operators import wkv_loader
@@ -43,18 +38,7 @@ def _rank(rank, port, tmp, ext_dir):
 
 
 def test_one_rank_loads_the_operator_while_the_other_is_busy(tmp_path):
-    port = free_port()
-    ctx = mp.get_context('spawn')
     ext = tmp_path / 'ext'
     ext.mkdir()
-    procs = [ctx.Process(target=_rank, args=(r, port, str(tmp_path), str(ext))) for r in range(2)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(90)
-    for p in procs:
-        if p.is_alive():
-            p.kill()
-            p.join()
-    assert [p.exitcode for p in procs] == [0, 0], [p.exitcode for p in procs]
+    launch(_rank, 2, str(tmp_path), str(ext), timeout=90)   # both exit 0
     assert (tmp_path / 'done0').exists() and (tmp_path / 'done1').exists()
