@@ -68,11 +68,17 @@ def _axis_code(n, q, device):
     return code
 
 
-def sincos_2d(gh, gw, dim, device):
-    """Fixed 2D position code on normalised cell centres, so pooled and full grids align."""
-    q = dim // 4
-    y, x = _axis_code(gh, q, device), _axis_code(gw, q, device)
-    return torch.cat([y[:, None].expand(gh, gw, 2 * q), x[None].expand(gh, gw, 2 * q)], -1).view(gh * gw, dim)
+def sincos_2d(sizes, dim, device):
+    """Fixed 2D position code on normalised cell centres, so pooled and full grids align: the cells of all grids of the
+    given (height, width), row by row, one grid after the other [sum of height * width, dim]."""
+    sides, start, end = sorted({n for size in sizes for n in size}), {}, 0
+    for n in sides:
+        start[n], end = end, end + n
+    codes = torch.cat([_axis_code(n, dim // 4, device) for n in sides])
+    y = torch.cat([torch.arange(start[h], start[h] + h).repeat_interleave(w) for h, w in sizes])
+    x = torch.cat([torch.arange(start[w], start[w] + w).repeat(h) for h, w in sizes])
+    at = upload(torch.stack([y, x]), device)
+    return torch.cat([codes.index_select(0, at[0]), codes.index_select(0, at[1])], -1)
 
 
 class MLP(nn.Sequential):
@@ -88,10 +94,16 @@ class Bottleneck(nn.Module):
         self.c2 = nn.Conv2d(mid, mid, 3, padding=1)
         self.c3 = nn.Conv2d(mid, d, 1)
 
-    def forward(self, x):  # [1, d, gh, gw]
-        y = self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-        y = self.c3(F.gelu(self.c2(F.gelu(self.c1(y)))))
-        return x + y
+    def forward(self, x, at, shape):
+        """x [T, d]: the cells of all images, one after the other. The 1 x 1 convolutions are matrix products over them.
+        Only c2 looks at a cell's neighbours: for it every image lies on a sheet of its own, zero around it as in the
+        convolution's padding. shape: (images, H, W) of these sheets, at [T]: the cells' places on them. (A
+        convolution's launch costs the host several times a matrix product's, and one per image added up.)"""
+        y = F.gelu(F.linear(self.norm(x), self.c1.weight.flatten(1), self.c1.bias))
+        sheets = y.new_zeros(math.prod(shape), y.shape[-1]).index_copy_(0, at, y)
+        y = self.c2(sheets.view(*shape, -1).permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        y = F.gelu(y.reshape(-1, y.shape[-1]).index_select(0, at))
+        return x + F.linear(y, self.c3.weight.flatten(1), self.c3.bias)
 
 
 class Attention(nn.Module):
@@ -182,21 +194,25 @@ class Reader(nn.Module):
         """grids: list of [h, w, d_vis] tower features (one per sample); Ks: target K per sample;
         q [B, Tq, d] question vectors. Returns (embeds list of [K_i, d_rwkv],
         state list (per state layer) of lists [K_i, d_rwkv])."""
+        # All images at once, their cells in a row: what is done per image is launched per image, forward and backward.
         dev = q.device
-        toks, feats = [], []
-        for g, K in zip(grids, Ks):
-            h, w, _ = g.shape
-            f = self.vis_in(g.float().to(dev))                      # [h, w, d]
-            gh, gw = grid_for(K, h, w)   # look_tokens(K, h, w) tokens
-            x = F.adaptive_avg_pool2d(f.permute(2, 0, 1)[None], (gh, gw))
-            x = self.base(x)[0].permute(1, 2, 0).reshape(gh * gw, self.d)
-            toks.append(x + sincos_2d(gh, gw, self.d, dev))
-            feats.append(f.reshape(h * w, self.d) + sincos_2d(h, w, self.d, dev))
-        x, x_mask, at = _pad(toks)
-        f, f_mask, _ = _pad(feats)
+        full = [tuple(g.shape[:2]) for g in grids]
+        size = [grid_for(K, h, w) for K, (h, w) in zip(Ks, full)]   # look_tokens(K, h, w) cells
+        n_full, n = ([h * w for h, w in s] for s in (full, size))
+        f = self.vis_in(torch.cat([g.flatten(0, 1).to(dev) for g in grids]).float())
+        x = torch.cat([t if a == b else
+                       F.adaptive_avg_pool2d(t.view(*a, -1).permute(2, 0, 1)[None], b)[0].flatten(1).t()
+                       for t, a, b in zip(f.split(n_full), full, size)])
+        H, W = (max(side) for side in zip(*size))
+        cells = torch.cat([(torch.arange(i * H, i * H + h)[:, None] * W + torch.arange(w)).flatten()
+                           for i, (h, w) in enumerate(size)])
+        cells = upload(cells, dev)
+        for block in self.base:
+            x = block(x, cells, (len(size), H, W))
+        x, x_mask, at = _pad(x + sincos_2d(size, self.d, dev), n)
+        f, f_mask, _ = _pad(f + sincos_2d(full, self.d, dev), n_full)
         for layer in self.refine:
             x = layer(x, x_mask, q, q_mask, f, f_mask)
-        n = [t.shape[0] for t in toks]
         # One gather for all images: a slice per image has a backward that fills and adds a tensor of the whole batch.
         images = lambda t: list(t.reshape(-1, t.shape[-1]).index_select(0, at).split(n))   # noqa: E731
         return images(self.out(x)), [images(head(x)) for head in self.state_heads]
@@ -218,16 +234,16 @@ def mix_grads(g, hidden):
     return torch.stack([(g * F.layer_norm(x.float(), x.shape[-1:])).sum() for x in hidden])
 
 
-def _pad(seqs):
-    """Sequences [n_i, d] as one [B, L, d] tensor with zeros to the right, the mask [B, L] of the places they take and
-    these places in order (rows of [B * L, d]). One copy for all: assigning them one by one has a backward that copies
-    the gradient of the whole tensor for each."""
-    B, L, d = len(seqs), max(s.shape[0] for s in seqs), seqs[0].shape[-1]
-    at = torch.cat([torch.arange(i * L, i * L + s.shape[0]) for i, s in enumerate(seqs)])
+def _pad(x, n):
+    """Sequences of n[i] rows that follow each other in x, as one [B, L, d] tensor with zeros to the right, the mask
+    [B, L] of the places they take and these places in order (rows of [B * L, d]). One copy for all: assigning them one
+    by one has a backward that copies the gradient of the whole tensor for each."""
+    B, L, d = len(n), max(n), x.shape[-1]
+    at = torch.cat([torch.arange(i * L, i * L + k) for i, k in enumerate(n)])
     mask = torch.zeros(B * L, dtype=torch.bool)
     mask[at] = True
-    at, mask = upload(at, seqs[0].device), upload(mask.view(B, L), seqs[0].device)
-    return seqs[0].new_zeros(B * L, d).index_copy_(0, at, torch.cat(seqs)).view(B, L, d), mask, at
+    at, mask = upload(at, x.device), upload(mask.view(B, L), x.device)
+    return x.new_zeros(B * L, d).index_copy_(0, at, x).view(B, L, d), mask, at
 
 
 class ImageBoundary(nn.Module):

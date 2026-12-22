@@ -3,6 +3,7 @@
 Image context acts at image positions only; stateful prefill equals GPT mode; split prefill equals one pass;
 stateful generation equals re-running the prefix; the loss reaches every reader tensor; checkpoints round-trip.
 """
+import math
 import random
 import threading
 import time
@@ -19,7 +20,7 @@ from rwkvtune.models.rwkv7.model import RWKV7Model
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
 from rwkvtune.vision.reader.export import build_reader, reader_config
-from rwkvtune.vision.reader.modules import ImageLoRA, Reader
+from rwkvtune.vision.reader.modules import Bottleneck, ImageLoRA, Reader, grid_for
 from rwkvtune.vision.reader.train import accumulate, grow_lora, lr_at, official_tokenizer
 
 L, C, FFN = 3, 128, 256
@@ -189,6 +190,50 @@ def test_stateful_generation_matches_rerunning_the_prefix(rwkv, tok):
             j += has
             slow.append(tok.decode(out).split('\n\n')[0].strip())
     assert fast == slow
+
+
+def test_bottleneck_is_the_plain_convolution_on_each_image():
+    """Its 1 x 1 convolutions are matrix products over the cells of all images, its 3 x 3 one runs on sheets with zeros
+    around every image: the function and the gradients of the three convolutions on each image by itself."""
+    torch.manual_seed(0)
+    block, sizes = Bottleneck(12, mid=5).double(), [(3, 5), (4, 2), (1, 6), (4, 5)]
+    images = [torch.randn(1, 12, h, w, dtype=torch.float64) for h, w in sizes]
+    weight = [torch.randn(1, 12, h, w, dtype=torch.float64) for h, w in sizes]
+
+    def plain(x):
+        y = block.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        gelu = torch.nn.functional.gelu
+        return x + block.c3(gelu(block.c2(gelu(block.c1(y)))))
+
+    def cells(images):
+        return torch.cat([x[0].flatten(1).t() for x in images])
+
+    want = cells([plain(x) for x in images])
+    (want * cells(weight)).sum().backward()
+    grads = [p.grad.clone() for p in block.parameters()]
+    block.zero_grad()
+    at = torch.cat([(torch.arange(i * 4, i * 4 + h)[:, None] * 6 + torch.arange(w)).flatten() for i, (h, w) in enumerate(sizes)])
+    got = block(cells(images), at, (4, 4, 6))
+    (got * cells(weight)).sum().backward()
+    torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+    for p, g in zip(block.parameters(), grads):
+        torch.testing.assert_close(p.grad, g, rtol=1e-12, atol=1e-12)
+
+
+def test_reader_reads_every_image_as_if_it_were_alone():
+    """Images of other shapes in the batch change nothing: pooling, position codes, the convolutions' borders, padding."""
+    torch.manual_seed(1)
+    reader = Reader(rwkv_layers=2, d_rwkv=32, d_vis=16, d=32, n_refine=2, heads=2, state_layers=(1,))
+    torch.nn.init.normal_(reader.state_heads[0].weight)
+    sizes, Ks = [(13, 16), (4, 30), (22, 9), (1, 7)], [64, 1764, 100, 1764]
+    grids, q = [torch.randn(h, w, 16) for h, w in sizes], torch.randn(4, 6, 32)
+    mask = torch.arange(6)[None] < torch.tensor([6, 3, 1, 5])[:, None]
+    out, state = reader(grids, Ks, q, mask)
+    for i, (g, K) in enumerate(zip(grids, Ks)):
+        one, one_state = reader([g], [K], q[i:i + 1], mask[i:i + 1])
+        assert one[0].shape[0] == math.prod(grid_for(K, *g.shape[:2]))
+        torch.testing.assert_close(out[i], one[0], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(state[0][i], one_state[0][0], rtol=1e-4, atol=1e-5)
 
 
 def test_image_tokens_are_the_cells_the_reader_returns(rwkv, tok):
