@@ -19,7 +19,8 @@ from rwkvtune.training.grpo_config import GRPOConfig
 from rwkvtune.training.grpo.lightning_module import GRPOLightningModule
 from rwkvtune.training.grpo.dataset import create_grpo_dataloader, GRPODataBuffer
 from rwkvtune.training.grpo.advantage import AdvantageCalculator
-from rwkvtune.training.resume import nothing_trained_since_resume
+from rwkvtune.peft.peft_model import merged_state_dict
+from rwkvtune.training.resume import NothingToResume, load_run_weights, nothing_trained_since_resume
 from rwkvtune.data.tokenizers import get_tokenizer
 
 # HuggingFace Dataset support
@@ -177,7 +178,7 @@ class GRPOTrainingCallback(Callback):
             print(f"Warning: Save failed: {e}")
             print(f"  Falling back to weights-only save...")
             save_path = os.path.join(config.proj_dir, f"{checkpoint_name}.pth")
-            torch.save(pl_module.model.state_dict(), save_path)
+            torch.save(merged_state_dict(pl_module.model), save_path)
             print(f"Weights saved to: {save_path}")
         else:
             # Save PyTorch Lightning complete checkpoint (for resume)
@@ -257,7 +258,7 @@ class GRPOTrainingCallback(Callback):
                 save_path = os.path.join(
                     self.config.proj_dir, f"{checkpoint_name}.pth"
                 )
-                torch.save(pl_module.model.state_dict(), save_path)
+                torch.save(merged_state_dict(pl_module.model), save_path)
                 print(f"Model saved to: {save_path}")
 
 
@@ -737,6 +738,8 @@ class GRPOTrainer:
                 if rank == 0:
                     print(f"  [DEBUG] Metadata load path: {metadata_path}")
 
+                if os.path.isdir(metadata_path):
+                    raise NothingToResume(ckpt_path)
                 checkpoint = torch.load(metadata_path, map_location='cpu', weights_only=False)
 
                 # Get processed sample count
@@ -763,19 +766,20 @@ class GRPOTrainer:
                 # Load model weights
                 print("  Loading model weights...")
                 if os.path.isdir(ckpt_path):
-                    pass
+                    # DeepSpeed restores the weights together with its optimizer state at the first step that trains.
+                    # If it cannot, the run stops there: it would go on from the weights it was created with.
+                    self.lightning_module.resume_weights_too = True
                 else:
                     if 'state_dict' in checkpoint:
                         state_dict = checkpoint['state_dict']
                     else:
                         print("Warning: 'state_dict' not found, assuming weights-only file")
                         state_dict = checkpoint
-                    self.lightning_module.load_state_dict(state_dict, strict=False)
+                    load_run_weights(self.lightning_module, state_dict, ckpt_path)
                     print("Model weights loaded")
 
-            except Exception as e:
-                print(f"Error loading checkpoint: {e}")
-                print("  Starting training from scratch...")
+            except NothingToResume:
+                print(f"No checkpoint in {ckpt_path}: training starts from the beginning")
 
         # Start training
         print(f"\n{'='*80}")
@@ -817,7 +821,7 @@ class GRPOTrainer:
             print(f"  Falling back to weights-only save...")
             os.makedirs(output_dir, exist_ok=True)
             save_path = os.path.join(output_dir, "final_model.pth")
-            torch.save(self.lightning_module.model.state_dict(), save_path)
+            torch.save(merged_state_dict(self.lightning_module.model), save_path)
             print(f"Weights saved to: {save_path}")
 
     def _create_trainer(self) -> Trainer:

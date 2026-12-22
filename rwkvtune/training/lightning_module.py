@@ -19,7 +19,7 @@ except ImportError:
     print("DeepSpeed not available, using standard PyTorch optimizer")
 
 from rwkvtune.models.rwkv7 import RWKV7Model
-from rwkvtune.training.resume import restore_optimizer_state
+from rwkvtune.training.resume import ResumeHooks
 from rwkvtune.utils.robust_loss import criterion
 
 class L2Wrap(torch.autograd.Function):
@@ -40,7 +40,7 @@ class L2Wrap(torch.autograd.Function):
         gy.scatter_(-1, ids, maxx * factor)
         return (grad_output, gy)
 
-class RWKV7LightningModule(pl.LightningModule):
+class RWKV7LightningModule(ResumeHooks, pl.LightningModule):
     """
     RWKV7 Lightning Module
 
@@ -81,21 +81,6 @@ class RWKV7LightningModule(pl.LightningModule):
         if getattr(config, 'use_lora', False):
             self.strict_loading = False
 
-    def set_skip_steps(self, steps: int):
-        """Set steps to skip (for resume training)"""
-        self.skip_until_step = steps
-
-    def set_resume_checkpoint_path(self, path: str):
-        """Set checkpoint path for resume (lazy optimizer loading)"""
-        self.resume_checkpoint_path = path
-
-    def set_resume_model_weights_path(self, path: str):
-        self.resume_model_weights_path = path
-
-    def set_disable_optimizer_resume(self, disable: bool = True):
-        """Disable optimizer state resume (for elastic resume when world size changes)"""
-        self.disable_optimizer_resume = disable
-
     def on_save_checkpoint(self, checkpoint):
         """Save extra state to checkpoint"""
         # Save total samples seen for elastic resume
@@ -129,18 +114,6 @@ class RWKV7LightningModule(pl.LightningModule):
                 for k in keys_to_remove:
                     del state_dict[k]
 
-    def _reload_optimizer_state(self):
-        """Lazy load optimizer state"""
-        if not self.resume_checkpoint_path:
-            return
-
-        if self.disable_optimizer_resume:
-            self.resume_checkpoint_path = None
-            return
-
-        path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
-        restore_optimizer_state(self.trainer, path)
-
     def forward(self, idx, lengths=None):
         """Forward pass. lengths: tokens of every row of a batch padded on the right (``models/rwkv7/packed.py``)."""
         return self.model(idx) if lengths is None else self.model(idx, lengths=lengths)
@@ -156,12 +129,7 @@ class RWKV7LightningModule(pl.LightningModule):
             return dummy_loss
 
         # 2. Lazy load optimizer: load when real training starts
-        if self.global_step == self.skip_until_step and self.resume_checkpoint_path:
-            if self.resume_model_weights_path:
-                state_dict = torch.load(self.resume_model_weights_path, map_location='cpu', weights_only=False)
-                self.load_state_dict(state_dict, strict=False)
-                self.resume_model_weights_path = None
-            self._reload_optimizer_state()
+        self._resume_before_first_trained_step()
 
         return self._compute_loss(batch)
 

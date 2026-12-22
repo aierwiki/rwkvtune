@@ -14,6 +14,8 @@ from rwkvtune.training.sft_config import SFTConfig
 from rwkvtune.training.lightning_module import RWKV7LightningModule
 from rwkvtune.training.lightning_module_infctx import RWKV7InfctxLightningModule
 from rwkvtune.training.callbacks import TrainingCallback
+from rwkvtune.peft.peft_model import merged_state_dict
+from rwkvtune.training.resume import NothingToResume, load_run_weights, weights_file
 from rwkvtune.models.rwkv7.operators import load_wkv_operator
 from rwkvtune.models.rwkv7.packed import packing
 
@@ -814,6 +816,8 @@ class SFTTrainer:
                     if rank == 0:
                         print(f"   [DEBUG] DeepSpeed checkpoint dir, metadata load path: {metadata_path}")
 
+                if os.path.isdir(metadata_path):
+                    raise NothingToResume(ckpt_path)
                 checkpoint = torch.load(metadata_path, map_location='cpu', weights_only=False)
 
                 # 2.1 Read old checkpoint config (for elastic resume)
@@ -894,18 +898,23 @@ class SFTTrainer:
                     #   rwkv7-batchXX/
                     #     trainer_state.ckpt        (Lightning/DeepSpeed training state)
                     #     model.pth                 (rank0 exported loadable weights)
-                    # For DeepSpeed dir, prefer restoring weights from model.pth for Elastic Resume。
-                    model_pth = os.path.join(os.path.dirname(ckpt_path), 'model.pth') if ckpt_path.endswith('trainer_state.ckpt') else os.path.join(ckpt_path, 'model.pth')
-                    if os.path.isfile(model_pth):
-                        state_dict = torch.load(model_pth, map_location='cpu', weights_only=False)
-                        self.lightning_module.load_state_dict(state_dict, strict=False)
-                        self.lightning_module.set_resume_model_weights_path(model_pth)
-                        print(f"✅ Model weights loaded (from {model_pth})")
-                    else:
-                        print(
-                            f"⚠️  Loadable weights file not found: {model_pth}. "
-                            f"DeepSpeed sharded checkpoint dir does not support direct weight restore here。"
+                    #     adapter_model.bin         (what a LoRA run trains)
+                    # DeepSpeed restores the weights together with its optimizer state, which it cannot do once the number
+                    # of devices has changed: the weights then come from the file beside its directory.
+                    folder = os.path.dirname(ckpt_path) if ckpt_path.endswith('trainer_state.ckpt') else ckpt_path
+                    weights = weights_file(folder, self.lightning_module)
+                    if weights:
+                        load_run_weights(self.lightning_module, weights, weights)
+                        self.lightning_module.set_resume_model_weights_path(weights)
+                        print(f"✅ Model weights loaded (from {weights})")
+                    elif elastic_mode:
+                        raise FileNotFoundError(
+                            f"Cannot resume from {ckpt_path} on another number of devices: there is no model.pth or "
+                            f"adapter_model.bin in {folder} to take the weights from"
                         )
+                    else:
+                        self.lightning_module.resume_weights_too = True
+                        print(f"   No weights file in {folder}: DeepSpeed restores the weights with its optimizer state")
                 else:
                     # Standard .ckpt file or .bin weights file
                     if 'state_dict' in checkpoint:
@@ -915,15 +924,12 @@ class SFTTrainer:
                         print("⚠️  Checkpoint missing 'state_dict', Assuming file is state_dict itself (LoRA weights only)")
                         state_dict = checkpoint
                     
-                    # Remove 'model.' prefix (if exists)
-                    # LightningModule state_dict keys are usually "model.xxx" or "xxx"
-                    # Our LightningModule has self.model
-                    self.lightning_module.load_state_dict(state_dict, strict=False)
+                    # The names are the module's ("model.xxx", a Lightning checkpoint) or the model's (an adapter file)
+                    load_run_weights(self.lightning_module, state_dict, ckpt_path)
                     print("✅ Model weights loaded")
 
-            except Exception as e:
-                print(f"❌ Failed to load checkpoint: {e}")
-                print("   Will start training from scratch...")
+            except NothingToResume:
+                print(f"📂 No checkpoint in {ckpt_path}: training starts from the beginning")
 
         # Start training
         self.trainer.fit(self.lightning_module, dataloader)
@@ -985,7 +991,7 @@ class SFTTrainer:
             os.makedirs(output_dir, exist_ok=True)
             state_dict = {
                 (k[len("model."):] if k.startswith("model.") else k): v
-                for k, v in self.lightning_module.state_dict().items()
+                for k, v in merged_state_dict(self.lightning_module).items()
             }
             
             save_path = os.path.join(output_dir, "final_model.pth")

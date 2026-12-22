@@ -17,6 +17,8 @@ from rwkvtune.training.pretrain_config import PretrainConfig
 from rwkvtune.training.lightning_module import RWKV7LightningModule
 from rwkvtune.training.lightning_module_infctx import RWKV7InfctxLightningModule
 from rwkvtune.training.callbacks import TrainingCallback
+from rwkvtune.peft.peft_model import merged_state_dict
+from rwkvtune.training.resume import NothingToResume, load_run_weights, weights_file
 from rwkvtune.models.rwkv7.operators import load_wkv_operator
 from rwkvtune.models.rwkv7.packed import packing
 
@@ -481,6 +483,8 @@ class PretrainTrainer:
                 if rank == 0:
                     print(f"  [DEBUG] DeepSpeed checkpoint directory, metadata path: {metadata_path}")
 
+                if os.path.isdir(metadata_path):
+                    raise NothingToResume(ckpt_path)
                 checkpoint = torch.load(metadata_path, map_location='cpu', weights_only=False)
 
                 saved_devices = checkpoint.get('devices', None)
@@ -526,25 +530,28 @@ class PretrainTrainer:
 
                 print("  Loading model weights...")
                 if os.path.isdir(ckpt_path):
+                    # DeepSpeed restores the weights together with its optimizer state, which it cannot do once the number
+                    # of devices has changed: the weights then come from the file beside its directory.
                     base_dir = os.path.dirname(ckpt_path) if ckpt_path.endswith('trainer_state.ckpt') else ckpt_path
-                    model_pth = os.path.join(base_dir, 'model.pth')
-                    if os.path.isfile(model_pth):
-                        state_dict = torch.load(model_pth, map_location='cpu', weights_only=False)
-                        if hasattr(self.lightning_module, 'model'):
-                            self.lightning_module.model.load_state_dict(state_dict, strict=False)
-                        else:
-                            self.lightning_module.load_state_dict(state_dict, strict=False)
-                        print(f"Model weights loaded from {model_pth}")
+                    weights = weights_file(base_dir, self.lightning_module)
+                    if weights:
+                        load_run_weights(self.lightning_module, weights, weights)
+                        self.lightning_module.set_resume_model_weights_path(weights)
+                        print(f"Model weights loaded from {weights}")
+                    elif elastic_mode:
+                        raise FileNotFoundError(
+                            f"Cannot resume from {ckpt_path} on another number of devices: there is no model.pth or "
+                            f"adapter_model.bin in {base_dir} to take the weights from"
+                        )
                     else:
-                        print(f"Warning: Weights file not found: {model_pth}")
+                        self.lightning_module.resume_weights_too = True
+                        print(f"  No weights file in {base_dir}: DeepSpeed restores the weights with its optimizer state")
                 else:
-                    state_dict = checkpoint['state_dict']
-                    self.lightning_module.load_state_dict(state_dict, strict=False)
+                    load_run_weights(self.lightning_module, checkpoint['state_dict'], ckpt_path)
                     print("Model weights loaded")
 
-            except Exception as e:
-                print(f"Error loading checkpoint: {e}")
-                print("  Starting training from scratch...")
+            except NothingToResume:
+                print(f"No checkpoint in {ckpt_path}: training starts from the beginning")
 
         # Start training
         self.trainer.fit(self.lightning_module, dataloader)
@@ -584,7 +591,7 @@ class PretrainTrainer:
             os.makedirs(output_dir, exist_ok=True)
             state_dict = {
                 (k[len("model."):] if k.startswith("model.") else k): v
-                for k, v in self.lightning_module.state_dict().items()
+                for k, v in merged_state_dict(self.lightning_module).items()
             }
             save_path = os.path.join(output_dir, "final_model.pth")
             torch.save(state_dict, save_path)

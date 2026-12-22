@@ -268,7 +268,7 @@ class GRPOLightningModule(pl.LightningModule):
       return
       
     path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
-    restore_optimizer_state(self.trainer, path)
+    restore_optimizer_state(self.trainer, path, getattr(self, 'resume_weights_too', False))
 
   
   def setup(self, stage: str):

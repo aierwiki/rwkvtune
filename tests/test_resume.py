@@ -3,7 +3,10 @@
 Before 2026-12-22 a run resumed from an epoch's checkpoint wrote that checkpoint again when it had skipped to the end of that
 epoch, with the optimizer of the skipped steps, and then restored its optimizer from there: all moments were lost, in the run
 and in the file, without a word. Where the moments were restored, the first step used the learning rate of the step before.
-And every skipped step put a loss of 0 into the records."""
+And every skipped step put a loss of 0 into the records.
+
+A run of infinite-context training could not be resumed at all before 2026-12-23: its module lacked two of the hooks that
+the trainers call, and the steps it passes over have no loss for the callback."""
 import json
 import shutil
 import types
@@ -22,6 +25,7 @@ from rwkvtune.training.sft_trainer import SFTTrainer
 from test_training_fixes import tiny_rwkv, token_rows
 
 TRAINERS = {'sft': (SFTTrainer, SFTConfig), 'pretrain': (PretrainTrainer, PretrainConfig)}
+MODES = {'standard': {}, 'infctx': dict(train_type='infctx', chunk_ctx=8)}
 
 
 def fit(kind, out, resume=None, **options):
@@ -43,6 +47,7 @@ def losses(directory):
     return [json.loads(line)['loss'] for line in (directory / 'loss_data.jsonl').read_text().splitlines()]
 
 
+@pytest.mark.parametrize('mode', MODES)
 @pytest.mark.parametrize('kind', TRAINERS)
 @pytest.mark.parametrize('options, at, end', [
     (dict(epoch_save=1), 'rwkv7-epoch1', 'rwkv7-epoch2'),
@@ -51,7 +56,10 @@ def losses(directory):
     (dict(epoch_save=0, save_every_n_batches=4), 'rwkv7-batch4', 'rwkv7-batch12'),     # inside the first epoch
     (dict(epoch_save=1, save_every_n_batches=3), 'rwkv7-batch6', 'rwkv7-epoch2'),      # a batch's name for the epoch's end
 ])
-def test_a_resumed_run_is_the_uninterrupted_one(kind, options, at, end, tmp_path):
+def test_a_resumed_run_is_the_uninterrupted_one(kind, mode, options, at, end, tmp_path):
+    if mode == 'infctx' and 'accumulate_grad_batches' in options:
+        pytest.skip('infinite-context training steps its optimizer itself: Lightning does not accumulate for it')
+    options = {**options, **MODES[mode]}
     whole, resumed = tmp_path / 'whole', tmp_path / 'resumed'
     fit(kind, whole, **options)
     shutil.copytree(whole / at, resumed / at)

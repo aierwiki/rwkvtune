@@ -440,7 +440,7 @@ config = SFTConfig(
 | `precision` | str | bf16 | Training precision |
 | `strategy` | str | auto | Training strategy (auto / ddp / deepspeed_stage_2 / deepspeed_stage_3) |
 | `train_type` | str | normal | Training mode (normal / infctx) |
-| `resume_from_checkpoint` | str | None | Checkpoint path for resuming |
+| `resume_from_checkpoint` | str | None | Checkpoint path for resuming. A checkpoint that cannot be read or does not fit the model is an error; a directory that holds no checkpoint yet starts the run from the beginning |
 | `report_to` | str | "" | Logging backend (swanlab / tensorboard / empty string) |
 
 **Fused kernels (CUDA and ROCm, bf16, opt-in by environment variable):** same outputs, faster; anything they do not cover

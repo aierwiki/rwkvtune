@@ -34,7 +34,7 @@ except ImportError:
 
 from rwkvtune.models.rwkv7.model_infctx import RWKV7Infctx
 from rwkvtune.models.rwkv7.infctx_module import BlockStateList
-from rwkvtune.training.resume import restore_optimizer_state
+from rwkvtune.training.resume import ResumeHooks
 from rwkvtune.utils.robust_loss import criterion
 
 class L2Wrap(torch.autograd.Function):
@@ -60,7 +60,7 @@ class L2Wrap(torch.autograd.Function):
 
         return grad_output, gy
 
-class RWKV7InfctxLightningModule(pl.LightningModule):
+class RWKV7InfctxLightningModule(ResumeHooks, pl.LightningModule):
     """
     RWKV7 Infinite Context Lightning Module
 
@@ -128,22 +128,6 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
         if getattr(config, 'use_lora', False):
             self.strict_loading = False
 
-    def set_skip_steps(self, steps: int):
-        """Set steps to skip (for resume training)"""
-        self.skip_until_step = steps
-
-    def set_resume_checkpoint_path(self, path: str):
-        """Set checkpoint path for resume (lazy optimizer loading)"""
-        self.resume_checkpoint_path = path
-
-    def _reload_optimizer_state(self):
-        """Lazy load optimizer state"""
-        if not self.resume_checkpoint_path:
-            return
-
-        path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
-        restore_optimizer_state(self.trainer, path)
-
     def forward(self, idx, last_shift_states, last_wkv_states):
         """
         Forward pass
@@ -184,8 +168,7 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
             return None
 
         # 2. Lazy load optimizer
-        if self.global_step == self.skip_until_step and self.resume_checkpoint_path:
-            self._reload_optimizer_state()
+        self._resume_before_first_trained_step()
 
         if self.truncated_bptt:
             return self._training_step_truncated(batch, batch_idx)

@@ -13,6 +13,7 @@ from lightning.pytorch.plugins.io import TorchCheckpointIO
 from lightning.pytorch.strategies import Strategy
 
 from rwkvtune.models.rwkv7.config import SimpleTrainConfig
+from rwkvtune.peft.peft_model import merge_lora
 from rwkvtune.training.resume import nothing_trained_since_resume
 from rwkvtune.utils.background_save import BackgroundSaver
 
@@ -215,9 +216,11 @@ class TrainingCallback(Callback):
         config = self.config
         
         if isinstance(outputs, dict):
-            loss = outputs['loss']
+            loss = outputs.get('loss')
         else:
             loss = outputs
+        if loss is None:   # a step that a resumed run passes over, where the module steps its optimizer itself
+            loss = torch.zeros((), device=pl_module.device)
         
         # Multi-GPU sync (all_reduce is collective operation)
         if trainer.world_size > 1:
@@ -461,6 +464,8 @@ class TrainingCallback(Callback):
                             state_dict = {k[len('_forward_module.'):]: v for k, v in state_dict.items()}
                         while any(k.startswith('net.') for k in state_dict.keys()):
                             state_dict = {k[4:]: v for k, v in state_dict.items()}
+                        # by the names of the base model, a LoRA merged: what from_pretrained and a resumed run read
+                        state_dict = merge_lora(state_dict, pl_module.model)
 
                         save_dtype = str(getattr(config, 'precision', 'fp32')).lower()
                         if save_dtype == 'bf16':

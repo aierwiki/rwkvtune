@@ -358,7 +358,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `precision` | str | bf16 | 训练精度 |
 | `strategy` | str | auto | 训练策略 |
 | `train_type` | str | normal | normal / infctx |
-| `resume_from_checkpoint` | str | None | 续训路径 |
+| `resume_from_checkpoint` | str | None | 续训路径。存档读不了或与模型对不上会报错；目录里还没有存档时从头开始训练 |
 | `report_to` | str | "" | 日志工具 |
 
 **融合内核（CUDA 和 ROCm，bf16，用环境变量打开）：** 输出相同，更快；覆盖不到的情况自动走原来的代码。
