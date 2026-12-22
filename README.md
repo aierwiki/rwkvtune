@@ -294,6 +294,8 @@ trainer = PretrainTrainer(
 trainer.train()
 ```
 
+The trainer trains the model it is given, from the weights that model has. To pretrain from random initial values, give it a model made with `AutoModel.from_config(config)`.
+
 ## CLI Tools
 
 ### rwkvtune-create-hub -- Create Standard Model Directory

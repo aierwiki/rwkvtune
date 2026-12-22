@@ -464,7 +464,9 @@ class GRPOTrainer:
             self.lightning_module.model = self.model
             print("Using LoRA model (contains adapter layers)")
         else:
-            self.lightning_module.model.load_state_dict(self.model.state_dict(), strict=False)
+            # Every tensor of the model given (strict): a model that does not fit, one that has LoRA layers and no
+            # peft_config say, left the module with random values where the names differed.
+            self.lightning_module.model.load_state_dict(self.model.state_dict())
 
             # Load reference model weights (only needed when not using PEFT)
             if self.config.beta > 0.0 and self.lightning_module.ref_model is not None:
@@ -472,9 +474,9 @@ class GRPOTrainer:
                     print(f"Loading reference model: {self.config.ref_model_path}")
                     from rwkvtune import AutoModel
                     ref_model = AutoModel.from_pretrained(self.config.ref_model_path)
-                    self.lightning_module.ref_model.load_state_dict(ref_model.state_dict(), strict=False)
+                    self.lightning_module.ref_model.load_state_dict(ref_model.state_dict())
                 else:
-                    self.lightning_module.ref_model.load_state_dict(self.model.state_dict(), strict=False)
+                    self.lightning_module.ref_model.load_state_dict(self.model.state_dict())
 
         # Set RWKV_DEVICE environment variable based on config
         if self.config.accelerator == "cpu":

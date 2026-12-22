@@ -81,17 +81,23 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
         super().__init__()
         self.config = config
         self.model = RWKV7Infctx(config)
+        lora = {}
         if model is not None:
-            # Copy base weights from the source model. When the source is a
-            # PeftModel, strip the PEFT prefix so base weights land correctly;
-            # LoRA weights themselves are fresh (new adapter) and applied below.
-            sd = model.state_dict()
-            sd = {k.replace("base_model.model.", ""): v for k, v in sd.items()}
-            self.model.load_state_dict(sd, strict=False)
+            # The weights of the model given, every one of them. A model with LoRA layers has the tensors of the layers they
+            # wrap as ``base_layer``: under those names they were not taken, those layers kept random values, and the LoRA
+            # the model had was dropped, all without a word.
+            state = {k.replace("base_model.model.", ""): v for k, v in model.state_dict().items()}
+            lora = {k: v for k, v in state.items() if 'lora_' in k.lower()}
+            self.model.load_state_dict({k.replace('.base_layer.', '.'): v for k, v in state.items() if k not in lora})
+            if lora_config is None:
+                lora_config = getattr(model, '_peft_config', None)
         if lora_config is not None:
             from rwkvtune.peft import LoraConfig as _LoraConfig, get_peft_model as _get_peft_model
             lc = lora_config if isinstance(lora_config, _LoraConfig) else _LoraConfig(**lora_config)
             self.model = _get_peft_model(self.model, lc)
+        if lora:
+            from rwkvtune.peft.peft_model import load_adapter
+            load_adapter(self.model, lora, "the LoRA of the model given")
         # Loss function (ignore_index=-100 ignores padding/prompt)
         self.criterion = criterion(getattr(config, 'robust_loss', None))
 

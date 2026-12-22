@@ -147,7 +147,9 @@ class PretrainTrainer:
 
         config = self.config
 
-        # Create Lightning module
+        # Create Lightning module. It trains the model that was given, from the weights that model has. (Until 2026-12-23 it
+        # trained a new model of the same shape from random initial values, and the weights given were never used: to
+        # pretrain from nothing, give a model made with AutoModel.from_config.)
         print("Initializing model...")
         if config.train_type == 'infctx':
             print(f"Using infinite context training mode (train_type={config.train_type})")
@@ -155,7 +157,10 @@ class PretrainTrainer:
             print(f"Loading RWKV7 infinite context operator...")
             from rwkvtune.models.rwkv7.operators import load_cuda_operator_infctx
             load_cuda_operator_infctx()
-            self.lightning_module = RWKV7InfctxLightningModule(config)
+            self.lightning_module = RWKV7InfctxLightningModule(
+                config, model=self.model,
+                lora_config=(self.lora_config if getattr(config, 'use_lora', False) else None),
+            )
         else:
             print(f"Using standard training mode (train_type={config.train_type})")
             device_type = 'cpu' if config.accelerator == 'cpu' else (
@@ -166,22 +171,16 @@ class PretrainTrainer:
             except Exception as e:
                 print(f"[WARN] {device_type} operator load failed ({e}); using CPU operator")
                 load_wkv_operator(device='cpu', for_inference=False, head_size=config.head_size_a)
-            self.lightning_module = RWKV7LightningModule(config)
+            self.lightning_module = RWKV7LightningModule(config, model=self.model)
 
-        # Load pretrained weights
+        # Weights to start from instead of the model's own (config.load_model, the older way). A file that is not there, a
+        # tensor that is missing or one that is not the model's is an error: it used to be passed over without a word.
         load_model_path = getattr(config, 'load_model', None)
-        if load_model_path and os.path.exists(load_model_path):
+        if load_model_path:
             print(f"Loading pretrained model: {load_model_path}")
             state_dict = torch.load(load_model_path, map_location="cpu")
-
-            # Add model. prefix if needed
-            new_state_dict = {}
-            for k, v in state_dict.items():
-                if not k.startswith("model."):
-                    new_state_dict[f"model.{k}"] = v
-                else:
-                    new_state_dict[k] = v
-            self.lightning_module.load_state_dict(new_state_dict, strict=False)
+            self.lightning_module.model.load_state_dict(
+                {(k[len("model."):] if k.startswith("model.") else k): v for k, v in state_dict.items()})
 
         print(f"\nModel parameters: {sum(p.numel() for p in self.lightning_module.parameters()) / 1e6:.2f}M")
         print(f"Trainable parameters: {sum(p.numel() for p in self.lightning_module.parameters() if p.requires_grad) / 1e6:.2f}M")

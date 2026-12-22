@@ -237,6 +237,8 @@ trainer = PretrainTrainer(model="/path/to/model", args=config, train_dataset=dat
 trainer.train()
 ```
 
+训练器训练的就是传入的模型，从它现有的权重开始。要从随机初始值预训练，传入 `AutoModel.from_config(config)` 建出的模型。
+
 ## CLI 工具
 
 ### rwkvtune-create-hub -- 创建标准模型目录
