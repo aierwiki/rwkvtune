@@ -27,6 +27,7 @@ except ImportError:
 from rwkvtune.models.rwkv7 import RWKV7Model
 from rwkvtune.training.grpo.loss import get_loss_function
 from rwkvtune.training.grpo.utils import selective_log_softmax
+from rwkvtune.training.resume import restore_optimizer_state
 
 
 # ========== Memory and Time Monitoring Tools ==========
@@ -266,35 +267,8 @@ class GRPOLightningModule(pl.LightningModule):
     if not self.resume_checkpoint_path:
       return
       
-    print(f"\n[SWITCH] [Resume] Re-loading optimizer state from: {self.resume_checkpoint_path}")
-    
-    # Check if this is a pure weights file (e.g. adapter_model.bin)
-    try:
-      if not os.path.isdir(self.resume_checkpoint_path):
-        checkpoint = torch.load(self.resume_checkpoint_path, map_location='cpu')
-        if 'optimizer_states' not in checkpoint:
-          print("[WARN] [Resume] Checkpoint lacks 'optimizer_states'. Skipping optimizer load (Weights only mode).")
-          self.resume_checkpoint_path = None
-          return
-    except Exception as e:
-      print(f"[WARN] [Resume] Error checking checkpoint type: {e}. Proceeding with standard load...")
-
-    try:
-      # Use Strategy to load checkpoint (compatible with DeepSpeed and normal mode)
-      self.trainer.strategy.load_checkpoint(self.resume_checkpoint_path)
-      print("[OK] [Resume] Optimizer state loaded successfully!")
-    except Exception as e:
-      print(f"[ERROR] [Resume] Failed to load optimizer state: {e}")
-      # attempt fallback
-      try:
-        checkpoint = torch.load(self.resume_checkpoint_path, map_location=self.device)
-        if "optimizer_states" in checkpoint:
-          self.trainer.strategy.load_optimizer_state_dict(checkpoint)
-          print("[OK] [Resume] Optimizer state loaded manually!")
-      except Exception as e2:
-        print(f"[ERROR] [Resume] Manual load failed too: {e2}")
-    
-    self.resume_checkpoint_path = None  # Prevent duplicate loading
+    path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
+    restore_optimizer_state(self.trainer, path)
 
   
   def setup(self, stage: str):

@@ -35,6 +35,7 @@ except ImportError:
 
 from rwkvtune.models.rwkv7.model_infctx import RWKV7Infctx
 from rwkvtune.models.rwkv7.infctx_module import BlockStateList
+from rwkvtune.training.resume import restore_optimizer_state
 
 class L2Wrap(torch.autograd.Function):
     """
@@ -134,35 +135,8 @@ class RWKV7InfctxLightningModule(pl.LightningModule):
         if not self.resume_checkpoint_path:
             return
 
-        print(f"\n🔄 [Resume] Re-loading optimizer state from: {self.resume_checkpoint_path}")
-
-        # Check if weights-only file
-        try:
-            if not os.path.isdir(self.resume_checkpoint_path):
-                checkpoint = torch.load(self.resume_checkpoint_path, map_location='cpu')
-                if 'optimizer_states' not in checkpoint:
-                    print("[Resume] Checkpoint lacks optimizer_states. Skipping.")
-                    self.resume_checkpoint_path = None
-                    return
-        except Exception as e:
-            print(f"[Resume] Error checking checkpoint: {e}. Proceeding...")
-
-        try:
-            # Use strategy to load checkpoint (DeepSpeed compatible)
-            self.trainer.strategy.load_checkpoint(self.resume_checkpoint_path)
-            print("[Resume] Optimizer state loaded successfully")
-        except Exception as e:
-            print(f"[Resume] Failed to load optimizer state: {e}")
-            # Fallback
-            try:
-                checkpoint = torch.load(self.resume_checkpoint_path, map_location=self.device)
-                if "optimizer_states" in checkpoint:
-                    self.trainer.strategy.load_optimizer_state_dict(checkpoint)
-                    print("[Resume] Optimizer state loaded manually")
-            except Exception as e2:
-                print(f"[Resume] Manual load also failed: {e2}")
-
-        self.resume_checkpoint_path = None  # Prevent repeated loading
+        path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
+        restore_optimizer_state(self.trainer, path)
 
     def forward(self, idx, last_shift_states, last_wkv_states):
         """

@@ -19,6 +19,7 @@ except ImportError:
     print("DeepSpeed not available, using standard PyTorch optimizer")
 
 from rwkvtune.models.rwkv7 import RWKV7Model
+from rwkvtune.training.resume import restore_optimizer_state
 
 class L2Wrap(torch.autograd.Function):
     """L2 regularization wrapper - encourages logits to stay near 0"""
@@ -136,37 +137,8 @@ class RWKV7LightningModule(pl.LightningModule):
             self.resume_checkpoint_path = None
             return
 
-        print(f"\n🔄 [Resume] Re-loading optimizer state from: {self.resume_checkpoint_path}")
-
-        # Check if weights-only file (e.g. adapter_model.bin)
-        try:
-            if not os.path.isdir(self.resume_checkpoint_path):
-
-                checkpoint = torch.load(self.resume_checkpoint_path, map_location='cpu', weights_only=False)
-                if 'optimizer_states' not in checkpoint:
-                    print("[Resume] Checkpoint lacks optimizer_states. Skipping optimizer load.")
-                    self.resume_checkpoint_path = None
-                    return
-        except Exception as e:
-            print(f"[Resume] Error checking checkpoint type: {e}. Proceeding...")
-
-        try:
-            # Use strategy to load checkpoint (compatible with DeepSpeed)
-
-            self.trainer.strategy.load_checkpoint(self.resume_checkpoint_path)
-            print("[Resume] Optimizer state loaded successfully")
-        except Exception as e:
-            print(f"[Resume] Failed to load optimizer state: {e}")
-            # Fallback: try manual loading for standard checkpoint
-            try:
-                checkpoint = torch.load(self.resume_checkpoint_path, map_location=self.device, weights_only=False)
-                if "optimizer_states" in checkpoint:
-                    self.trainer.strategy.load_optimizer_state_dict(checkpoint)
-                    print("[Resume] Optimizer state loaded manually")
-            except Exception as e2:
-                print(f"[Resume] Manual load also failed: {e2}")
-
-        self.resume_checkpoint_path = None  # Prevent repeated loading
+        path, self.resume_checkpoint_path = self.resume_checkpoint_path, None   # once
+        restore_optimizer_state(self.trainer, path)
 
     def forward(self, idx, lengths=None):
         """Forward pass. lengths: tokens of every row of a batch padded on the right (``models/rwkv7/packed.py``)."""

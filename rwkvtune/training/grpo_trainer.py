@@ -19,6 +19,7 @@ from rwkvtune.training.grpo_config import GRPOConfig
 from rwkvtune.training.grpo.lightning_module import GRPOLightningModule
 from rwkvtune.training.grpo.dataset import create_grpo_dataloader, GRPODataBuffer
 from rwkvtune.training.grpo.advantage import AdvantageCalculator
+from rwkvtune.training.resume import nothing_trained_since_resume
 from rwkvtune.data.tokenizers import get_tokenizer
 
 # HuggingFace Dataset support
@@ -138,7 +139,7 @@ class GRPOTrainingCallback(Callback):
     def _save_checkpoint(self, trainer, pl_module, epoch=None, batch=None):
         """Save checkpoint (supports LoRA mode)."""
         # Skip saving during dummy forward phase
-        if hasattr(pl_module, 'skip_until_step') and trainer.global_step < pl_module.skip_until_step:
+        if nothing_trained_since_resume(trainer, pl_module):
             return
 
         config = self.config
@@ -229,7 +230,7 @@ class GRPOTrainingCallback(Callback):
     def on_train_epoch_end(self, trainer, pl_module):
         """Called when a training epoch ends."""
         # Skip saving during dummy forward phase
-        if hasattr(pl_module, 'skip_until_step') and trainer.global_step < pl_module.skip_until_step:
+        if nothing_trained_since_resume(trainer, pl_module):
             return
 
         if trainer.is_global_zero:

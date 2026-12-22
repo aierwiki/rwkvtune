@@ -11,6 +11,7 @@ from typing import Optional, Any
 from lightning.pytorch.callbacks import Callback
 
 from rwkvtune.models.rwkv7.config import SimpleTrainConfig
+from rwkvtune.training.resume import nothing_trained_since_resume
 
 
 class TrainingCallback(Callback):
@@ -169,6 +170,7 @@ class TrainingCallback(Callback):
                 param_group["lr"] = lr
         
         trainer.my_lr = lr
+        self._skipped = trainer.global_step < getattr(pl_module, 'skip_until_step', 0)
         
         if not hasattr(trainer, 'rwkvzen_callback_inited'):
             trainer.rwkvzen_callback_inited = True
@@ -216,7 +218,9 @@ class TrainingCallback(Callback):
         # Per-device micro-batches so far (checkpoint names and the resume skip check count per device).
         real_batch = batch_idx + 1 + trainer.current_epoch * self._batches_per_epoch(trainer)
 
-        if trainer.is_global_zero:
+        if trainer.is_global_zero and self._skipped:   # a resumed run passes over this step: it has no loss to record
+            trainer.my_optimizer_step, trainer.my_time_ns = trainer.global_step, time.time_ns()
+        elif trainer.is_global_zero:
             if not hasattr(trainer, 'my_time_ns'):
                 trainer.my_time_ns = time.time_ns()
             if not hasattr(trainer, 'my_loss_sum'):
@@ -317,8 +321,7 @@ class TrainingCallback(Callback):
             if current_samples <= pl_module.samples_seen_at_resume:
                 return
 
-        # Fallback protection logic
-        if hasattr(pl_module, 'skip_until_step') and trainer.global_step < pl_module.skip_until_step:
+        if nothing_trained_since_resume(trainer, pl_module):
             return
 
         from rwkvtune.training.model_save_utils import save_checkpoint_with_lora_support
