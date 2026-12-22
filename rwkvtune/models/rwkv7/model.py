@@ -82,9 +82,8 @@ class RWKV7TimeMix(nn.Module):
         with torch.no_grad():
             ratio_0_to_1 = layer_id / (config.n_layer - 1)
             ratio_1_to_almost0 = 1.0 - (layer_id / config.n_layer)
-            ddd = torch.ones(1, 1, C)
-            for i in range(C):
-                ddd[0, 0, i] = i / C
+            # A list, then one tensor: assigning element by element was 80% of the time a pretrained model took to load.
+            ddd = torch.tensor([i / C for i in range(C)]).view(1, 1, C)
             
             self.x_r = nn.Parameter(1.0 - torch.pow(ddd, 0.2 * ratio_1_to_almost0))
             self.x_w = nn.Parameter(1.0 - torch.pow(ddd, 0.9 * ratio_1_to_almost0))
@@ -93,14 +92,10 @@ class RWKV7TimeMix(nn.Module):
             self.x_a = nn.Parameter(1.0 - torch.pow(ddd, 0.9 * ratio_1_to_almost0))
             self.x_g = nn.Parameter(1.0 - torch.pow(ddd, 0.2 * ratio_1_to_almost0))
             
-            www = torch.zeros(C)
-            zigzag = torch.zeros(C)
-            linear = torch.zeros(C)
-            for n in range(C):
-                linear[n] = n / (C - 1) - 0.5
-                zigzag[n] = ((n % N) - ((N - 1) / 2)) / ((N - 1) / 2)
-                zigzag[n] = zigzag[n] * abs(zigzag[n])
-                www[n] = -6 + 6 * (n / (C - 1)) ** (1 + 1 * ratio_0_to_1 ** 0.3)
+            linear = torch.tensor([n / (C - 1) - 0.5 for n in range(C)])
+            zigzag = torch.tensor([((n % N) - ((N - 1) / 2)) / ((N - 1) / 2) for n in range(C)])
+            zigzag = zigzag * abs(zigzag)
+            www = torch.tensor([-6 + 6 * (n / (C - 1)) ** (1 + 1 * ratio_0_to_1 ** 0.3) for n in range(C)])
             
             if hasattr(config, 'dim_att_lora') and config.dim_att_lora > 0:
                 D_DECAY_LORA = config.dim_att_lora
@@ -359,9 +354,7 @@ class RWKV7ChannelMix(nn.Module):
         
         with torch.no_grad():
             ratio_1_to_almost0 = 1.0 - (layer_id / config.n_layer)
-            ddd = torch.ones(1, 1, config.n_embd)
-            for i in range(config.n_embd):
-                ddd[0, 0, i] = i / config.n_embd
+            ddd = torch.tensor([i / config.n_embd for i in range(config.n_embd)]).view(1, 1, config.n_embd)
             self.x_k = nn.Parameter(1.0 - torch.pow(ddd, ratio_1_to_almost0 ** 4))
         
         # dim_ffn: official train.py defaults to 3.5x for brand-new training, but all

@@ -115,6 +115,7 @@ Examples:
             str(base_model_path),
             device=args.device,
             dtype=dtype,
+            low_cpu_mem_usage=True,
         )
         print(f"[OK] Base model loaded")
         

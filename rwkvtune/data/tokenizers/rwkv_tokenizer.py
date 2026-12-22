@@ -2,13 +2,16 @@
 # The RWKV Language Model - https://github.com/BlinkDL/RWKV-LM
 ########################################################################################################
 
+NO_CHILD = (None,) * 256   # shared by the nodes without children, four in ten; with a list each they took 90 MB
+
+
 class TRIE:
     __slots__ = tuple("ch,to,values,front".split(","))
     to:list
     values:set
     def __init__(self, front=None, ch=None):
         self.ch = ch
-        self.to = [None for ch in range(256)]
+        self.to = NO_CHILD
         self.values = set()
         self.front = front
 
@@ -29,6 +32,8 @@ class TRIE:
             return self
         ch = key[idx]
         if(self.to[ch] is None):
+            if(self.to is NO_CHILD):
+                self.to = [None] * 256
             self.to[ch] = TRIE(front=self, ch=ch)
         return self.to[ch].add(key, idx=idx+1, val=val)
     
