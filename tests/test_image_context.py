@@ -23,7 +23,8 @@ class Composed(ImageContext):
 
     def offset(self, name, layer, pre):
         if self.mask is not None:
-            pre = _MaskedAdd.apply(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._m(0, pre.dtype))
+            pre = _MaskedAdd.apply(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._m(0, pre.dtype),
+                                   self.mask)
         if self.at is not None:
             d = self.lora2.scale * getattr(self.lora2, name)[layer].to(pre.dtype)
             pre = pre.index_put(self.at, d.expand(self.at[0].shape[0], -1), accumulate=True)
@@ -194,4 +195,6 @@ def test_slices_of_a_stage():
     lora.lo = 5   # the layers [5, 5 + L) of a larger model
     part = _Layers(lora)
     for layer in range(L):
-        assert torch.equal(part('w0', 5 + layer), whole('w0', layer)) and torch.equal(whole('w0', layer), lora.w0[layer])
+        for dtype in (torch.float32, torch.bfloat16):
+            assert torch.equal(part('w0', 5 + layer, dtype), whole('w0', layer, dtype))
+            assert torch.equal(whole('w0', layer, dtype), lora.w0[layer].to(dtype))

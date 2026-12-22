@@ -9,6 +9,10 @@ std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g
                                                 const std::vector<at::Tensor>& p, bool param_grad, int64_t vec,
                                                 int64_t tile);
 
+at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec);
+std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10::optional<at::Tensor>& x,
+                                                 const at::Tensor& p, int64_t vec);
+
 namespace {
 
 void check_bf16_cuda(const at::Tensor& t, const char* name) {
@@ -61,6 +65,26 @@ std::vector<at::Tensor> backward(const at::Tensor& g_r, const at::Tensor& g_w, c
     return tmix_mix6_backward_cuda(g, x, p, param_grad, vec, tile);
 }
 
+void check_shift(const at::Tensor& x, const at::Tensor& p) {
+    check_bf16_cuda(x, "x");
+    check_bf16_cuda(p, "x_k");
+    TORCH_CHECK(x.dim() == 3 && p.numel() == x.size(2) && p.device() == x.device(), "expected x [B, T, C] and C mixing factors on one device");
+}
+
+at::Tensor shift_forward(const at::Tensor& x, const at::Tensor& p, int64_t vec) {
+    check_shift(x, p);
+    return cmix_shift_forward_cuda(x, p, vec);
+}
+
+std::vector<at::Tensor> shift_backward(const at::Tensor& g, const c10::optional<at::Tensor>& x, const at::Tensor& p, int64_t vec) {
+    check_shift(g, p);
+    if (x.has_value() && x->defined()) {
+        check_shift(*x, p);
+        TORCH_CHECK(x->sizes() == g.sizes(), "x must have the shape of its gradient");
+    }
+    return cmix_shift_backward_cuda(g, x, p, vec);
+}
+
 // The extension loader passes -DRWKVTUNE_OP_NAMESPACE=<name> (see wkv7_op.cpp for why the wrappers are needed).
 #ifndef RWKVTUNE_OP_NAMESPACE
 #error "RWKVTUNE_OP_NAMESPACE must be defined (see rwkvtune/models/rwkv7/operators/wkv_loader.py)"
@@ -72,9 +96,13 @@ RWKVTUNE_TORCH_LIBRARY(RWKVTUNE_OP_NAMESPACE, m) {
     m.def("forward(Tensor x, Tensor x_r, Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, int vec) -> Tensor[]");
     m.def("backward(Tensor g_r, Tensor g_w, Tensor g_k, Tensor g_v, Tensor g_a, Tensor g_g, Tensor? x, Tensor x_r, "
           "Tensor x_w, Tensor x_k, Tensor x_v, Tensor x_a, Tensor x_g, bool param_grad, int vec, int tile) -> Tensor[]");
+    m.def("shift_forward(Tensor x, Tensor x_k, int vec) -> Tensor");
+    m.def("shift_backward(Tensor g, Tensor? x, Tensor x_k, int vec) -> Tensor[]");
 }
 
 RWKVTUNE_TORCH_LIBRARY_IMPL(RWKVTUNE_OP_NAMESPACE, CUDA, m) {
     m.impl("forward", &forward);
     m.impl("backward", &backward);
+    m.impl("shift_forward", &shift_forward);
+    m.impl("shift_backward", &shift_backward);
 }

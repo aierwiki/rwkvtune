@@ -20,6 +20,7 @@
 //   frozen model need none, which skips the reduction and its atomics). When computed, they use the bf16 xx and
 //   bf16 products of the eager code and accumulate in fp32; only the summation order differs from eager.
 // - V channels per thread with 2V-byte loads (forward V <= 8, backward V <= 4; 1 for odd C), for AMD (HIP) too.
+// - The same forward with one branch, and a backward of its own, serve the channel mix's token shift (cmix_shift_*).
 // - No bf16 vector intrinsics: on ROCm 7 (W7900D, 2026-12-17) the official intrinsics code did not round each op
 //   (its cmix token shift differed from eager in 21% of elements). Compiled without fast-math, so fp32 denormals
 //   are kept as in PyTorch's own kernels.
@@ -65,15 +66,16 @@ __device__ __forceinline__ Pack<V> ld(const uint16_t* p) { return *reinterpret_c
 template <int V>
 __device__ __forceinline__ void st(uint16_t* p, const Pack<V>& v) { *reinterpret_cast<Pack<V>*>(p) = v; }
 
-struct Ptr6 { const uint16_t* p[6]; };
-struct MutPtr6 { uint16_t* p[6]; };
+template <int K> struct Ptrs { const uint16_t* p[K]; };
+template <int K> struct MutPtrs { uint16_t* p[K]; };
+using Ptr6 = Ptrs<6>;
 
 // ---------------------------------------------------------------------------------------------------------------
-// forward: out_k[b, t, c] = x + (x[t-1] - x) * p_k   (x[-1] = 0), for k = r, w, k, v, a, g
+// forward: out_k[b, t, c] = x + (x[t-1] - x) * p_k   (x[-1] = 0), for k = r, w, k, v, a, g (K = 6)
 // ---------------------------------------------------------------------------------------------------------------
-template <int V>
-__global__ void __launch_bounds__(THREADS) mix6_forward_kernel(
-    const uint16_t* __restrict__ x, Ptr6 p, MutPtr6 o, int64_t n_groups, int64_t T, int64_t C) {
+template <int V, int K>
+__global__ void __launch_bounds__(THREADS) mix_forward_kernel(
+    const uint16_t* __restrict__ x, Ptrs<K> p, MutPtrs<K> o, int64_t n_groups, int64_t T, int64_t C) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_groups) return;
     const int64_t groups_per_row = C / V;
@@ -97,7 +99,7 @@ __global__ void __launch_bounds__(THREADS) mix6_forward_kernel(
         xxf[j] = rnd(bf2f(xp.h[j]) - xnf[j]);
     }
 #pragma unroll
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < K; k++) {
         const Pack<V> pk = ld<V>(p.p[k] + c);
         Pack<V> out;
 #pragma unroll
@@ -220,6 +222,45 @@ __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// backward of one branch: gx[t] = (g - dxx) + dxx[t+1], dxx = g * p, in autograd's order. px (may be null): g * xx, the
+// per-position terms of p's gradient, for the caller to sum as autograd does.
+// ---------------------------------------------------------------------------------------------------------------
+template <int V>
+__global__ void __launch_bounds__(THREADS) shift_backward_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, const uint16_t* __restrict__ p,
+    uint16_t* __restrict__ gx, uint16_t* __restrict__ px, int64_t n_groups, int64_t T, int64_t C) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_groups) return;
+    const int64_t groups_per_row = C / V;
+    const int64_t bt = i / groups_per_row, t = bt % T;
+    const int64_t c = (i - bt * groups_per_row) * V;
+    const int64_t idx = bt * C + c;
+
+    const Pack<V> pv = ld<V>(p + c), gc = ld<V>(g + idx);
+    Pack<V> gn, out;
+    const bool has_next = t + 1 < T;
+    if (has_next) gn = ld<V>(g + idx + C);
+#pragma unroll
+    for (int j = 0; j < V; j++) {
+        const float pf = bf2f(pv.h[j]), gf = bf2f(gc.h[j]);
+        const float next = has_next ? rnd(bf2f(gn.h[j]) * pf) : 0.f;
+        out.h[j] = static_cast<uint16_t>(f2bf(rnd(gf - rnd(gf * pf)) + next));
+    }
+    st<V>(gx + idx, out);
+    if (px != nullptr) {
+        const Pack<V> xn = ld<V>(x + idx);
+        Pack<V> xp;
+        if (t > 0) xp = ld<V>(x + idx - C);
+#pragma unroll
+        for (int j = 0; j < V; j++) {
+            const float xx = rnd((t > 0 ? bf2f(xp.h[j]) : 0.f) - bf2f(xn.h[j]));
+            out.h[j] = static_cast<uint16_t>(f2bf(bf2f(gc.h[j]) * xx));
+        }
+        st<V>(px + idx, out);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // host side
 // ---------------------------------------------------------------------------------------------------------------
 const uint16_t* cptr(const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.data_ptr()); }
@@ -242,11 +283,11 @@ int pick_vec(int64_t C, const std::vector<const void*>& ptrs, int64_t vmax) {
 
 int64_t ceil_div(int64_t n, int64_t d) { return (n + d - 1) / d; }
 
-template <int V>
-void launch_forward(const at::Tensor& x, const Ptr6& p, const MutPtr6& o, int64_t BT, int64_t T, int64_t C,
+template <int V, int K>
+void launch_forward(const at::Tensor& x, const Ptrs<K>& p, const MutPtrs<K>& o, int64_t BT, int64_t T, int64_t C,
                     cudaStream_t stream) {
     const int64_t n_groups = BT * (C / V);
-    mix6_forward_kernel<V><<<static_cast<unsigned int>(ceil_div(n_groups, THREADS)), THREADS, 0, stream>>>(
+    mix_forward_kernel<V, K><<<static_cast<unsigned int>(ceil_div(n_groups, THREADS)), THREADS, 0, stream>>>(
         cptr(x), p, o, n_groups, T, C);
 }
 
@@ -263,17 +304,15 @@ void launch_backward(const Ptr6& g, const uint16_t* x, const Ptr6& p, uint16_t* 
         mix6_backward_kernel<V, false><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, BT, T, C, tile);
 }
 
-} // namespace
-
-std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p,
-                                               int64_t vec) {
+template <int K>
+std::vector<at::Tensor> mix_forward(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec) {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
     const int64_t T = x.size(1), C = x.size(2), BT = x.size(0) * T;
     std::vector<at::Tensor> out;
-    Ptr6 pp;
-    MutPtr6 oo;
+    Ptrs<K> pp;
+    MutPtrs<K> oo;
     std::vector<const void*> ptrs{x.data_ptr()};
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < K; k++) {
         out.push_back(at::empty_like(x));
         pp.p[k] = cptr(p[k]);
         oo.p[k] = mptr(out[k]);
@@ -283,10 +322,54 @@ std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::v
     if (BT == 0 || C == 0) return out;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     switch (pick_vec(C, ptrs, vec > 0 ? vec : 8)) {
-        case 8: launch_forward<8>(x, pp, oo, BT, T, C, stream); break;
-        case 4: launch_forward<4>(x, pp, oo, BT, T, C, stream); break;
-        case 2: launch_forward<2>(x, pp, oo, BT, T, C, stream); break;
-        default: launch_forward<1>(x, pp, oo, BT, T, C, stream); break;
+        case 8: launch_forward<8, K>(x, pp, oo, BT, T, C, stream); break;
+        case 4: launch_forward<4, K>(x, pp, oo, BT, T, C, stream); break;
+        case 2: launch_forward<2, K>(x, pp, oo, BT, T, C, stream); break;
+        default: launch_forward<1, K>(x, pp, oo, BT, T, C, stream); break;
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+template <int V>
+void launch_shift_backward(const at::Tensor& g, const uint16_t* x, const at::Tensor& p, uint16_t* gx, uint16_t* px,
+                           cudaStream_t stream) {
+    const int64_t C = g.size(2), n_groups = g.size(0) * g.size(1) * (C / V);
+    shift_backward_kernel<V><<<static_cast<unsigned int>(ceil_div(n_groups, THREADS)), THREADS, 0, stream>>>(
+        cptr(g), x, cptr(p), gx, px, n_groups, g.size(1), C);
+}
+
+} // namespace
+
+std::vector<at::Tensor> tmix_mix6_forward_cuda(const at::Tensor& x, const std::vector<at::Tensor>& p, int64_t vec) {
+    return mix_forward<6>(x, p, vec);
+}
+
+at::Tensor cmix_shift_forward_cuda(const at::Tensor& x, const at::Tensor& p, int64_t vec) {
+    return mix_forward<1>(x, {p}, vec)[0];
+}
+
+// (gradient of x) or, with x given, (gradient of x, per-position terms of p's gradient)
+std::vector<at::Tensor> cmix_shift_backward_cuda(const at::Tensor& g, const c10::optional<at::Tensor>& x,
+                                                 const at::Tensor& p, int64_t vec) {
+    const at::cuda::OptionalCUDAGuard device_guard(g.device());
+    const bool param = x.has_value() && x->defined();
+    std::vector<at::Tensor> out{at::empty_like(g)};
+    std::vector<const void*> ptrs{g.data_ptr(), p.data_ptr(), out[0].data_ptr()};
+    if (param) {
+        out.push_back(at::empty_like(g));
+        ptrs.push_back(x->data_ptr());
+        ptrs.push_back(out[1].data_ptr());
+    }
+    if (g.numel() == 0) return out;
+    const uint16_t* xp = param ? cptr(*x) : nullptr;
+    uint16_t* pxp = param ? mptr(out[1]) : nullptr;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    switch (pick_vec(g.size(2), ptrs, vec > 0 ? vec : 8)) {
+        case 8: launch_shift_backward<8>(g, xp, p, mptr(out[0]), pxp, stream); break;
+        case 4: launch_shift_backward<4>(g, xp, p, mptr(out[0]), pxp, stream); break;
+        case 2: launch_shift_backward<2>(g, xp, p, mptr(out[0]), pxp, stream); break;
+        default: launch_shift_backward<1>(g, xp, p, mptr(out[0]), pxp, stream); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;

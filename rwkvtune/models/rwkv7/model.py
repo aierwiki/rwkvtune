@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from typing import Any, cast, List
 
 from .operators.wkv_chunked import rwkv7_wkv_chunked
+from .operators.fused_cmix import SquaredRelu, fused_cmix_requested, fused_cmix_supported, squared_relu_linear, token_shift
 from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_mix6
 from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
 from .operators.fused_tmix import fused_tmix_requested, fused_tmix_supported, time_mix_core
@@ -343,6 +344,9 @@ class RWKV7ChannelMix(nn.Module):
     # Fused relu(h) ** 2 kernel (operators/fused_relu2.py) for bf16 on CUDA/ROCm; bit-identical output and input
     # gradient. None: follow the RWKVTUNE_FUSED_RELU2 environment variable (default off).
     fused_relu2 = None
+    # The token shift in one kernel and the squared ReLU inside the value projection's node (operators/fused_cmix.py):
+    # bit-identical, less activation memory; takes in fused_relu2. None: follow RWKVTUNE_FUSED_CMIX (default off).
+    fused_cmix = None
 
     def __init__(self, config, layer_id):
         super().__init__()
@@ -369,6 +373,13 @@ class RWKV7ChannelMix(nn.Module):
             self.value.weight.data.zero_()
     
     def forward(self, x, img=None):
+        fused = self.fused_cmix if self.fused_cmix is not None else fused_cmix_requested()
+        if fused and fused_cmix_supported(x, self.x_k):
+            k = token_shift(x, self.x_k)
+            if img is None:
+                return squared_relu_linear(self.key(k), self.value)
+            h = img.project('fk', self.layer_id, k, self.key)
+            return img.project('fv', self.layer_id, h, self.value, act=SquaredRelu)
         xx = self.time_shift(x) - x
         k = x + xx * self.x_k
         fused = ((self.fused_relu2 if self.fused_relu2 is not None else fused_relu2_requested())
