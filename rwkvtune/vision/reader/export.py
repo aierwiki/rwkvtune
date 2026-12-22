@@ -7,7 +7,7 @@ Layout (config.json "model_type": "rwkv7_vision_reader"):
   text_model/model.pth   the frozen official RWKV-7 weights (copied, or the path to them with --link)
   vision_tower/          tower.safetensors (Qwen3.5 visual weights) + config.json + preprocessor_config.json
 
-python -m rwkvtune.vision.reader.export --ckpt runs/r35/last.pt --rwkv g1m-1.5b.pth --qwen Qwen3.5-0.8B/ --out out/
+python -m rwkvtune.vision.reader.export --ckpt runs/reader/last.pt --rwkv g1m-1.5b.pth --qwen Qwen3.5-0.8B/ --out out/
 """
 import argparse
 import glob

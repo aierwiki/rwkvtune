@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from rwkvtune.models.rwkv7.image_context import ImageContext, _Layers, _MaskedAdd
+from rwkvtune.models.rwkv7.image_context import ImageContext, _Layers, stretches
 from rwkvtune.vision.reader.modules import ImageLoRA
 
 from test_vision_reader import C, FFN, L, tiny_rwkv
@@ -14,20 +14,18 @@ GPU = torch.cuda.is_available()
 
 
 class Composed(ImageContext):
-    """The composed form: a select and a cast per weight and layer, the frozen map, the deltas, a masked add for the first
-    adapter, gather and accumulating index_put for the second."""
+    """The composed form: a select and a cast per weight and layer, the frozen map, and per adapter a gather of its rows,
+    the delta and an accumulating index_put."""
 
-    def project(self, name, layer, x, module, tap=False):
+    def project(self, name, layer, x, module, tap=False, act=None):
+        x = x if act is None else act.apply(x)
         y = self.linear(name, layer, x, module(x))
         return (y, x) if tap else y
 
     def offset(self, name, layer, pre):
-        if self.mask is not None:
-            pre = _MaskedAdd.apply(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._m(0, pre.dtype),
-                                   self.mask)
-        if self.at is not None:
-            d = self.lora2.scale * getattr(self.lora2, name)[layer].to(pre.dtype)
-            pre = pre.index_put(self.at, d.expand(self.at[0].shape[0], -1), accumulate=True)
+        for stacks, at, _ in self.adapters:
+            d = stacks.lora.scale * getattr(stacks.lora, name)[layer].to(pre.dtype)
+            pre = pre.index_put(at, d.expand(at[0].shape[0], -1), accumulate=True)
         return pre
 
 
@@ -198,3 +196,68 @@ def test_slices_of_a_stage():
         for dtype in (torch.float32, torch.bfloat16):
             assert torch.equal(part('w0', 5 + layer, dtype), whole('w0', layer, dtype))
             assert torch.equal(whole('w0', layer, dtype), lora.w0[layer].to(dtype))
+
+
+def test_mirror_for_the_later_layers_of_a_split_model():
+    """A model split over devices runs its later layers with ``mirror``'s copy: every tensor moved, the adapters replaced by
+    stand-ins that hold one tensor per layer of the stage, the same values bit for bit."""
+    class StandIn:
+        def __init__(self, module, first):
+            self.scale = module.scale
+            for n, p in module.named_parameters():
+                setattr(self, n, {i: p[i].detach().clone() for i in range(first, L)})
+        delta = ImageLoRA.delta
+
+    rwkv, (m1, m2), loras = tiny_rwkv(), positions(), [adapter(4, 1), adapter(2, 2, scale=0.5)]
+    x = torch.randn(3, 32, C, generator=torch.Generator().manual_seed(3))
+    ctx = ImageContext(mask=m1, lora=loras[0], inject={i: 0.1 * torch.ones(3, 32, C) for i in (0, L - 1)}, mask2=m2, lora2=loras[1], collect=True)
+
+    def through(stage_of):
+        h, v = x, None
+        for i, block in enumerate(rwkv.blocks):
+            h, v = block(h, v, img=stage_of(i))
+        return h
+    with torch.no_grad():
+        want = through(lambda i: ctx)
+        moved = []
+        stage = ctx.mirror(lambda t: moved.append(t) or t.clone(), lambda m: StandIn(m, 1), range(1, L))
+        assert torch.equal(through(lambda i: ctx if i < 1 else stage), want)
+    assert list(stage.inject) == [L - 1] and stage.hidden is ctx.hidden and len(moved) > 6
+    far = ctx.mirror(lambda t: t.to('meta'), lambda m: StandIn(m, 1), range(1, L))
+    held = [far.mask, far.mask2, far.rows, far.slot, *far.at, *far.inject.values(), far._m(0, x.dtype), *(t for _, at, rows in far.adapters for t in (*at, rows))]
+    assert {t.device.type for t in held} == {'meta'}
+
+
+@pytest.mark.parametrize('device,dtype', [('cpu', torch.float32)] + [('cuda', torch.bfloat16)] * GPU)
+def test_composed_map_without_autograd(device, dtype):
+    """Slices for long stretches of neighbouring rows, index operations for scattered ones: the same bits, in place."""
+    m = torch.zeros(3, 200, dtype=torch.bool)
+    m[0, 10:150] = m[1, 0:77] = m[1, 90:200] = m[2, 0:40] = True
+    scattered = torch.zeros(3, 200, dtype=torch.bool)
+    scattered[:, ::7] = True
+    assert stretches(m.flatten().nonzero()[:, 0]) == [(10, 150), (200, 277), (290, 440)]   # across a row's end too
+    assert stretches(scattered.flatten().nonzero()[:, 0]) is None and stretches(torch.tensor([5]), 1) == [(5, 6)]
+    lora, g = adapter(4, 1).to(device), torch.Generator().manual_seed(2)
+    x, y = (torch.randn(3, 200, n, generator=g).to(device, dtype) for n in (C, C))
+    for mask in (m, scattered):
+        ctx = ImageContext(mask=mask.to(device), lora=lora)
+        at = mask.to(device).nonzero(as_tuple=True)
+        with torch.no_grad():
+            want = y.index_put(at, lora.delta('r', 1, x[at]).to(dtype), accumulate=True)
+            mine = y.clone()
+            assert torch.equal(ctx.linear('r', 1, x, mine), want) and torch.equal(mine, want)
+        keep = y.clone()
+        assert torch.equal(ctx.linear('r', 1, x, keep), want) and torch.equal(keep, y)   # with autograd: y is left alone
+
+
+@pytest.mark.parametrize('device', ['cpu'] + ['cuda'] * GPU)
+def test_masks_from_the_host(device):
+    """Masks that are still on the host, with ``device``: the same context as from masks on the device."""
+    masks, loras = positions(), [adapter(4, 1), adapter(2, 2)]
+    here = ImageContext(mask=masks[0], lora=loras[0], mask2=masks[1], lora2=loras[1], device=device)
+    there = ImageContext(mask=masks[0].to(device), lora=loras[0], mask2=masks[1].to(device), lora2=loras[1])
+    held = [[c.mask, c.mask2, c.rows, c.slot, *c.at, *(t for _, at, rows in c.adapters for t in (*at, rows))] for c in (here, there)]
+    assert all(a.device.type == device and a.dtype == b.dtype and torch.equal(a, b) for a, b in zip(*held))
+    assert (here.cuts, here.runs) == (there.cuts, there.runs)
+    empty = ImageContext(mask=torch.zeros(1, 4, dtype=torch.bool), lora=loras[0], device=device)
+    assert empty.mask is None and empty.rows is None and not empty.adapters

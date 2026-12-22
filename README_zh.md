@@ -361,6 +361,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `RWKVTUNE_FUSED_CMIX=1` | channel mix 的 token shift 合成一个内核，relu 平方并进 value 投影的反传节点；value 参与训练或挂了适配器时，每层少留一份 `dim_ffn` 通道的激活 |
 | `RWKVTUNE_FUSED_RELU2=1` | channel mix 的 relu 平方合成一个内核（已包含在 `RWKVTUNE_FUSED_CMIX` 里） |
 | `RWKVTUNE_FUSED_TMIX=1` | time mix 各线性层之间的运算合成一个自动求导节点，输出和全部梯度逐位相同。激活显存少约三成：可以换成更小的 `grad_cp_layers` 或更大的批。`RWKVTUNE_FUSED_TMIX_KEEP=1` 用回一部分显存换速度 |
+| `RWKVTUNE_FUSED_BLOCK=1` | 整个 block 合成一个自动求导节点，由 C++ 发核，结果逐位相同（只有六个混合向量的梯度对位置求和的顺序不同，和 `RWKVTUNE_FUSED_MIX` 一样）。发核的 CPU 时间减半，快卡不再等 Python；激活显存约为逐算子代码的四分之一。权重冻结或训练、线性层上挂 LoRA 都支持。上面几个开关也一起打开：它覆盖不到的地方由它们接手，`RWKVTUNE_FUSED_TMIX_KEEP=1` 在这里同样用显存换速度 |
 
 ### GRPOConfig
 

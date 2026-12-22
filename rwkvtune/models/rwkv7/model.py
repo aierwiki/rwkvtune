@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from typing import Any, cast, List
 
 from .operators.wkv_chunked import rwkv7_wkv_chunked
+from .operators.fused_block import fused_block, fused_block_requested
 from .operators.fused_cmix import SquaredRelu, fused_cmix_requested, fused_cmix_supported, squared_relu_linear, token_shift
 from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_mix6
 from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
@@ -434,7 +435,11 @@ class RWKV7ChannelMix(nn.Module):
 
 class RWKV7Block(nn.Module):
     """RWKV7 Block."""
-    
+    # Everything after ln0 as one autograd node, launched from C++ (operators/fused_block.py): bit-identical to the
+    # fused paths of the two halves, far fewer calls, about half their activation memory. None: follow
+    # RWKVTUNE_FUSED_BLOCK (default off).
+    fused_block = None
+
     def __init__(self, config, layer_id):
         super().__init__()
         self.config = config
@@ -461,6 +466,11 @@ class RWKV7Block(nn.Module):
         if img is not None:
             x = img.entry(self.layer_id, x)
 
+        if (self.fused_block if self.fused_block is not None else fused_block_requested()) \
+                and type(self.att) is RWKV7TimeMix and type(self.ffn) is RWKV7ChannelMix:
+            out = fused_block(self, x, v_first, img)
+            if out is not None:
+                return out
         x_ln1 = self._apply_layer_norm(self.ln1, x)
         x_att, v_first = (self.att(x_ln1, v_first) if img is None else self.att(x_ln1, v_first, img))
         x = x + x_att

@@ -444,6 +444,7 @@ keeps the eager code.
 | `RWKVTUNE_FUSED_CMIX=1` | Channel mix's token shift in one kernel, its squared ReLU inside the value projection's autograd node: one tensor of `dim_ffn` channels less to keep per layer when the value map trains or carries an adapter |
 | `RWKVTUNE_FUSED_RELU2=1` | Channel mix's squared ReLU in one kernel (part of `RWKVTUNE_FUSED_CMIX`) |
 | `RWKVTUNE_FUSED_TMIX=1` | Time mix between its linear maps as one autograd node, bit-identical including all gradients. About 30% less activation memory: spend it on a smaller `grad_cp_layers` or a larger batch. `RWKVTUNE_FUSED_TMIX_KEEP=1` gives part of that memory back for speed |
+| `RWKVTUNE_FUSED_BLOCK=1` | A whole block as one autograd node launched from C++, bit-identical (only the sums over positions in the gradients of the six mixing vectors run in another order, as with `RWKVTUNE_FUSED_MIX`). Half the CPU time to launch a block, so a fast GPU no longer waits for Python, and about a quarter of the eager activation memory. Covers frozen and training weights and LoRA on the linear maps. Set the switches above as well: they serve wherever this one does not apply, and `RWKVTUNE_FUSED_TMIX_KEEP=1` trades memory for speed here too |
 
 ### GRPOConfig
 

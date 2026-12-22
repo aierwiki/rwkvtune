@@ -92,9 +92,9 @@ def extension_name(kind: str, head_size=None) -> str:
     """Module name, build-cache directory and TORCH_LIBRARY namespace of one rwkvtune kernel extension.
 
     kind: 'wkv7' (training), 'wkv7s' (stateful inference), 'wkv7_infctx', 'tmix_mix6' (fused time-mix token
-    shift), 'relu2' (fused channel-mix relu^2) or 'tmix_core' (fused time-mix arithmetic); head_size: compiled-in
-    head size (None for kernels that take it at run time or have none)."""
-    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2", "tmix_core"):
+    shift), 'relu2' (fused channel-mix relu^2), 'tmix_core' (fused time-mix arithmetic) or 'block' (a block in one
+    call); head_size: compiled-in head size (None for kernels that take it at run time or have none)."""
+    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2", "tmix_core", "block"):
         raise ValueError(f"Unknown RWKV-7 kernel kind: {kind!r}")
     name = f"{_PACKAGE_PREFIX}_{kind}"
     if head_size is not None:
@@ -573,11 +573,13 @@ _ELEMENTWISE_SOURCES = {
     "tmix_mix6": ("tmix_mix6_op.cpp", "tmix_mix6_cuda.cu", "fused time-mix token shift"),
     "relu2": ("relu2_op.cpp", "relu2_cuda.cu", "fused channel-mix relu^2"),
     "tmix_core": ("tmix_core_op.cpp", "tmix_core_cuda.cu", "fused time-mix arithmetic"),
+    "block": ("block_op.cpp", "block_cuda.cu", "one-call block"),
 }
 
 
-def _load_cuda_operator_elementwise(kind: str):
-    """Build (rank 0) or load one fused element-wise kernel; returns its ``torch.ops`` namespace."""
+def _load_cuda_operator_elementwise(kind: str, defines=()):
+    """Build (rank 0) or load one fused element-wise kernel; returns its ``torch.ops`` namespace. defines: more
+    compiler flags for the C++ source."""
     if kind in _cuda_operator_elementwise:
         return _cuda_operator_elementwise[kind]
     with _load_lock:
@@ -594,7 +596,7 @@ def _load_cuda_operator_elementwise(kind: str):
         _, load_time = _load_extension(
             module_name,
             [os.path.join(local_cuda_dir, cpp), os.path.join(local_cuda_dir, cu)],
-            extra_cflags=[namespace, '-O3'],
+            extra_cflags=[namespace, *defines, '-O3'],
             extra_cuda_cflags=_elementwise_cflags([namespace]),
         )
         if _should_print_compile_info() and load_time is not None:
@@ -619,6 +621,18 @@ def load_cuda_operator_tmix_core():
     """Fused element-wise arithmetic of time mix around the WKV kernel (``tmix_core_cuda.cu``). Used by
     ``operators.fused_tmix``."""
     return _load_cuda_operator_elementwise("tmix_core")
+
+
+def load_cuda_operator_block():
+    """A whole block's forward and backward as one call each (``block_op.cpp``), on top of the kernels above, which it
+    finds by their op names. Used by ``operators.fused_block``."""
+    if "block" not in _cuda_operator_elementwise:
+        load_cuda_train_kernels(64)
+        for kind in ("tmix_mix6", "relu2", "tmix_core"):
+            _load_cuda_operator_elementwise(kind)
+    return _load_cuda_operator_elementwise("block", [f"-DRWKVTUNE_NS_{macro}={name}" for macro, name in (
+        ("MIX6", extension_name("tmix_mix6")), ("CORE", extension_name("tmix_core")), ("RELU2", extension_name("relu2")),
+        ("WKV7", extension_name("wkv7", 64)))])
 
 
 # ============================================================================
