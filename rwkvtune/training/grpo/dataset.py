@@ -143,7 +143,8 @@ def create_grpo_dataloader(
         repeat_batch_count: Times each prompt batch repeats (typically generate_every)
         seed: Random seed for distributed sampler
         world_size: Number of processes (None = read from env)
-        rank: Current process rank (None = read from env)
+        rank: Current process rank. None = the rank of torch.distributed at the time the rows are read
+            (without torch.distributed: read from env)
     
     Returns:
         DataLoader configured for GRPO training
@@ -151,6 +152,7 @@ def create_grpo_dataloader(
     from torch.utils.data import DataLoader
     from torch.utils.data import BatchSampler, RandomSampler, SequentialSampler
     from torch.utils.data.distributed import DistributedSampler
+    from rwkvtune.data.order import RowsByRank
 
     if not isinstance(dataset, (HFDataset, HFIterableDataset)):
         raise TypeError(f"dataset must be HuggingFace Dataset, got {type(dataset)}")
@@ -180,10 +182,17 @@ def create_grpo_dataloader(
 
     if world_size is None:
         world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if rank is None:
-        rank = int(os.environ.get("RANK", "0"))
 
-    if world_size > 1:
+    if world_size > 1 and rank is None:
+        # The share of this process: its rank at the time the rows are read (RowsByRank)
+        base_sampler = RowsByRank(
+            dataset,
+            num_replicas=world_size,
+            rank=int(os.environ.get("RANK", "0")),
+            shuffle=shuffle,
+            seed=seed,
+        )
+    elif world_size > 1:
         base_sampler = DistributedSampler(
             dataset,
             num_replicas=world_size,

@@ -441,6 +441,7 @@ config = SFTConfig(
 | `strategy` | str | auto | Training strategy (auto / ddp / deepspeed_stage_2 / deepspeed_stage_3) |
 | `train_type` | str | normal | Training mode (normal / infctx) |
 | `resume_from_checkpoint` | str | None | Checkpoint path for resuming. A checkpoint that cannot be read or does not fit the model is an error; a directory that holds no checkpoint yet starts the run from the beginning |
+| `dataloader_shuffle` | bool | True | Shuffle the rows every epoch. False reads them in the order they are in, with several processes as well (DDP, DeepSpeed): each process takes every n-th row |
 | `report_to` | str | "" | Logging backend (swanlab / tensorboard / empty string) |
 
 **Fused kernels (CUDA and ROCm, bf16, opt-in by environment variable):** same outputs, faster; anything they do not cover

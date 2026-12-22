@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 from rwkvtune.training.pretrain_config import PretrainConfig
 from rwkvtune.training.lightning_module import RWKV7LightningModule
 from rwkvtune.training.lightning_module_infctx import RWKV7InfctxLightningModule
+from rwkvtune.data.order import sampler_for
 from rwkvtune.training.callbacks import TrainingCallback
 from rwkvtune.peft.peft_model import merged_state_dict
 from rwkvtune.training.resume import NothingToResume, load_run_weights, weights_file
@@ -428,6 +429,9 @@ class PretrainTrainer:
             self.dataset,
             batch_size=self.config.micro_bsz,
             shuffle=shuffle,
+            # Not to shuffle: a sampler that Lightning leaves in its place. (With several processes it replaced the
+            # loader's own by one that shuffles, and the rows were read in another order every epoch.)
+            sampler=sampler_for(self.dataset, shuffle),
             num_workers=self.config.num_workers,
             persistent_workers=True if self.config.num_workers > 0 else False,
             pin_memory=True if self.config.accelerator == 'gpu' else False,

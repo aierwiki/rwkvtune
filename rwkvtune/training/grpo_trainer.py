@@ -657,9 +657,11 @@ class GRPOTrainer:
         print(f"  - Devices: {config.devices} x {config.accelerator}")
         print()
 
-        # Create dataloader with repeat batch semantics
-        world_size_for_dataloader = getattr(config, 'devices', 1)
-        rank_for_dataloader = 0
+        # Create dataloader with repeat batch semantics. The prompts are shared between the processes that train
+        # (one on the CPU, as in _create_trainer); the rank of this one is not known yet (torch.distributed is set up
+        # in fit), so the loader learns it when it reads its rows. (It was given as 0: every process read the same share.)
+        world_size_for_dataloader = 1 if config.accelerator == 'cpu' else getattr(config, 'devices', 1)
+        rank_for_dataloader = None
 
         dataloader = create_grpo_dataloader(
             dataset=self.dataset,
