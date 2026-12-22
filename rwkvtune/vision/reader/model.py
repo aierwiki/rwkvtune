@@ -82,6 +82,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
+from rwkvtune.utils.transfer import upload
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .modules import K_CHOICES, Reader, grid_for, look_tokens, strip_order
 
@@ -228,7 +229,7 @@ def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power, turn_power=None):
         if tmasks[i] is None:
             ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
         else:   # multi-turn: only the assistant tokens count
-            m = torch.tensor(tmasks[i], dtype=logits.dtype, device=logits.device)
+            m = upload(torch.tensor(tmasks[i], dtype=logits.dtype), logits.device)
             ce = F.cross_entropy(logits, idx[i, s:s + n], reduction='none') * m
             if turn_power is not None:
                 spans = turn_spans(tmasks[i])
@@ -372,8 +373,7 @@ class VisionReaderRWKV(nn.Module):
                 bi += [i] * n
                 ti += range(s, s + n)
             vals.append(vec.repeat(len(spans), 1))
-        index = torch.tensor(bi, device=x.device), torch.tensor(ti, device=x.device)
-        return x.index_put(index, torch.cat(vals).to(x.dtype))
+        return x.index_put(tuple(upload(torch.tensor([bi, ti]), x.device)), torch.cat(vals).to(x.dtype))
 
     def enable_lora(self, rank):
         cfg = self.rwkv.config
@@ -479,20 +479,19 @@ class VisionReaderRWKV(nn.Module):
         """Token ids [B, T] and mask of the question pass (pass 1), right-padded to a multiple of 16."""
         T = max(map(len, q_ids))
         T += (-T) % CHUNK
-        dev = self.device
-        idx = torch.zeros(len(q_ids), T, dtype=torch.long, device=dev)
-        mask = torch.zeros(len(q_ids), T, dtype=torch.bool, device=dev)
+        idx = torch.zeros(len(q_ids), T, dtype=torch.long)
+        mask = torch.zeros(len(q_ids), T, dtype=torch.bool)
         for i, ids in enumerate(q_ids):
-            idx[i, :len(ids)] = torch.tensor(ids, device=dev)
+            idx[i, :len(ids)] = torch.tensor(ids)
             mask[i, :len(ids)] = True
-        return idx, mask
+        return upload(idx, self.device), upload(mask, self.device)
 
     def _second_look(self, q_ids, embeds, state, grids):
         """RWKV reads question + first look (no grad); the reader, conditioned on that reading, takes
         `two_look_k` more tokens, appended to the image segment."""
         x, img, mask = self.second_look_inputs(q_ids, embeds)
         with torch.no_grad():
-            ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True)
+            ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True, device=self.device)
             self.run_rwkv(x, ctx)
         q2, m2 = self.reader.question(ctx.hidden, mask)
         e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
@@ -501,26 +500,24 @@ class VisionReaderRWKV(nn.Module):
     def second_look_inputs(self, q_ids, embeds):
         """Input of the second-look pass: (x [B, T, C] = question, image opener (the learned boundary vectors when
         the reader has them, as in the answer pass) and the first look's embeddings (detached), image-position mask
-        [B, T], attention mask [B, T])."""
-        dev = self.device
+        [B, T] (on the host), attention mask [B, T])."""
         seqs = [list(q) + self.ids_open for q in q_ids]
         L = [len(s) + e.shape[0] for s, e in zip(seqs, embeds)]
         T = max(L)
         T += (-T) % CHUNK
-        idx = torch.zeros(len(seqs), T, dtype=torch.long, device=dev)
-        mask = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev)
+        idx = torch.zeros(len(seqs), T, dtype=torch.long)
+        mask, img = torch.zeros(len(seqs), T, dtype=torch.bool), torch.zeros(len(seqs), T, dtype=torch.bool)
         for i, s in enumerate(seqs):
-            idx[i, :len(s)] = torch.tensor(s, device=dev)
+            idx[i, :len(s)] = torch.tensor(s)
             mask[i, :L[i]] = True
+            img[i, len(s):L[i]] = True
         with torch.no_grad():
-            x = self.embed(idx)
+            x = self.embed(upload(idx, self.device))
             if self.reader.boundary is not None:
                 x = self.put_boundary(x, [(i, len(q)) for i, q in enumerate(q_ids)], [])
-            img = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev)
             for i, (s, e) in enumerate(zip(seqs, embeds)):
-                x[i, len(s):len(s) + e.shape[0]] = e.detach().to(x.dtype)
-                img[i, len(s):len(s) + e.shape[0]] = True
-        return x, img, mask
+                x[i, len(s):L[i]] = e.detach().to(x.dtype)
+        return x, img, upload(mask, self.device)
 
     def second_look_ks(self, grids):
         return [self.second_look_k(g.shape[0] * g.shape[1]) for g in grids]
@@ -586,30 +583,29 @@ class VisionReaderRWKV(nn.Module):
         T = max(map(len, seqs))
         if pad:
             T += (-T) % CHUNK
-        idx = torch.zeros(len(seqs), T, dtype=torch.long, device=dev)
+        idx = torch.zeros(len(seqs), T, dtype=torch.long)
         for i, s in enumerate(seqs):
-            idx[i, :len(s)] = torch.tensor(s, device=dev)
+            idx[i, :len(s)] = torch.tensor(s)
+        idx = upload(idx, dev)
         x = self.embed(idx)
         if P:
             rows = [i for i, p in enumerate(img_pos) if p]
             if rows:
-                bi_p = torch.tensor(rows, device=dev).repeat_interleave(P)
-                ti_p = torch.arange(P, device=dev).repeat(len(rows))
-                x = x.index_put((bi_p, ti_p), self.reader.prefix.to(x.dtype).repeat(len(rows), 1))
+                at = torch.tensor([[i for i in rows for _ in range(P)], [*range(P)] * len(rows)])
+                x = x.index_put(tuple(upload(at, dev)), self.reader.prefix.to(x.dtype).repeat(len(rows), 1))
         if self.reader.boundary is not None and opens:
             x = self.put_boundary(x, opens, closes)
         ctx = None
         if any(img_pos):
             bi, ti = [], []
+            lora_mask = torch.zeros(len(seqs), T, dtype=torch.bool)   # the masks: on the host, ImageContext copies them
             for i, segs in enumerate(img_pos):
                 for s, k in segs:
                     bi += [i] * k
-                    ti += list(range(s, s + k))
-            bi = torch.tensor(bi, device=dev)
-            ti = torch.tensor(ti, device=dev)
+                    ti += range(s, s + k)
+                    lora_mask[i, s:s + k] = True
+            bi, ti = upload(torch.tensor([bi, ti]), dev)
             x = x.index_put((bi, ti), torch.cat(embeds).to(x.dtype))
-            lora_mask = torch.zeros(len(seqs), T, dtype=torch.bool, device=dev).index_put(
-                (bi, ti), torch.ones(len(bi), dtype=torch.bool, device=dev))
             look2 = None if self.reader.look2_lora is None else torch.zeros_like(lora_mask)
             if self.recipe.lora_skip_second and self.two_look_k:
                 # the second look (coarse, question-and-state-conditioned) goes through the original weights, or
@@ -629,7 +625,7 @@ class VisionReaderRWKV(nn.Module):
                     z = torch.zeros(len(seqs), T, C, dtype=x.dtype, device=dev)
                     inject[layer] = z.index_put((bi, ti), torch.cat(vecs).to(x.dtype))
             ctx = ImageContext(mask=lora_mask, lora=self.reader.lora, inject=inject, mask2=look2,
-                               lora2=self.reader.look2_lora)
+                               lora2=self.reader.look2_lora, device=dev)
         return x, ctx, tgt, [len(s) for s in seqs], idx
 
     # ---------------------------------------------------------------- training loss

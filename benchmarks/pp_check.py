@@ -409,7 +409,7 @@ def gradient(model, weights, mbs, args, step_fn):
     model.reader.load_state_dict(weights)
     model.reader.zero_grad(set_to_none=True)
     feed = feed_of(model, mbs, args)
-    total_t, _, _ = step_fn(model, feed, args, args.batch)
+    total_t = step_fn(model, feed, args, args.batch)[0]
     loss = total_t.item()
     if isinstance(feed, TowerAhead):
         feed.close()
@@ -429,7 +429,7 @@ def free_run(model, init, ck, steps, args, step_fn, label):
         feed = feed_of(model, mbs, args)
         sync()
         t0 = time.perf_counter()
-        total_t, _, n_seq = step_fn(model, feed, args, args.batch)
+        total_t, _, n_seq = step_fn(model, feed, args, args.batch)[:3]
         loss = total_t.item()
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
         if model.reader.lora is not None:

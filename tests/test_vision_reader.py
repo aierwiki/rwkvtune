@@ -283,6 +283,44 @@ def test_profiler_labels_every_pass_without_changing_the_step(rwkv, tok, capsys)
     assert 'second look' in capsys.readouterr().out
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a CUDA/ROCm GPU')
+@pytest.mark.parametrize('look2', [False, True])
+def test_a_micro_batch_never_waits_for_the_gpu(tok, look2):
+    """Nothing in the loss and its backward asks the GPU for a value or copies from ordinary host memory; either makes the
+    host wait for all the work queued before it. Until 2026-12-22 the token ids, positions and masks did, once per
+    sample and more, and the GPU sat idle while the host launched the next pass."""
+    torch.manual_seed(0)
+    reader = Reader(L, C, 32, d=64, n_refine=2, heads=4, state_layers=(1, 2)).cuda()
+    model = VisionReaderRWKV(tiny_rwkv().to('cuda', torch.bfloat16), FakeTower(), tok, reader,
+                             ReaderRecipe(two_look_k=6, lora_skip_second=True))
+    model.enable_lora(4)
+    model.enable_prefix(3)
+    model.enable_boundary()
+    if look2:
+        model.enable_look2_lora(4)
+    reader.cuda()
+    batch = [{'question': 'How many?', 'image': 0, 'answer': '3', 'K': 16, 'turns': [('And the colour?', 'red')]},
+             {'question': 'Read it.', 'image': 1, 'answer': 'B', 'K': 9, 'fmt': 'image_first'},
+             {'question': 'Text only', 'image': None, 'answer': 'yes'},
+             {'question': 'Compare.', 'images': [1, 0], 'answer': 'the left one', 'K': [25, 16], 'fmt': 'reread'}]
+    grids = [model.tower.grids[i].cuda() for i in (0, 1, 1, 0)]
+
+    def step(mode):
+        reader.zero_grad(set_to_none=True)
+        torch.cuda.set_sync_debug_mode(mode)
+        try:
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                loss, _ = model.loss(batch, grids=grids, len_power=0.75, turn_power=0.5)
+            loss.backward()
+        finally:
+            torch.cuda.set_sync_debug_mode('default')
+        return loss.item(), {n: p.grad.clone() for n, p in reader.named_parameters()}
+
+    first, grads = step('default')
+    again, same = step('error')   # raises at the first wait
+    assert first == again and all(torch.equal(grads[n], same[n]) for n in grads)
+
+
 # ---------------------------------------------------------------- the tower one micro-batch ahead (trainer speed-up)
 class ComputeTower:
     """A tower that computes (so the side thread really runs it) and records which thread called it."""

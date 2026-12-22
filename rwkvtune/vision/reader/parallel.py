@@ -59,17 +59,17 @@ class DataParallel:
             for t in tensors:
                 dist.broadcast(t.detach(), self.src, group=self.group)
 
-    def reduce_step(self, params, loss, tokens, seq_tokens, late):
+    def reduce_step(self, params, loss, counts, late):
         """Sum one optimizer step over the ranks, in a single all-reduce.
 
         params: the trained parameters (the optimizer's, in group order: the same on every rank). Each gets the sum
         of the ranks' gradients. A rank whose micro-batches never reached a parameter contributes zeros; a parameter
         no rank reached keeps grad None, as in one process (AdamW then skips it, weight decay included).
         loss: this rank's weighted loss sum (a device scalar; already relative to the global batch).
-        tokens, seq_tokens: this rank's answer and padded token counts. late: this rank is past --max-minutes.
-        Returns (step loss as a device scalar, tokens, seq_tokens, any rank late), equal on every rank."""
+        counts: this rank's integer counts (answer tokens, padded tokens, samples). late: this rank is past
+        --max-minutes. Returns (step loss as a device scalar, summed counts, any rank late), equal on every rank."""
         grads = [p.grad for p in params]
-        stats = torch.tensor([float(g is not None) for g in grads] + [float(tokens), float(seq_tokens), float(late)],
+        stats = torch.tensor([float(g is not None) for g in grads] + [float(c) for c in counts] + [float(late)],
                              device=loss.device)
         flat = torch.cat([(torch.zeros_like(p) if g is None else g).reshape(-1).float() for p, g in zip(params, grads)]
                          + [loss.detach().reshape(1).float(), stats])
@@ -79,11 +79,11 @@ class DataParallel:
             p.grad = flat[o:o + p.numel()].view_as(p).to(p.dtype)
             o += p.numel()
         loss = flat[o].clone()   # a view would keep the whole buffer alive into the next step
-        *reached, tokens, seq_tokens, late = flat[o + 1:].tolist()   # counts: exact in fp32 below 2**24
-        for p, r in zip(params, reached):
+        *stats, late = flat[o + 1:].tolist()   # counts: exact in fp32 below 2**24
+        for p, r in zip(params, stats):
             if not r:
                 p.grad = None
-        return loss, round(tokens), round(seq_tokens), late > 0
+        return loss, [round(c) for c in stats[len(params):]], late > 0
 
     def check_in_sync(self, module, opt):
         """Raise unless every rank holds the same weights of `module` and the same optimizer state (one float64 sum

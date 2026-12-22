@@ -795,6 +795,7 @@ class Pipeline:
                 embeds, state = model.join_looks(embeds, state, *reader(grids, model.second_look_ks(grids), q, mask))
             elif model.two_look_k:
                 x, img, mask = model.second_look_inputs(q_ids, embeds)
+                img = img.to(x.device)
                 h = yield from self._mix_pass(m, 's', model, x, img, rec)
                 e2, s2 = reader(grids, model.second_look_ks(grids), reader.q_in(h), mask)
                 embeds, state = model.join_looks(embeds, state, e2, s2)

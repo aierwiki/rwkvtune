@@ -165,6 +165,9 @@ def runs(tmp_path_factory):
     run('d', 2, 2, '--resume')
     run('e', 1, 4)
     run('f', 2, 4)
+    # --micro-batches with another --batch than the 4 samples a step gets
+    run('g', 1, 2, '--batch', '8', '--micro-batches', '2')
+    run('h', 2, 2, '--batch', '16', '--micro-batches', '1')
     return tmp
 
 
@@ -259,6 +262,18 @@ def test_several_micro_batches_per_rank_differ_only_in_summation_order(runs):
         assert abs(re_['loss'] - rf['loss']) <= 1e-4 and abs(re_['gn'] - rf['gn']) <= 1e-3
 
 
+@pytest.mark.filterwarnings('ignore:CUDA is not available')
+def test_a_fixed_number_of_micro_batches_is_the_mean_over_its_samples(runs):
+    """The same micro-batches as run a, taken by count: the same training bit for bit, although --batch (which weighs
+    the micro-batches) is 2 or 4 times the samples of a step (powers of two, so that the rescaling is exact)."""
+    a, g, h0, h1 = (load(runs / f'{n}.pt') for n in ('a.rank0', 'g.rank0', 'h.rank0', 'h.rank1'))
+    for r in (g, h0, h1):
+        for k in ('reader', 'opt', 'grads'):
+            assert_equal(r[k], a[k])
+    for ra, rg, rh in zip(*(log_lines(runs / n) for n in 'agh')):
+        assert ra['loss'] == rg['loss'] == rh['loss'] and ra['gn'] == rg['gn'] == rh['gn']
+
+
 # ---------------------------------------------------------------- the step all-reduce and the sync check
 def _reduce(rank, world):
     from rwkvtune.vision.reader.parallel import DataParallel
@@ -267,12 +282,12 @@ def _reduce(rank, world):
     if rank == 0:   # p0: only rank 0's micro-batches reached it; p1: no rank's; p2: every rank's
         ps[0].grad = torch.full((2, 3), 1.5)
     ps[2].grad = torch.arange(6.).view(2, 3) * (rank + 1)
-    loss, tok, seq, late = dp.reduce_step(list(ps), torch.tensor(0.25 * (rank + 1)), 10 + rank, 100 * (rank + 1),
-                                          late=rank == 1)
+    loss, counts, late = dp.reduce_step(list(ps), torch.tensor(0.25 * (rank + 1)), [10 + rank, 100 * (rank + 1), 7],
+                                        late=rank == 1)
     assert torch.equal(ps[0].grad, torch.full((2, 3), 1.5))
     assert ps[1].grad is None
     assert torch.equal(ps[2].grad, torch.arange(6.).view(2, 3) * 3)
-    assert (loss.item(), tok, seq, late) == (0.75, 21, 300, True)
+    assert (loss.item(), counts, late) == (0.75, [21, 300, 14], True)
 
     opt = torch.optim.AdamW(ps, lr=0.1)
     opt.step()

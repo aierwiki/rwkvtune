@@ -16,6 +16,8 @@ What it can do at image positions:
 import torch
 import torch.nn.functional as F
 
+from rwkvtune.utils.transfer import upload
+
 
 class _MaskedAdd(torch.autograd.Function):
     """``torch.where(mask, y + d, y)`` as one ``addcmul(y, d, m)`` with m the 0/1 mask in y's dtype (on: the bool mask).
@@ -178,7 +180,7 @@ class _Layers:
 
 
 class ImageContext:
-    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask2=None, lora2=None):
+    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask2=None, lora2=None, device=None):
         """mask: [B, T] bool, positions whose linear maps get the low-rank delta (ignored without ``lora``).
         lora: module with ``delta(name, layer, x)``, ``w0`` / ``a0`` of shape [n_layer, C] and ``scale``
             (``rwkvtune.vision.reader.ImageLoRA``). With the delta's factors as parameters ``A_<name>`` [n_layer, r, in]
@@ -186,14 +188,18 @@ class ImageContext:
             stacks hold, for an adapter that holds a pipeline stage's layers only.
         inject: {layer: [B, T, C]} residual additions (zero outside image positions).
         collect: keep every block's output in ``self.hidden``.
-        mask2, lora2: the same for a second adapter; its positions must not be in ``mask``."""
+        mask2, lora2: the same for a second adapter; its positions must not be in ``mask``.
+        device: where the pass runs, for masks that are still on the host. Whether a mask is empty and where the second
+            one is set is then read there; asking a GPU makes the host wait for all the work queued on it."""
+        put = (lambda t: t) if device is None else (lambda t: upload(t, device))
         self.lora = lora
         self.lora2, self.at = lora2, None   # at: (rows, positions) of the second adapter
         self.mask2 = self._flat = None      # the same positions as a [B, T, 1] mask, and as rows of [B * T, C]
         if mask2 is not None and lora2 is not None and bool(mask2.any()):
-            self.at = mask2.nonzero(as_tuple=True)
-            self.mask2, self._flat = mask2.unsqueeze(-1), self.at[0] * mask2.shape[1] + self.at[1]
-        self.mask = None if mask is None or lora is None or not bool(mask.any()) else mask.unsqueeze(-1)
+            rows, pos = mask2.nonzero(as_tuple=True)
+            self.at = put(rows), put(pos)
+            self.mask2, self._flat = put(mask2).unsqueeze(-1), put(rows * mask2.shape[1] + pos)
+        self.mask = None if mask is None or lora is None or not bool(mask.any()) else put(mask).unsqueeze(-1)
         self._mask_as = {}   # (which, dtype) -> 0/1 mask
         self._split = None if lora is None else _Layers(lora), None if lora2 is None else _Layers(lora2)
         self.inject = inject or {}

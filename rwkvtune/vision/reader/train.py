@@ -180,9 +180,11 @@ def accumulate(model, feed, args, samples=None):
     feed yields (items, batch, prepared) or, from TowerAhead, (items, batch, prepared, grids).
     samples: this process's share of args.batch under data parallel (default all of it). The weights stay
     len(micro-batch) / args.batch, so the processes' gradients and losses sum to the step's.
-    Returns (summed loss on the device, answer tokens, padded tokens): one host sync per step, not per micro-batch."""
-    total_t, got, tok, seq = None, 0, 0, 0
-    while got < (samples or args.batch):
+    args.micro_batches (--micro-batches): take exactly that many micro-batches instead, however many samples they hold.
+    Returns (summed loss on the device, answer tokens, padded tokens, samples): one host sync per step, not per
+    micro-batch."""
+    total_t, got, tok, seq, n, fixed = None, 0, 0, 0, 0, getattr(args, 'micro_batches', 0)
+    while n < fixed if fixed else got < (samples or args.batch):
         items, batch, prepared, grids = with_grids(next(feed))
         w = len(batch) / args.batch
         with torch.autocast('cuda', dtype=torch.bfloat16):
@@ -196,7 +198,16 @@ def accumulate(model, feed, args, samples=None):
         got += len(items)
         tok += info['tokens']
         seq += info['seq_tokens']
-    return total_t, tok, seq
+        n += 1
+    return total_t, tok, seq, got
+
+
+def mean_over_samples(total, params, batch, samples):
+    """--micro-batches: a step weighted by 1 / batch per sample that got `samples` of them, made their mean (in place)."""
+    grads = [p.grad for p in params if p.grad is not None]
+    if grads:
+        torch._foreach_mul_(grads, batch / samples)
+    return total * (batch / samples)
 
 
 def pixel_count(value):
@@ -296,6 +307,12 @@ def parse_args(argv=None):
     ap.add_argument('--steps', type=int, default=2000, help='length of the learning-rate schedule')
     ap.add_argument('--stop-at', type=int, default=0, help='stop at this step (the schedule still uses --steps)')
     ap.add_argument('--batch', type=int, default=64, help='samples per optimizer step')
+    ap.add_argument('--micro-batches', type=int, default=0,
+                    help='micro-batches per optimizer step and process, whatever number of samples they hold, instead of '
+                         'filling --batch. Under --token-budget they cost about the same, so data-parallel processes '
+                         'finish a step together; filling --batch leaves the one that drew short samples waiting for '
+                         'the one that drew long ones (a tenth of the time with 30 samples per process). The step is '
+                         'the mean over the samples it got (0: off)')
     ap.add_argument('--token-budget', type=int, default=8000, help='micro-batch size x longest sequence (est. tokens)')
     ap.add_argument('--lr', type=float, default=2e-4)
     ap.add_argument('--warmup', type=float, default=0.03, help='share of --steps (with --lr-from: of the steps after it)')
@@ -421,6 +438,7 @@ def main(argv=None):
         dp = DataParallel()
         rank, world = dp.rank, dp.world
     assert args.batch % world == 0, f'--batch {args.batch} does not split over {world} processes'
+    assert not (args.micro_batches and args.pp > 1), '--micro-batches does not work with --pp'
     os.makedirs(args.out, exist_ok=True)
     t_start = time.time()
     random.seed(args.seed if dp is None else f'{args.seed}/{rank}')   # per-sample format draws differ by rank
@@ -587,20 +605,24 @@ def main(argv=None):
         torch.save(out, path + '.tmp')
         os.replace(path + '.tmp', path)
 
-    running, t0, tok, seq = None, time.time(), 0, 0
+    trained = [p for g in opt.param_groups for p in g['params']]
+    running, t0, tok, seq, smp = None, time.time(), 0, 0, 0
     while step < args.steps:
         for g in opt.param_groups:
             g['lr'] = lr_at(step, args.steps, args.lr, warmup, args.lr_from, args.lr_floor) * g.get('lr_mult', 1.0)
         opt.zero_grad(set_to_none=True)
         if pipe is None:
-            total_t, n_tok, n_seq = accumulate(model, feed, args, args.batch // world)
+            total_t, *counts = accumulate(model, feed, args, args.batch // world)
         else:
-            total_t, n_tok, n_seq = pipe.step(model, feed, args, args.batch // world)
-        if dp is not None:   # sum the step over the ranks: gradients, loss, token counts; agree on the time limit
-            total_t, n_tok, n_seq, late = dp.reduce_step([p for g in opt.param_groups for p in g['params']], total_t,
-                                                         n_tok, n_seq, (time.time() - t_start) / 60 > args.max_minutes)
-        tok += n_tok
-        seq += n_seq
+            total_t, *counts = *pipe.step(model, feed, args, args.batch // world), args.batch // world
+        if dp is not None:   # sum the step over the ranks: gradients, loss, counts; agree on the time limit
+            total_t, counts, late = dp.reduce_step(trained, total_t, counts,
+                                                   (time.time() - t_start) / 60 > args.max_minutes)
+        if args.micro_batches:
+            total_t = mean_over_samples(total_t, trained, args.batch, counts[2])
+        tok += counts[0]
+        seq += counts[1]
+        smp += counts[2]
         total = total_t.item()
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
         if model.reader.lora is not None:
@@ -619,7 +641,7 @@ def main(argv=None):
             dt = time.time() - t0
             rec = {'step': step, 'loss': round(total, 4), 'ema': round(running, 4), 'gn': round(gn, 3),
                    'lr': opt.param_groups[0]['lr'],
-                   'samples_s': round(args.log_every * args.batch / dt, 2) if step > 1 else None,
+                   'samples_s': round(smp / dt, 2) if step > 1 else None,
                    'seq_tok_s': round(seq / dt), 'ans_tok_s': round(tok / dt),
                    'gates': [round(math.tanh(x), 4) for x in model.reader.refine[0].gates.tolist()],
                    'mem_gb': round(torch.cuda.max_memory_allocated() / 2**30, 1),   # rank 0's
@@ -630,7 +652,7 @@ def main(argv=None):
             if log:
                 log.write(json.dumps(rec) + '\n')
                 log.flush()
-            t0, tok, seq = time.time(), 0, 0
+            t0, tok, seq, smp = time.time(), 0, 0, 0
         if step % args.save_every == 0:
             if dp is not None:   # the ranks' weights and optimizer state must be identical (one sum per tensor)
                 dp.check_in_sync(model.reader, opt)
