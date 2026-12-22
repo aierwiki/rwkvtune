@@ -25,7 +25,7 @@ CUDA kernels unchanged in math (verified same formulas as official `wkv7.cu`).
 
 - **Sampling flavor**: temperature applied before top-p (HF/OpenAI style) vs official `sample_logits` (temperature after top-p filtering). Kept HF-style for ecosystem compatibility.
 - **Training kernel dtype**: the wind-backstepping training kernel requires bf16 and `T % 16 == 0`; official also supports fp16 ("half better"). Left as-is (fp16 support would need kernel work); documented here.
-- **wkv7s/wkv7 CUDA kernel math**: verified identical to official `wkv7.cu` (state update `s = s*w[j] + k[j]*v + sa*b[j]`, decay `exp(-exp(w))`, per-(b,h,i) row layout). Not modified.
+- **wkv7s/wkv7 CUDA kernel math**: verified identical to official `wkv7.cu` (state update `s = s*w[j] + k[j]*v + sa*b[j]`, decay `exp(-exp(w))`, per-(b,h,i) row layout). Not modified. On NVIDIA the training kernels (`wkv7_cuda.cu`) run the same operations in the same order with fewer barriers and shared-memory loads; the plain kernels stay for AMD and as the reference of `tests/test_wkv7_kernels.py` (every output, state and gradient bit for bit).
 
 
 ## GPU validation (OpenI task 935543, A100-40G, real RWKV7-G1k-1.5B weights)

@@ -1,7 +1,26 @@
 #include <cuda_bf16.h>
 #include <assert.h>
 
+// The RWKV-7 recurrence of one head. S is C x C, row i belongs to value channel i, column j to key channel j; per step
+//   sa_i = sum_j a_j S_ij;   S_ij = S_ij w_j + sa_i b_j + v_i k_j;   y_i = sum_j S_ij q_j
+// Its gradient walks the steps backwards and recovers S from the copies kept at the end of every chunk.
+//   w q k v a b y: bf16 (B, T, H, C), the decay is exp(-exp(w));  sa: fp32 (B, T, H, C);  s: fp32 (B, H, chunks, C, C), s[j][i] = S_ij
+//
+// Two implementations with the same operations in the same order, so with the same bits (tests/test_wkv7_kernels.py):
+//   plain      AMD, unusual head sizes, and the tests' reference (-DWKV7_PLAIN)
+//   arranged   NVIDIA, 1.1 to 2 times faster
+#if defined(__HIP_PLATFORM_AMD__) || defined(WKV7_PLAIN) || _C_ > 64 || _C_ % 8 != 0
+#define WKV7_USE_PLAIN
+#endif
+
 using bf = __nv_bfloat16;
+typedef bf * __restrict__ F_;
+typedef const bf * __restrict__ In;
+
+namespace RWKVTUNE_OP_NAMESPACE {   // several head sizes, and other packages' copies, can share a process
+
+#ifdef WKV7_USE_PLAIN
+
 __device__ inline float to_float(const bf & u) { return __bfloat162float(u); }
 #if defined(__HIP_PLATFORM_AMD__)
 // HIP's bf16 header has no __float2bfloat16_rn; __float2bfloat16 also rounds to nearest even.
@@ -9,8 +28,6 @@ __device__ inline bf to_bf(const float & u) { return __float2bfloat16(u); }
 #else
 __device__ inline bf to_bf(const float & u) { return __float2bfloat16_rn(u); }
 #endif
-
-typedef bf * __restrict__ F_;
 
 // HIP: both kernels run with C threads per block. Without a bound the compiler budgets registers for 1024-thread
 // blocks (192 VGPRs on RDNA3) and spills; with it a lane can use all 256. Register allocation only: bit-identical.
@@ -163,10 +180,224 @@ __global__ void WKV_BOUNDS backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_
 }
 #undef DSTATE
 
+#else   // arranged for NVIDIA
+
+// What costs time on these cards, and what is done about it:
+//   - A barrier and the loads behind it cost some 100 cycles: threads meet once per GROUP steps, not once per step, and fetch from
+//     global memory one group ahead.
+//   - An SM serves one shared-memory load of a warp every two cycles, whatever its width up to 16 bytes: vectors are read four
+//     channels at a time.
+//   - The sums run over j one after the other (their order is part of the result), four cycles an addition: y and the next
+//     step's sa are summed side by side, right behind the update of S.
+#define EACH(i, n) _Pragma("unroll") for (int i = 0; i < (n); i++)
+constexpr int C = _C_, GROUP = 4;
+static_assert(_CHUNK_LEN_ % GROUP == 0, "a chunk is a whole number of groups");
+
+__device__ __forceinline__ float up(bf u) { return __bfloat162float(u); }
+__device__ __forceinline__ bf down(float u) { return __float2bfloat16_rn(u); }
+__device__ __forceinline__ float pack(bf x, bf y) { return __uint_as_float(__bfloat16_as_ushort(x) | __bfloat16_as_ushort(y) << 16); }
+__device__ __forceinline__ float low(float p) { return __uint_as_float(__float_as_uint(p) << 16); }
+__device__ __forceinline__ float high(float p) { return __uint_as_float(__float_as_uint(p) & 0xffff0000u); }
+
+struct Vec {   // a head's channels
+    float4 x[C / 4];
+    __device__ __forceinline__ float& operator[](int j) { return ((float*)x)[j]; }
+    __device__ __forceinline__ void get(int j, float* to) const { const float4 z = x[j / 4]; to[0] = z.x; to[1] = z.y; to[2] = z.z; to[3] = z.w; }
+};
+
+// A thread holds ROWS rows of S, or one of SEG segments of a row; then a row's sums pass from thread to thread by shuffles.
+//   1 row, 2 segments   fewest cycles for a head that has an SM to itself
+//   1 row, 1 segment    two heads per SM
+//   2 rows, 1 segment   fewest shared-memory loads per head, for more
+// s_, sa_: what backward needs (40 KB per token at 32 heads); KEEP = false: not written (nothing will be differentiated, or the
+// caller runs this kernel again in backward).
+template <int ROWS, int SEG, bool KEEP>
+__global__ void forward_kernel(const int T, const int H, In w_, In q_, In k_, In v_, In a_, In b_, F_ y_, float* __restrict__ s_, float* __restrict__ sa_) {
+    constexpr int N = C / ROWS, J = C / SEG, THREADS = N * SEG, WORDS = GROUP * C / THREADS;
+    constexpr bool PACK = SEG > 1, AHEAD = SEG > 1;   // b and k in one word; read a step's vectors during the previous hand-over
+    __shared__ Vec W[2][GROUP], B[2][GROUP], K[PACK ? 1 : 2][GROUP], QA[2][GROUP], V[2][GROUP];
+    const int n = threadIdx.x, row = n / SEG, seg = n % SEG, step = H * C;
+    const int part = THREADS > C ? n / C : 0, chan = THREADS > C ? n % C : n;   // the m-th word this thread loads: step part + m * THREADS / C, channel chan + m * THREADS % C
+    const long base = ((long)blockIdx.y * T * H + blockIdx.x) * C;
+    bf w[WORDS], q[WORDS], k[WORDS], v[WORDS], a[WORDS], b[WORDS];
+    auto fetch = [&](int t0) {
+        EACH(m, WORDS) {
+            const int t = min(t0 + part + m * THREADS / C, T - 1), j = chan + m * THREADS % C;
+            const long o = base + (long)t * step + j, next = base + (long)min(t + 1, T - 1) * step + j;
+            w[m] = w_[o]; q[m] = q_[o]; k[m] = k_[o]; v[m] = v_[o]; b[m] = b_[o]; a[m] = a_[next];
+        }
+    };
+    auto publish = [&](int slot) {
+        EACH(m, WORDS) {
+            const int g = part + m * THREADS / C, j = chan + m * THREADS % C;
+            W[slot][g][j] = __expf(-__expf(up(w[m]))); V[slot][g][j] = up(v[m]); QA[slot][g][j] = pack(q[m], a[m]);
+            if (PACK) B[slot][g][j] = pack(b[m], k[m]); else { B[slot][g][j] = up(b[m]); K[slot][g][j] = up(k[m]); }
+        }
+    };
+    float s[J][ROWS], sa[ROWS];
+    EACH(r, ROWS) { sa[r] = 0; EACH(j, J) s[j][r] = 0; }
+    fetch(0); publish(0); fetch(GROUP);
+    for (int t0 = 0, slot = 0; t0 < T; t0 += GROUP, slot ^= 1) {
+        __syncthreads();
+        publish(slot ^ 1); fetch(t0 + 2 * GROUP);
+        float wj[J], bj[J], kj[J], qa[J], vi[ROWS];
+        auto read = [&](int g) {
+            EACH(r, ROWS) vi[r] = V[slot][g][row + r * N];
+            EACH(f, J / 4) {
+                const int j = 4 * f, c = seg * J + j;
+                W[slot][g].get(c, wj + j); B[slot][g].get(c, bj + j); QA[slot][g].get(c, qa + j); if (!PACK) K[slot][g].get(c, kj + j);
+            }
+        };
+        if (AHEAD) read(0);
+        EACH(g, GROUP) {
+            if (!AHEAD) read(g);
+            float qj[J], aj[J], y[ROWS], sn[ROWS];   // sn: the next step's sa
+            EACH(r, ROWS) y[r] = sn[r] = 0;
+            EACH(j, J) {
+                const float bb = PACK ? low(bj[j]) : bj[j], kk = PACK ? high(bj[j]) : kj[j];
+                qj[j] = low(qa[j]); aj[j] = high(qa[j]);
+                EACH(r, ROWS) {
+                    s[j][r] = __fmaf_rn(vi[r], kk, __fmaf_rn(s[j][r], wj[j], sa[r] * bb));
+                    y[r] = __fmaf_rn(s[j][r], qj[j], y[r]); sn[r] = __fmaf_rn(aj[j], s[j][r], sn[r]);
+                }
+            }
+            if (AHEAD && g + 1 < GROUP) read(g + 1);
+            EACH(p, SEG - 1) {   // the last segment ends up with the first one's sum carried on through all segments
+                EACH(r, ROWS) { y[r] = __shfl_up_sync(~0u, y[r], 1); sn[r] = __shfl_up_sync(~0u, sn[r], 1); }
+                EACH(j, J) EACH(r, ROWS) { y[r] = __fmaf_rn(s[j][r], qj[j], y[r]); sn[r] = __fmaf_rn(aj[j], s[j][r], sn[r]); }
+            }
+            const long o = base + (long)(t0 + g) * step + row;
+            EACH(r, ROWS) {
+                if (seg == SEG - 1) y_[o + r * N] = down(y[r]);
+                if (KEEP && seg == 0) sa_[o + r * N] = sa[r];
+                sa[r] = SEG == 1 ? sn[r] : __shfl_sync(~0u, sn[r], (n & 31) | (SEG - 1));
+            }
+        }
+        if (KEEP && (t0 + GROUP) % _CHUNK_LEN_ == 0) {
+            const long o = ((((long)blockIdx.y * H + blockIdx.x) * (T / _CHUNK_LEN_) + t0 / _CHUNK_LEN_) * C + seg * J) * C + row;
+            EACH(j, J) EACH(r, ROWS) s_[o + j * C + r * N] = s[j][r];
+        }
+    }
+}
+
+// Threads 0 .. C-1 hold a row of D, the gradient of S, and give dv and g, the gradient of sa, which feeds back into D. Threads
+// C .. 2C-1 hold a column of S and of D, and give the other gradients, which need every g of their step and feed nothing back.
+// So the first run a group ahead of the second, and only they read the inputs.
+__global__ void backward_kernel(const int T, const int H, In w_, In q_, In k_, In v_, In a_, In b_, In dy_, const float* __restrict__ s_, const float* __restrict__ sa_,
+                                F_ dw_, F_ dq_, F_ dk_, F_ dv_, F_ da_, F_ db_) {
+    struct Step { Vec w, lnw, q, k, b, a, dy, v, sa, g; };   // lnw = -exp(w): the decay's logarithm
+    __shared__ Step steps[3][GROUP];   // one group being written, one read by the rows, one by the columns
+    const bool columns = threadIdx.x >= C;
+    const int i = threadIdx.x % C, step = H * C, R = T / GROUP;
+    const long last = (((long)(blockIdx.y + 1) * T - 1) * H + blockIdx.x) * C + i;   // this channel in the last step; steps count from the end
+    float d[C];
+    EACH(j, C) d[j] = 0;
+    if (!columns) {
+        bf x[GROUP][7]; float x_sa[GROUP];
+        auto fetch = [&](int r) {
+            EACH(g, GROUP) {
+                const long o = last - (long)min(r * GROUP + g, T - 1) * step;
+                x[g][0] = w_[o]; x[g][1] = q_[o]; x[g][2] = k_[o]; x[g][3] = b_[o]; x[g][4] = a_[o]; x[g][5] = dy_[o]; x[g][6] = v_[o]; x_sa[g] = sa_[o];
+            }
+        };
+        auto publish = [&](int slot) {
+            EACH(g, GROUP) {
+                Step& z = steps[slot][g]; const float lnw = -__expf(up(x[g][0]));
+                z.lnw[i] = lnw; z.w[i] = __expf(lnw); z.q[i] = up(x[g][1]); z.k[i] = up(x[g][2]); z.b[i] = up(x[g][3]); z.a[i] = up(x[g][4]); z.dy[i] = up(x[g][5]); z.v[i] = up(x[g][6]); z.sa[i] = x_sa[g];
+            }
+        };
+        fetch(0); publish(0); fetch(1);
+        for (int r = 0, slot = 0; r < R; r++, slot = (slot + 1) % 3) {
+            __syncthreads();
+            publish((slot + 1) % 3); fetch(r + 2);
+#pragma unroll 1
+            for (int g = 0; g < GROUP; g++) {
+                Step& z = steps[slot][g];
+                float q[C], k[C], b[C], a[C], w[C], dv = 0, dsa = 0;
+                const float dyi = z.dy[i];
+                EACH(f, C / 4) z.q.get(4 * f, q + 4 * f);
+                EACH(f, C / 4) z.k.get(4 * f, k + 4 * f);
+                EACH(f, C / 4) z.b.get(4 * f, b + 4 * f);
+                EACH(j, C) { d[j] = __fmaf_rn(dyi, q[j], d[j]); dv = __fmaf_rn(d[j], k[j], dv); dsa = __fmaf_rn(d[j], b[j], dsa); }
+                z.g[i] = dsa; dv_[last - (long)(r * GROUP + g) * step] = down(dv);
+                EACH(f, C / 4) z.a.get(4 * f, a + 4 * f);
+                EACH(f, C / 4) z.w.get(4 * f, w + 4 * f);
+                EACH(j, C) d[j] = __fmaf_rn(d[j], w[j], dsa * a[j]);
+            }
+        }
+        __syncthreads();
+    } else {
+        const float4* const ends = (const float4*)(s_ + (((long)blockIdx.y * H + blockIdx.x) * (T / _CHUNK_LEN_) * C + i) * C);
+        float4 next[C / 4]; float s[C];
+        auto fetch_state = [&](int chunk) { const float4* from = ends + (long)max(T / _CHUNK_LEN_ - 1 - chunk, 0) * C * (C / 4); EACH(f, C / 4) next[f] = from[f]; };
+        EACH(j, C) s[j] = 0;
+        fetch_state(0);
+        __syncthreads();
+        for (int r = 0, slot = 0; r < R; r++, slot = (slot + 1) % 3) {
+            __syncthreads();
+            const bool new_chunk = r % (_CHUNK_LEN_ / GROUP) == 0;
+            if (new_chunk) EACH(f, C / 4) { s[4 * f] = next[f].x; s[4 * f + 1] = next[f].y; s[4 * f + 2] = next[f].z; s[4 * f + 3] = next[f].w; }
+#pragma unroll 1
+            for (int g = 0; g < GROUP; g++) {
+                Step& z = steps[slot][g];
+                const float wi = z.w[i], iw = 1.0f / wi, lnw = z.lnw[i], qi = z.q[i], ki = z.k[i], bi = z.b[i], ai = z.a[i];
+                float dy[C], v[C], sa[C], dsa[C], dq = 0, dw = 0, dk = 0, db = 0, da = 0;
+                EACH(f, C / 4) z.dy.get(4 * f, dy + 4 * f);
+                EACH(f, C / 4) z.v.get(4 * f, v + 4 * f);
+                EACH(f, C / 4) z.sa.get(4 * f, sa + 4 * f);
+                EACH(f, C / 4) z.g.get(4 * f, dsa + 4 * f);
+                EACH(j, C) {
+                    dq = __fmaf_rn(s[j], dy[j], dq);
+                    s[j] = iw * __fmaf_rn(-bi, sa[j], __fmaf_rn(-ki, v[j], s[j]));
+                    const float e = __fmaf_rn(qi, dy[j], d[j]);
+                    dw = __fmaf_rn(e, s[j], dw); dk = __fmaf_rn(e, v[j], dk); db = __fmaf_rn(e, sa[j], db); da = __fmaf_rn(s[j], dsa[j], da);
+                    d[j] = __fmaf_rn(wi, e, ai * dsa[j]);
+                }
+                const long o = last - (long)(r * GROUP + g) * step;
+                dq_[o] = down(dq); dw_[o] = down(dw * wi * lnw); dk_[o] = down(dk); db_[o] = down(db); da_[o] = down(da);
+            }
+            if (new_chunk) fetch_state(r / (_CHUNK_LEN_ / GROUP) + 1);
+        }
+    }
+}
+
+template <int ROWS, int SEG>
+void launch_forward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*a, bf*b, bf*y, float*s, float*sa) {
+    const dim3 heads(H, B), threads(C * SEG / ROWS);
+    if (s) forward_kernel<ROWS, SEG, true><<<heads, threads>>>(T,H,w,q,k,v,a,b,y,s,sa);
+    else forward_kernel<ROWS, SEG, false><<<heads, threads>>>(T,H,w,q,k,v,a,b,y,s,sa);
+}
+
+int multiprocessors() {   // of the current device
+    static thread_local int known = -1, count = 0;
+    int device; cudaGetDevice(&device);
+    if (device != known) { cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device); known = device; }
+    return count;
+}
+
+#endif
+
+}  // namespace
+
+// s, sa null: the states are not kept
 void cuda_forward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*y, float*s, float*sa) {
+    using namespace RWKVTUNE_OP_NAMESPACE;
+#ifdef WKV7_USE_PLAIN
     forward_kernel<<<dim3(H,B), dim3(_C_)>>>(T,H,w,q,k,v,z,a,y,s,sa);
+#else
+    assert(T % GROUP == 0);
+    const int heads = B * H, sms = multiprocessors();
+    if (heads > 2 * sms) launch_forward<2, 1>(B,T,H,w,q,k,v,z,a,y,s,sa);
+    else if (heads > sms || s) launch_forward<1, 1>(B,T,H,w,q,k,v,z,a,y,s,sa);
+    else launch_forward<1, 2>(B,T,H,w,q,k,v,z,a,y,s,sa);
+#endif
 }
 void cuda_backward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*dy, float*s, float*sa, bf*dw, bf*dq, bf*dk, bf*dv, bf*dz, bf*da) {
+    using namespace RWKVTUNE_OP_NAMESPACE;
     assert(T%_CHUNK_LEN_ == 0);
+#ifdef WKV7_USE_PLAIN
     backward_kernel<<<dim3(H,B), dim3(_C_)>>>(T,H,w,q,k,v,z,a,dy,s,sa,dw,dq,dk,dv,dz,da);
+#else
+    backward_kernel<<<dim3(H,B), dim3(2 * _C_)>>>(T,H,w,q,k,v,z,a,dy,s,sa,dw,dq,dk,dv,dz,da);
+#endif
 }
