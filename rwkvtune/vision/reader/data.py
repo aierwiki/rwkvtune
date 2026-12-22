@@ -16,6 +16,10 @@ Nothing to think (2026-12-22, ``vrwkv/gen_think_open.py``): optional column thin
 no). A row with it and without a thinking text has the think block open and closes it at once, so that a model asked
 with thinking on learns which questions need none. Everything else about such a row is a direct row's (its options are
 shuffled too); next to a thinking text the column says nothing new.
+The trainer's --think-open "SHARE:REGEX" lays a share of the direct rows of some sources out this way when they are
+loaded, for the kinds of question no thinking row covers: a model that has seen the open block only with some sources
+answers inside it and ends its turn for the others (12-22: several screenshots with thinking on, 22% closed, 12%
+right; the answer itself was there in 73%).
 Re-read (2026-12-21, the trainer's --reread-frac): a share of the image-first samples (--blind-frac) is laid out in the
 re-read format instead (``model`` docstring; rwkvserve's ``ReaderRunner.render(reread=True)``): the images read blind,
 the question, the same images read again with the question, the question again. Any image-first sample can be: one
@@ -175,11 +179,21 @@ REREAD_MAX_IMAGES = 8   # rwkvserve's ReaderRunner.max_images (16 image segments
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
-    image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it)."""
+    image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it).
+    think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
+    first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
+    a row with the think_open column. The draw is the row's last one and only made for such rows."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0):
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=()):
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
-        self.reread_frac = reread_frac
+        self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
+
+    def asked_to_think(self, r, rng):
+        name = os.path.basename(r.get('_file') or '')
+        for share, pattern in self.think_open:
+            if pattern.search(name):
+                return rng.random() < share
+        return False
 
     def __call__(self, r, rng=random):
         """One parquet row -> one training item, or None if an image does not decode. Rows with several images
@@ -218,7 +232,24 @@ class SampleFormat:
             if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
                     and clean_question(q):
                 item['fmt'] = REREAD      # ... and is read again once the question is known
+        if self.think_open and not think and not item.get('think_open') and self.asked_to_think(r, rng):
+            item['think_open'] = True
         return item
+
+
+def parse_think_open(specs):
+    """--think-open's "SHARE:REGEX" texts as SampleFormat's think_open."""
+    out = []
+    for spec in specs or ():
+        share, colon, pattern = spec.partition(':')
+        try:
+            share = float(share)
+        except ValueError:
+            colon = ''
+        if not colon or not pattern or not 0 < share <= 1:
+            raise ValueError(f'{spec!r}: "SHARE:REGEX" is expected, the share above 0 and at most 1')
+        out.append((share, re.compile(pattern)))
+    return out
 
 
 def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0,

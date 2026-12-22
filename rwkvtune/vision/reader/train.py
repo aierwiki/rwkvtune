@@ -102,7 +102,7 @@ import time
 
 import torch
 
-from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, prefetcher, with_grids
+from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
 from .model import ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
@@ -341,6 +341,10 @@ def parse_args(argv=None):
                     help='the second reading of the re-read samples in vertical strips of W columns, each strip row by '
                          'row (1: column by column). Default: 0 = off, row by row as every other reading, or with '
                          '--resume the checkpoint\'s')
+    ap.add_argument('--think-open', nargs='+', default=[], metavar='SHARE:REGEX',
+                    help='of the direct rows whose shard name REGEX finds, this share is asked with thinking on: the '
+                         'think block open and closed at once, then the answer. Several: the first one that matches a '
+                         'shard counts')
     ap.add_argument('--mc-shuffle', type=float, default=0.5, help='share of multiple-choice samples with shuffled options')
     ap.add_argument('--dense-k', default='', help='regex on shard file names: text-dense sources, trained mostly unpooled')
     ap.add_argument('--multi-k-cap', type=int, default=0,
@@ -377,6 +381,10 @@ def parse_args(argv=None):
         ap.error('--reread-strip is a number of columns, 0 (off) or more')
     if args.reread_strip and not args.reread_frac:
         ap.error('--reread-strip orders the second reading of the re-read samples: it needs --reread-frac')
+    try:
+        parse_think_open(args.think_open)
+    except (ValueError, re.error) as e:
+        ap.error(f'--think-open: {e}')
     return args
 
 
@@ -388,6 +396,8 @@ def format_note(args):
         note += f' ({args.blind_frac * args.reread_frac:.1%} of image samples; both readings of an image use its one K)'
         if args.reread_strip:
             note += f' | second reading in strips of {args.reread_strip} columns'
+    if args.think_open:
+        note += ' | asked with thinking on, nothing to think: ' + ', '.join(args.think_open)
     return note
 
 
@@ -533,7 +543,8 @@ def main(argv=None):
               f'{args.lr * args.lr_floor:g} at step {args.steps}', flush=True)
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
-    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
+    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
+                       parse_think_open(args.think_open))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:

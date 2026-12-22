@@ -6,17 +6,20 @@ is assembled, and loses, exactly as before the option existed (the old ``loss_it
 out here). The token-level cross-check against what rwkvserve renders for a request with thinking on is in
 vrwkv/tests/test_think.py.
 """
+import collections
 import io
 import json
 import random
+import re
 
 import pytest
 import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV
-from rwkvtune.vision.reader.data import SampleFormat, inline_options, prefetcher, reclean, shuffle_options
+from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV, train
+from rwkvtune.vision.reader.data import (SampleFormat, inline_options, parse_think_open, prefetcher, reclean,
+                                         shuffle_options)
 from rwkvtune.vision.reader.model import ASSISTANT, ASSISTANT_THINK, STOP, THINK_CLOSE, clean_question, sample_images
 from rwkvtune.vision.reader.modules import Reader
 from rwkvtune.vision.reader.train import official_tokenizer
@@ -392,6 +395,51 @@ def test_sample_format_reads_think_open():
     assert item['think'] == THINK and 'think_open' not in item
     assert {fmt(dict(rows()[1], think_open=True))['answer'] for _ in range(40)} == {'A', 'B', 'C'}
     assert {fmt(dict(rows()[0], think_open=True)).get('fmt') for _ in range(60)} == {None, 'image_first', 'reread'}
+
+
+def test_think_open_share_of_the_direct_rows_of_a_source():
+    """--think-open: a share of the direct rows of matching shards is asked with thinking on. Everything else of the
+    row, and every draw before it, is what it was; rows of other shards draw nothing more."""
+    old = SampleFormat(mc_shuffle=1.0, blind_frac=0.5, reread_frac=0.5)
+    new = SampleFormat(1.0, 0.5, 2000, 0.5, parse_think_open(['0.4:^multi', '1:^ui_(?!old)', '0.01:^ui_']))
+    count = collections.Counter()
+    for n in range(300):
+        r = rows()[n % len(rows())]
+        for name in ('multi_w4-00001.parquet', 'ui_marks-00000.parquet', 'ui_old-00000.parquet', 'chartqa-00000.parquet', None):
+            row = dict(r, _file=f'/data/multi/{name}') if name else r
+            a, b = random.Random(n), random.Random(n)
+            random.seed(n)
+            x = comparable(old(row, a))
+            random.seed(n)
+            y = comparable(new(row, b))
+            opened = y.pop('think_open', False)
+            assert x == y
+            count[name] += opened
+            if name in (None, 'chartqa-00000.parquet'):
+                assert a.random() == b.random() and not opened
+    assert 95 < count['multi_w4-00001.parquet'] < 145 and count['ui_marks-00000.parquet'] == 300
+    assert count['ui_old-00000.parquet'] < 15
+    every = SampleFormat(think_open=parse_think_open(['1:.']))
+    item = every(dict(rows()[0], think=THINK, _file='a.parquet'))
+    assert item['think'] == THINK and 'think_open' not in item          # a row that thinks keeps its thinking
+    assert every(dict(rows()[0], _file='a.parquet'))['think_open'] is True
+
+
+@pytest.mark.parametrize('spec', ['0.4', 'x:^multi', '0:^multi', '1.2:^multi', '0.4:', '0.4:('])
+def test_think_open_specs(spec):
+    with pytest.raises((ValueError, re.error)):
+        parse_think_open([spec])
+    with pytest.raises(SystemExit):
+        train.parse_args(['--rwkv', 'r', '--qwen', 'q', '--data', 'd', '--out', 'o', '--think-open', spec])
+
+
+def test_think_open_option_reaches_the_log_line():
+    args = train.parse_args(['--rwkv', 'r', '--qwen', 'q', '--data', 'd', '--out', 'o', '--think-open', '0.4:^multi',
+                             '0.1:^(?!.*chart)', '--mc-shuffle', '1'])
+    assert args.think_open == ['0.4:^multi', '0.1:^(?!.*chart)'] and args.mc_shuffle == 1
+    assert '0.4:^multi, 0.1:^(?!.*chart)' in train.format_note(args)
+    args.think_open = []
+    assert 'thinking' not in train.format_note(args)
 
 
 class PrepTower:

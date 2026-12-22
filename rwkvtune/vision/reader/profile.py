@@ -476,6 +476,7 @@ def parse_args(argv=None):
     ap.add_argument('--reread-frac', type=float, default=0.0)
     ap.add_argument('--reread-strip', type=int, default=0)
     ap.add_argument('--mc-shuffle', type=float, default=0.5)
+    ap.add_argument('--think-open', nargs='+', default=[], metavar='SHARE:REGEX')
     ap.add_argument('--dense-k', default='')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--max-pixels', type=pixel_count, default=None,
@@ -528,7 +529,7 @@ def main(argv=None):
         sys.exit('profile: a CUDA (or ROCm) GPU is required')
     if args.batch < 1 or args.steps < 1 or args.warmup < 0 or args.settle < 0:
         sys.exit('profile: --batch and --steps must be positive, --warmup and --settle nonnegative')
-    from .data import SampleFormat, ShardStream, expand_mix, prefetcher
+    from .data import SampleFormat, ShardStream, expand_mix, parse_think_open, prefetcher
     from .model import ReaderRecipe, load_reader, pixel_budget
     from .train import build, resolve_grad_ckpt_tokens
 
@@ -564,7 +565,8 @@ def main(argv=None):
     files = expand_mix(args.data, log=lambda m: print(m, flush=True))
     if not files:
         sys.exit(f'profile: no parquet files match {args.data!r}')
-    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac)
+    fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
+                       parse_think_open(args.think_open))
     raw = prefetcher(iter(ShardStream(files, seed=args.seed)), model.tower, fmt, args.token_budget,
                      workers=args.workers, extra_k=args.two_look,
                      dense_re=re.compile(args.dense_k) if args.dense_k else None,
