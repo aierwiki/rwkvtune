@@ -186,7 +186,8 @@ class Reader(nn.Module):
         # changes, and nothing is added without an image.
         self.prefix = None
         self.boundary = None  # optional learned image boundary vectors (ImageBoundary)
-        self.places = None    # optional: where the answers stand (PlaceHead), for training and to recall those cells
+        self.places = None    # optional: where the answers stand (PlaceHead), for training, to recall or to mark those cells
+        self.marks = None     # optional: what a cell that is likely the answer's place carries into the answer pass
 
     def enable_prefix(self, init):
         self.prefix = nn.Parameter(init.detach().clone().float().to(self.layer_mix.device))
@@ -206,6 +207,12 @@ class Reader(nn.Module):
     def enable_places(self, blocks, d_rwkv, rank=384):
         self.places = PlaceHead(blocks, d_rwkv, rank).to(self.layer_mix.device)
         return self.places
+
+    def enable_marks(self, d_rwkv):
+        """The vectors a marked cell carries (``VisionReaderRWKV.mark_cells``): one added to its embedding, one to its vector
+        of every state-channel layer. From zero: marks change nothing at first."""
+        self.marks = nn.Parameter(torch.zeros(1 + len(self.state_layers), d_rwkv, device=self.layer_mix.device))
+        return self.marks
 
     def question(self, hidden, mask):
         """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]."""
@@ -333,8 +340,8 @@ class PlaceHead(nn.Module):
     finds it for half of the questions, and what it finds is wrong where the answer is. The answer's few tokens teach that
     search only indirectly; where the place is known (``data.Places``) the loss on these scores
     (``VisionReaderRWKV.place_loss``) trains it directly: the gradient reaches what writes those states, the reader and the
-    image-position LoRA. At inference the head runs only where the recipe recalls the best cells (``ReaderRecipe.recall``),
-    on the states of the second look's pass, which is there anyway.
+    image-position LoRA. At inference the head runs only where the recipe recalls the best cells (``ReaderRecipe.recall``)
+    or marks them (``ReaderRecipe.mark_places``), on the states of the second look's pass, which is there anyway.
 
     blocks: after which of the RWKV's blocks (1: the first). Per block the score of a cell is its layer-normalised state,
     whitened, times a trained vector. The whitening (the strongest ``rank`` directions of such states, all with the same

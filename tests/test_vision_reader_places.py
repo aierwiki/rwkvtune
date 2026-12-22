@@ -12,6 +12,8 @@
 - the second look's pass with the state channel: only the second look changes;
 - recall: the N cells the head scores best in the second look's pass, once more after the first look, with the LoRA; none in a
   blind reading; as many as ``image_tokens`` says; in strips too; the same in an exported directory;
+- marks: every cell of the first look carries its share on the log scale times the learned vectors, nothing in a blind reading
+  or a 'plain' sample; from zero nothing changes; who has marks is not asked for the place in the answer pass;
 - the trainer: a new head is fitted, saved, resumed bit for bit; the recipe carries the recall; the export leaves the head out
   where nothing is recalled.
 
@@ -19,6 +21,7 @@ Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_places.py
 """
 import hashlib
 import json
+import math
 import random
 
 import pytest
@@ -55,7 +58,7 @@ def tok():
     return train.official_tokenizer()
 
 
-def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0, state=False, prefix=0):
+def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0, state=False, prefix=0, marks=None):
     torch.manual_seed(0)
     reader = Reader(L, C, 32, d=64, n_refine=2, heads=4, state_layers=(1, 2))
     recipe = ReaderRecipe(two_look_k=6, k_small=16, k_large=16, reread_strip=strip)
@@ -71,7 +74,11 @@ def make_model(rwkv, tok, places=(), w=0.0, strip=0, recall=0, state=False, pref
         model.fit_places([(BATCH, None, None)])
         with torch.no_grad():
             head.w.add_(w * torch.randn_like(head.w))
-    recipe.recall, recipe.look2_state = recall, state
+    if marks is not None:
+        vectors = model.reader.enable_marks(C)
+        with torch.no_grad():
+            vectors.add_(marks * torch.randn_like(vectors))
+    recipe.recall, recipe.look2_state, recipe.mark_places = recall, state, marks is not None
     return model
 
 
@@ -227,9 +234,75 @@ def test_the_state_channel_in_the_second_looks_pass(rwkv, tok, prefix):
 
 def test_recall_needs_the_head(rwkv, tok):
     model = make_model(rwkv, tok, recall=3)
-    with pytest.raises(ValueError, match='recall needs the head'):
+    with pytest.raises(ValueError, match='need the head'):
         model.read_images(['How many?'], model.tower([0]), [16])
     assert 'recall' not in ReaderRecipe().to_dict() and ReaderRecipe(**ReaderRecipe(recall=3).to_dict()).recall == 3
+
+
+def marks_by_hand(model, question, grid, K):
+    """How much of the marks each cell of a reading carries [cells, 1]."""
+    share = torch.softmax(sum(scores_by_hand(model.reader.places, second_pass(model, question, grid, K)[1])).double(), 0)
+    return (torch.log(share * len(share)) / math.log(len(share))).clamp(min=0)[:, None].float()
+
+
+@pytest.mark.parametrize('recall,state,strip', [(0, True, 0), (3, False, 0), (0, False, 2)])
+def test_marks_are_the_shares_times_the_vectors(rwkv, tok, recall, state, strip):
+    old, zero, new = (make_model(rwkv, tok, (AT,), w=8.0, recall=recall, state=state, strip=strip, marks=v) for v in (None, 0.0, 0.3))
+    grids, Ks = new.tower([0, 1, 2, 0]), [16, 9, 12, 16]
+    questions, blind = ['How many?', 'Read it.', 'And again?', 'What is on the left side of it?'], [False, True, False, False]
+    (a, sa), (z, sz), (b, sb) = (m.read_images(questions, grids, Ks, blind=blind) for m in (old, zero, new))
+    assert all(torch.equal(x, y) for x, y in zip(a, z)) and all(torch.equal(x, y) for v, w in zip(sa, sz) for x, y in zip(v, w))
+    V, seen = new.reader.marks, 0
+    for i, (x, y) in enumerate(zip(a, b)):
+        n = x.shape[0] - x.k2 - x.recalled
+        assert (y.k2, y.recalled, y.shape) == (x.k2, x.recalled, x.shape) and torch.equal(y[n + x.recalled:], x[n + x.recalled:])
+        if blind[i]:
+            assert torch.equal(x, y) and all(torch.equal(v[i], w[i]) for v, w in zip(sa, sb))
+            continue
+        how = marks_by_hand(new, questions[i], grids[i], Ks[i])
+        assert 0 < int((how > 0).sum()) < n and how.max() <= 1
+        assert torch.allclose(y[:n] - x[:n], how * V[0], atol=1e-4)
+        assert all(torch.allclose(w[i][:n] - v[i][:n], how * V[j + 1], atol=1e-4) for j, (v, w) in enumerate(zip(sa, sb)))
+        seen += float(how.max()) > 0.2
+    assert seen
+
+
+def test_marks_in_training(rwkv, tok):
+    kw = dict(places=(AT,), w=8.0)
+    plain, marked = make_model(rwkv, tok, **kw), make_model(rwkv, tok, marks=0.3, **kw)
+    batch = [dict(b, plain=True) for b in BATCH]
+    # every sample plain: the loss without marks, both parts of the place's, no gradient to the vectors
+    assert torch.equal(plain.loss(BATCH, place_weight=0.3)[0], marked.loss(batch, place_weight=0.3)[0])
+    marked.reader.zero_grad(set_to_none=True)
+    marked.loss(batch, grad_ckpt=False, place_weight=0.3)[0].backward()
+    assert marked.reader.marks.grad is None or not marked.reader.marks.grad.any()
+    # one plain sample of two: the marked one's place counts in the second look's pass only
+    two = [dict(BATCH[0], plain=True), dict(BATCH[0], question='Where is it?')]
+    off, on = (marked.loss(two, place_weight=v)[0].detach() for v in (0.0, 1.0))
+    grid = marked.tower([0])[0]
+    gh, gw = grid_for(16, *grid.shape[:2])
+    want = box_cells(BOX, gh, gw)
+    ce = lambda states: -(want * torch.log_softmax(scores_by_hand(marked.reader.places, states)[0], 0)).sum()   # noqa: E731
+    choosing = [ce(second_pass(marked, b['question'], grid, 16)[1]) for b in two]
+    embeds, state = plain.read_samples(two[:1], [grid])
+    x, ctx, _, lengths, _ = plain.assemble(plain.loss_items(two[:1]), embeds, state)
+    ctx.collect()
+    plain.run_rwkv(x, ctx, dtype=torch.bfloat16, lengths=lengths)
+    s = plain._img_pos[0][0][0]
+    answering = ce([ctx.hidden[AT - 1][0, s:s + gh * gw]])
+    assert float(on - off) == pytest.approx(float(sum(choosing) + answering) / 2, rel=2e-3)
+    g = grads(marked, place_weight=1.0)[1]
+    assert g['marks'].abs().sum(1).gt(0).all() and g['places.w'].abs().sum() > 0      # the embedding's vector and every layer's
+
+
+def test_marks_need_the_head_and_come_with_a_checkpoint(rwkv, tok):
+    with pytest.raises(ValueError, match='need the head'):
+        make_model(rwkv, tok, marks=0.1).read_images(['How many?'], ComputeTower()([0]), [16])
+    a, b = make_model(rwkv, tok, (AT,), w=0.5, marks=0.3), make_model(rwkv, tok)
+    load_reader(b, {'reader': a.reader.state_dict()})
+    b.recipe.mark_places = True
+    assert torch.equal(a.reader.marks, b.reader.marks) and torch.equal(a.loss(BATCH)[0], b.loss(BATCH)[0])
+    assert 'mark_places' not in ReaderRecipe().to_dict() and ReaderRecipe(**ReaderRecipe(mark_places=True).to_dict()).mark_places
 
 
 def test_who_learns(rwkv, tok):
@@ -299,6 +372,10 @@ def test_places_file(tmp_path):
         return [fmt(r, rng) for r in (row, mc, multi) * 5]
     a, b = drawn(None), drawn(places)
     assert [{k: v for k, v in x.items() if k not in ('boxes', 'image')} for x in b] == [{k: v for k, v in x.items() if k != 'image'} for x in a]
+    # a share of those with a place goes without marks
+    fmt = SampleFormat(1.0, places=places, mark_plain=0.5)
+    asked = [fmt(row, rng) for _ in range(60)]
+    assert 10 < sum(bool(a.get('plain')) for a in asked) < 50 and not any('plain' in fmt(dict(row, image=other), rng) for _ in range(20))
 
 
 # ---------------------------------------------------------------------------------------------- the trainer's main()
@@ -368,19 +445,48 @@ def test_trainer_recalls_and_the_recipe_carries_it(trainer, tmp_path, capsys):
 
 
 @pytest.mark.filterwarnings('ignore:CUDA is not available')
-@pytest.mark.parametrize('recall', [0, 3])
-def test_the_export_has_the_head_only_for_a_recall(trainer, tmp_path, recall):
+def test_trainer_marks_and_the_recipe_carries_it(trainer, tmp_path, capsys):
+    run, on = trainer
+    with pytest.raises(ValueError, match='--mark-places needs the head'):
+        run(tmp_path / 'none', '--steps', '1', '--mark-places', '1')
+    run(tmp_path / 'first', '--steps', '4', '--stop-at', '1', *on)      # a run with the head goes on with marks
+    run(tmp_path / 'first', '--steps', '4', '--stop-at', '2', '--resume', '--mark-places', '1', '--mark-lr', '1e-2', *on)
+    assert 'marks: 3 vectors' in capsys.readouterr().out
+    first = load(tmp_path / 'first' / 'last.pt')
+    assert first['reader']['marks'].shape == (3, C) and first['recipe']['mark_places'] is True
+    for name in ('whole', 'parts'):
+        (tmp_path / name).mkdir()
+        torch.save(first, tmp_path / name / 'last.pt')
+    more = ('--mark-lr', '1e-2', *on)
+    run(tmp_path / 'whole', '--steps', '4', '--resume', '--mark-places', '1', *more)
+    run(tmp_path / 'parts', '--steps', '4', '--stop-at', '3', '--resume', '--mark-places', '1', *more)
+    capsys.readouterr()
+    model, _ = run(tmp_path / 'parts', '--steps', '4', '--resume', *more)      # not said again: the checkpoint's
+    assert 'marks of the checkpoint kept' in capsys.readouterr().out and model.recipe.mark_places
+    whole, parts = (load(tmp_path / name / 'last.pt') for name in ('whole', 'parts'))
+    assert whole['reader']['marks'].abs().sum() > 0 and whole['recipe'] == parts['recipe']
+    assert all(same(whole[k], parts[k]) for k in ('reader', 'reader_ema', 'opt'))
+    run(tmp_path / 'parts', '--steps', '5', '--resume', '--mark-places', '0', *more)      # and off again: they stay as they are
+    off = load(tmp_path / 'parts' / 'last.pt')
+    assert 'mark_places' not in off['recipe'] and torch.equal(off['reader']['marks'], parts['reader']['marks'])
+
+
+@pytest.mark.filterwarnings('ignore:CUDA is not available')
+@pytest.mark.parametrize('recall,marks', [(0, 0), (3, 0), (0, 1)])
+def test_the_export_has_the_head_only_where_it_is_used(trainer, tmp_path, recall, marks):
     from safetensors.torch import load_file
     run, on = trainer
-    run(tmp_path / 'run', '--steps', '1', '--recall', str(recall), *on)
+    run(tmp_path / 'run', '--steps', '2', '--recall', str(recall), '--mark-places', str(marks), *on)
     torch.save(tiny_rwkv().state_dict(), tmp_path / 'rwkv.pth')
     tiny_qwen_dir(tmp_path / 'qwen')
     export.export(tmp_path / 'run' / 'last.pt', tmp_path / 'rwkv.pth', tmp_path / 'qwen', tmp_path / 'out', state_layers=(1, 2))
     sd = load_file(tmp_path / 'out' / 'reader.safetensors')
-    assert sd and any('places' in k for k in sd) == bool(recall)
+    assert sd and any('places' in k for k in sd) == bool(recall or marks) and ('marks' in sd) == bool(marks)
     cfg, reader, recipe, *_ = export.load_reader_parts(tmp_path / 'out')
-    assert recipe.recall == recall and (reader.places is None) == (not recall)
-    if recall:
+    assert recipe.recall == recall and recipe.mark_places == bool(marks) and (reader.places is None) == (not (recall or marks))
+    if marks:
+        assert torch.equal(reader.marks, load(tmp_path / 'run' / 'last.pt')['reader_ema']['marks'].float())
+    if recall or marks:
         saved = load(tmp_path / 'run' / 'last.pt')['reader_ema']
         assert reader.places.at == (AT,) and all(torch.equal(getattr(reader.places, k), saved[f'places.{k}'].float()) for k in ('w', 'mean', 'white'))
         ck = load(tmp_path / 'run' / 'last.pt')

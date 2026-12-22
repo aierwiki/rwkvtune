@@ -214,11 +214,14 @@ class SampleFormat:
     think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
     first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
     a row with the think_open column. The draw is the row's last one and only made for such rows.
-    places: a ``Places`` (--places): a one-image item whose (first) question it knows gets 'boxes'; no draw."""
+    places: a ``Places`` (--places): a one-image item whose (first) question it knows gets 'boxes'; no draw.
+    mark_plain: the share of the items with 'boxes' whose cells are not marked, 'plain' (--mark-plain, with --mark-places;
+    one draw per such item, its last, only when it is nonzero)."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), places=None):
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), places=None,
+                 mark_plain=0.0):
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
-        self.places = places
+        self.places, self.mark_plain = places, mark_plain
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
 
     def asked_to_think(self, r, rng):
@@ -271,6 +274,8 @@ class SampleFormat:
                 item['fmt'] = REREAD      # ... and is read again once the question is known
         if self.think_open and not think and not item.get('think_open') and self.asked_to_think(r, rng):
             item['think_open'] = True
+        if self.mark_plain and 'boxes' in item and rng.random() < self.mark_plain:
+            item['plain'] = True
         return item
 
 

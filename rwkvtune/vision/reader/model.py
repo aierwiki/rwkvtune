@@ -69,7 +69,9 @@ Passes per batch:
      channel, without which the states hardly know which cells matter); the reader, conditioned on that
      reading, adds K2 more embeddings. With ``recall`` N the N cells of the first look whose states in that pass
      say loudest "here is what is asked for" come once more in between (their embeddings as they are): what
-     matters of a thousand tokens is then among the last ones the RWKV reads before it answers.
+     matters of a thousand tokens is then among the last ones the RWKV reads before it answers. With ``mark_places``
+     they carry it where they stand: every cell of the first look learned vectors times how likely it is the place, so
+     the answer pass knows at a cell, from its first block on, what only the whole picture could tell.
   4. The full sequence from the zero state: image embeddings at image positions, state-channel vectors added
      to the residual stream there, image-position LoRA on the first look. Gradients reach the reader.
 """
@@ -118,10 +120,11 @@ class ReaderRecipe:
                                       # the learned prefix
     recall: int = 0                   # cells of the first look given once more, those the RWKV's states of that pass
                                       # mark as the answer's place (``modules.PlaceHead``); 0 = off
+    mark_places: bool = False         # the first look's cells carry how likely those states make each the answer's place
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip', 'look2_state', 'recall'):   # off is not written: recipes without the option stay as they were
+        for k in ('boundary', 'reread_strip', 'look2_state', 'recall', 'mark_places'):   # off is not written: recipes without the option stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -281,8 +284,10 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
         model.enable_look2_lora(sd['look2_lora.A_r'].shape[1])
     if 'places.w' in sd and model.reader.places is None:
         model.reader.enable_places(sd['places.blocks'].tolist(), sd['places.mean'].shape[1], sd['places.w'].shape[1])
+    if 'marks' in sd and model.reader.marks is None:
+        model.reader.enable_marks(sd['marks'].shape[1])
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'places.')) for k in missing), (
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'places.', 'marks')) for k in missing), (
         missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
@@ -308,6 +313,7 @@ class VisionReaderRWKV(nn.Module):
         self.ids_asst_think = enc(ASSISTANT_THINK)   # the think block left open (a sample with thinking)
         self.place_log = 0.0   # ``place_loss``' sums since the trainer last took them
         self._look = None      # the last second look's pass, for the head: (its cells, the states)
+        self._plain = None     # per reading of the training batch: its cells are not marked (``mark_cells``)
         if self.reader.boundary is not None:   # a reader that came with its boundary vectors (an exported directory)
             self._check_boundary(self.reader.boundary.open, self.reader.boundary.close)
 
@@ -529,12 +535,39 @@ class VisionReaderRWKV(nn.Module):
             look = [(i, s, e.shape[0]) for i, (s, e) in enumerate(zip(starts, embeds))], [ctx.hidden[b - 1] for b in head.at]
             if torch.is_grad_enabled():
                 self._look = look   # for ``place_loss``
+        if (self.recipe.recall or self.recipe.mark_places) and head is None:
+            raise ValueError('recall and marks need the head that says where the answer stands (Reader.places)')
         if self.recipe.recall:
-            if head is None:
-                raise ValueError('recall needs the head that says where the answer stands (Reader.places)')
             counts = [0 if blind and blind[i] else self.recall_count(e.shape[0]) for i, e in enumerate(embeds)]
             recalled = counts, self.recall_cells(*look, counts)
+        if self.recipe.mark_places:
+            plain = blind or [False] * len(embeds)
+            if torch.is_grad_enabled() and self._plain is not None:
+                plain = [a or b for a, b in zip(plain, self._plain)]
+                self._plain = plain   # for ``place_loss``
+            embeds, state = self.mark_cells(embeds, state, self.place_scores(*look), plain)
         return self.join_looks(embeds, state, e2, s2, recalled)
+
+    @torch.no_grad()
+    def place_scores(self, readings, states):
+        """The ``PlaceHead``'s scores of the first looks' cells, one reading after the other. Per reading (row, first position,
+        cells) of a pass over question and first look; states: the outputs [B, T, C] of the blocks the head reads."""
+        rows = torch.arange(len(readings)).repeat_interleave(torch.tensor([k for *_, k in readings]))
+        at = torch.cat([torch.arange(s, s + k) for _, s, k in readings])
+        rows, at = upload(torch.stack([torch.tensor([i for i, *_ in readings])[rows], at]), self.device)
+        return sum(self.reader.places(j, h[rows, at]) for j, h in enumerate(states))
+
+    def mark_cells(self, embeds, state, scores, plain):
+        """The first looks with every cell's likelihood of being the answer's place written on it: its share of the picture
+        (softmax of the scores) on a log scale, 0 for the share all cells would have alike or less, 1 for all of it, times
+        ``Reader.marks``. scores: ``place_scores``; plain: the readings that stay as they are (no question, or the training's
+        choice). The cells the head is sure of get much, a few candidates each somewhat less, the page around them nothing."""
+        n, V = [e.shape[0] for e in embeds], self.reader.marks
+        how = [x.new_zeros(k) if off or k < 2 else (torch.log_softmax(x, 0) / math.log(k) + 1).clamp(min=0)
+               for x, k, off in zip(scores.split(n), n, plain)]
+        how = torch.cat(how)[:, None]
+        put = lambda parts, v: list((torch.cat(list(parts)) + (how * v).to(parts[0].dtype)).split(n))   # noqa: E731
+        return put(embeds, V[0]), [put(vecs, v) for vecs, v in zip(state, V[1:])]
 
     def recall_count(self, n_cells):
         """How many of a first look's cells are given once more: the recipe's number, at most a quarter of them."""
@@ -782,6 +815,8 @@ class VisionReaderRWKV(nn.Module):
         questions, Ks, blind, grids = self.read_args(samples, grids, train)
         # Per reading, for ``place_loss``: the cells (rows, columns) of its first look, None where the question was not known
         self._asked_cells = [None if b else grid_for(K, *g.shape[:2]) for K, g, b in zip(Ks, grids, blind)]
+        # Per reading: its cells stay unmarked (a training sample's 'plain'; ``mark_cells``)
+        self._plain = [bool(b.get('plain')) for b in samples for _ in range(len(sample_images(b)) * readings(b.get('fmt')))]
         strips = self.sample_strips(samples)
         return self.read_images(questions, grids, Ks, blind=blind, **({'strips': strips} if strips else {}))
 
@@ -833,16 +868,18 @@ class VisionReaderRWKV(nn.Module):
         the cross-entropy between the ``PlaceHead``'s scores of the cells and the boxes, averaged over the head's blocks;
         their sum over n, the samples of the batch. hidden: the answer pass' outputs [B, T, C] by block. The same for the
         states of the second look's pass (``_look``; constants, so this part trains the head only): there the head also
-        chooses the cells to recall. ``place_log`` counts for the trainer's log, of the pass that chooses: [cross-entropy,
-        how often the best cell touches a box, the boxes' share in the best cells (as many as are recalled, else 48),
-        samples]."""
+        chooses the cells to recall or to mark. Marked cells say it already in the answer pass: such a sample has the second
+        part only (``mark_places``; 'plain' samples have both). ``place_log`` counts for the trainer's log, of the pass that
+        chooses: [cross-entropy, how often the best cell touches a box, the boxes' share in the best cells (as many as are
+        recalled, else 48), samples]."""
         head, look, total, log = self.reader.places, self._look, [], []
         for i, s, (gh, gw), reading, boxes in placed:
             target = box_cells(boxes, gh, gw)
             if not target.any():
                 continue
             target = upload(target, self.device)
-            passes = [[head(j, hidden[b - 1][i, s:s + gh * gw]) for j, b in enumerate(head.at)]]
+            marked = self.recipe.mark_places and not self._plain[reading]
+            passes = [] if marked else [[head(j, hidden[b - 1][i, s:s + gh * gw]) for j, b in enumerate(head.at)]]
             if look is not None:
                 row, first, k = look[0][reading]
                 passes.append([head(j, h[row, first:first + k]) for j, h in enumerate(look[1])])
@@ -884,7 +921,8 @@ class VisionReaderRWKV(nn.Module):
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
              robust_loss=None, place_weight=0.0):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``), boxes (``placed``)}.
+        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``), boxes (``placed``), plain
+        (``mark_cells``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``),
         plus place_weight x ``place_loss`` with a ``PlaceHead``; mean over the batch."""
