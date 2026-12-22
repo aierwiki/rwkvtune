@@ -52,6 +52,32 @@ def _straight_to(device):
     return str(device).startswith("cuda") and getattr(torch.version, "hip", None) is None
 
 
+def check_tensors(source, missing, unexpected, strict=False, allow_missing=()):
+    """Make an error that names the tensors out of what ``load_state_dict(..., strict=False)`` returned for ``source``.
+
+    A tensor of the model that the file lacks would keep its random initial value, and nothing would say so. Only those the
+    caller names may be missing (``allow_missing``: the beginnings of their names). Tensors that are not the model's are
+    ignored, unless strict."""
+    allowed = (allow_missing,) if isinstance(allow_missing, str) else tuple(allow_missing)
+    lost = [name for name in missing if not name.startswith(allowed)]
+    if lost or (strict and unexpected):
+        said = [f"{source} does not hold the weights of this model."]
+        if lost:
+            said.append(f"Not in it are {len(lost)} of the model's tensors: {_listed(lost)}.")
+        if unexpected:
+            said.append(f"Not the model's are {len(unexpected)} of its tensors: {_listed(unexpected)}.")
+        if lost:
+            said.append("To let some start from their initial values, name them: "
+                        "AutoModel.from_pretrained(..., allow_missing=(...)).")
+        raise ValueError(" ".join(said))
+    if missing:
+        print(f"Not in {source}, left at their initial values: {_listed(missing)}")
+
+
+def _listed(names, most=20):
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
 class AutoModel:
     """
     AutoModel - Automatically select and load the appropriate RWKV model.
@@ -126,7 +152,10 @@ class AutoModel:
             device: Device ("cpu", "cuda", "cuda:0", etc.)
             dtype: Data type ("fp32", "fp16", "bf16" or torch.dtype)
             **kwargs: Additional arguments
-                - strict: Whether to strictly match weights (default False)
+                - strict: Tensors of the file that are not the model's are an error, too (default False: they are
+                  ignored; True for a bare .pth file)
+                - allow_missing: Tensors the file may lack, by the beginnings of their names, e.g. ("head.",): they
+                  keep their initial values. Any other tensor that is missing is an error (default: none may be)
                 - load_weights: Whether to load weights (default True)
                 - low_cpu_mem_usage: Take the loaded tensors as the parameters: several times faster for a model
                   directory, and no second copy in host memory. Off by default, because the initial values it skips draw
@@ -169,8 +198,8 @@ class AutoModel:
         config_file = Path(config_dir, "config.json")
         if not config_file.is_file() and weight_file is not None and weight_file.endswith(".pth"):
             # An official RWKV-7 release (a bare .pth): read the architecture off the weights.
-            return cls._from_official_pth(weight_file, device=device, dtype=dtype,
-                                          strict=kwargs.pop("strict", True))
+            return cls._from_official_pth(weight_file, device=device, dtype=dtype, strict=kwargs.pop("strict", True),
+                                          allow_missing=kwargs.pop("allow_missing", ()))
         metadata = json.loads(config_file.read_text(encoding="utf-8"))
         if metadata.get("model_type") == "rwkv7_vision_reader" and os.path.isdir(model_path):
             from rwkvtune.vision.reader.export import load_model
@@ -197,7 +226,8 @@ class AutoModel:
         else:
             config = RWKVConfig.from_dict(metadata)
         load_weights = kwargs.pop("load_weights", True)
-        low_cpu_mem_usage = (bool(kwargs.pop("low_cpu_mem_usage", False)) and load_weights
+        allow_missing = kwargs.pop("allow_missing", ())
+        low_cpu_mem_usage = (bool(kwargs.pop("low_cpu_mem_usage", False)) and load_weights and not allow_missing
                              and "assign" in signature(torch.nn.Module.load_state_dict).parameters)
         if low_cpu_mem_usage:   # its tensors come from the file
             with torch.device("meta"):
@@ -221,7 +251,8 @@ class AutoModel:
         
         if load_weights:
             if official_hf:
-                cls._load_official_hf_weights(model, Path(model_path), weight_file, assign=low_cpu_mem_usage)
+                cls._load_official_hf_weights(model, Path(model_path), weight_file, assign=low_cpu_mem_usage,
+                                              allow_missing=allow_missing)
                 return model.to(device) if device is not None else model
             if weight_file is None:
                 raise FileNotFoundError(
@@ -254,16 +285,11 @@ class AutoModel:
                                           copy=not _straight_to(device) and weight_file.endswith(".safetensors"))
                 if model is not None:
                     return model.to(device) if device is not None else model
-                model = cls.from_config(config)   # not all of them are there: the initial values stand for the others
+                model = cls.from_config(config)
                 if dtype is not None:
                     model = model.to(dtype=dtype)
             
-            missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
-            
-            if missing_keys and strict:
-                print(f"Warning: Missing keys in model: {missing_keys[:5]}...")
-            if unexpected_keys and strict:
-                print(f"Warning: Unexpected keys in weights: {unexpected_keys[:5]}...")
+            check_tensors(weight_file, *model.load_state_dict(state_dict, strict=False), strict, allow_missing)
         
         if device is not None:
             model = model.to(device)
@@ -275,7 +301,7 @@ class AutoModel:
         """The model with the loaded tensors as its parameters: no random values are made first only to be replaced, and
         there is no second copy in host memory. copy: the parameters are to be copies (the tensors are views of a file).
         None if a tensor is missing or has another shape, which is for ``load_state_dict`` of a complete model to sort
-        out: weights stored in another way, initial values for what the file does not hold, or an error message."""
+        out: weights stored in another way, initial values for what the file may lack, or an error message."""
         with torch.device("meta"):
             model = cls.from_config(config)
         if dtype is not None:
@@ -306,7 +332,7 @@ class AutoModel:
         return RWKVConfig(**values)
 
     @classmethod
-    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True):
+    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True, allow_missing=()):
         state_dict = read_pth(weight_file, mapped=_straight_to(device), weights_only=True)
         config = cls.config_from_state_dict(state_dict)
         if isinstance(dtype, str):
@@ -317,12 +343,14 @@ class AutoModel:
         if dtype is not None:
             state_dict = {k: v.to(dtype) if v.is_floating_point() else v for k, v in state_dict.items()}
         missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-        if strict and (missing or unexpected):
-            raise ValueError(f"Official weights do not match RWKV7Model: missing {missing[:5]}, unexpected {unexpected[:5]}")
+        check_tensors(weight_file, missing, unexpected, strict, allow_missing)
+        if missing:   # allowed: a model with its initial values takes the others
+            model = cls.from_config(config).to(dtype=state_dict["emb.weight"].dtype)
+            model.load_state_dict(state_dict, strict=False)
         return model.to(device) if device is not None else model
 
     @staticmethod
-    def _load_official_hf_weights(model, path, weight_file, *, assign=False):
+    def _load_official_hf_weights(model, path, weight_file, *, assign=False, allow_missing=()):
         from safetensors.torch import load_file
 
         index = path / "model.safetensors.index.json"
@@ -346,9 +374,8 @@ class AutoModel:
                 if name in expected:
                     tensor = tensor.to(dtype=expected[name].dtype)
                 weights[name] = tensor
-        missing, unexpected = model.load_state_dict(weights, assign=True) if assign else model.load_state_dict(weights)
-        if missing or unexpected:
-            raise ValueError(f"Incompatible official RWKV weights. Missing={missing}, unexpected={unexpected}")
+        found = model.load_state_dict(weights, strict=False, **({"assign": True} if assign else {}))
+        check_tensors(path, *found, True, allow_missing)
     
     @classmethod
     def save_pretrained(

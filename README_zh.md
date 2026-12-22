@@ -243,6 +243,8 @@ trainer.train()
 
 将 .pth 权重转为 HuggingFace 风格目录。
 
+加载时会核对权重：模型需要、文件里却没有的张量会报错并列出名字。确实要从初始值开始的部分由调用方写明：`AutoModel.from_pretrained(path, allow_missing=("head.",))`。
+
 ```bash
 rwkvtune-create-hub \
     --output-dir models/rwkv7-0.1b \

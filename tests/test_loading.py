@@ -1,5 +1,6 @@
 """Loading a model: the parameters are the tensors of the file, bit for bit, whichever way it is read, and nothing of the
 model depends on the file afterwards. CPU; the last test needs a GPU."""
+import json
 import os
 import random
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 from rwkvtune.data.tokenizers import rwkv_tokenizer
+from rwkvtune.inference.pipeline import InferencePipeline
 from rwkvtune.models import auto_model
 from rwkvtune.models.auto_model import AutoModel, read_pth
 from rwkvtune.models.configuration import RWKVConfig
@@ -14,6 +16,7 @@ from rwkvtune.models.rwkv7.model import RWKV7Model
 
 CONFIG = dict(n_layer=2, n_embd=64, vocab_size=96, head_size_a=32)
 FORMATS = ['pth', 'safetensors']
+KINDS = FORMATS + ['official', 'transformers']
 DTYPES = {'fp32': torch.float32, 'bf16': torch.bfloat16}
 OPTIONS = [{}, {'low_cpu_mem_usage': True}]
 
@@ -28,15 +31,32 @@ def model():
     return m
 
 
-def directory(path, model, fmt, leave_out=()):
+def directory(path, model, fmt, state=None):
     model.config.save_pretrained(str(path))
-    state = {k: v.clone() for k, v in model.state_dict().items() if k not in leave_out}
+    state = {k: v.clone() for k, v in (model.state_dict() if state is None else state).items()}
     if fmt == 'pth':
         torch.save(state, path / 'model.pth')
     else:
         from safetensors.torch import save_file
         save_file(state, str(path / 'model.safetensors'))
     return path
+
+
+def store(path, model, kind, state):
+    """Write ``state`` as weights of the model: a directory in one of FORMATS, an official file by itself, or an official
+    directory for Transformers. Returns what to load."""
+    if kind in FORMATS:
+        return str(directory(path, model, kind, state))
+    if kind == 'official':
+        torch.save(state, path / 'rwkv.pth')
+        return str(path / 'rwkv.pth')
+    from safetensors.torch import save_file
+    c = model.config
+    (path / 'config.json').write_text(json.dumps(dict(
+        model_type='rwkv7', num_hidden_layers=c.n_layer, hidden_size=c.n_embd, vocab_size=c.vocab_size, head_dim=c.head_size_a,
+        decay_low_rank_dim=c.dim_att_lora, gate_low_rank_dim=c.dim_gate_lora, v_low_rank_dim=c.dim_mv_lora)))
+    save_file({f'rwkv7.{k}': v.clone() for k, v in state.items()}, str(path / 'model.safetensors'))
+    return str(path)
 
 
 def same(model, state, dtype):
@@ -72,13 +92,60 @@ def test_an_official_file(tmp_path, model, dtype):
     assert same(m, model.state_dict(), DTYPES[dtype])
 
 
+@pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('options', OPTIONS)
-def test_what_a_file_does_not_hold_keeps_its_initial_value(tmp_path, model, options):
+def test_a_missing_tensor_is_an_error_that_names_it(tmp_path, model, kind, options):
+    """It used to keep its random initial value, and nothing said so. The caller may name what is to start from there."""
     gone = 'blocks.1.att.w0'
-    path = str(directory(tmp_path, model, 'pth', leave_out=(gone,)))
-    m = AutoModel.from_pretrained(path, **options)
+    path = store(tmp_path, model, kind, {k: v for k, v in model.state_dict().items() if k != gone})
+    for allowed in ({}, {'allow_missing': ('head.', 'blocks.1.ffn.')}, {'strict': True}):
+        with pytest.raises(ValueError, match=gone):
+            AutoModel.from_pretrained(path, **allowed, **options)
     want = {**model.state_dict(), gone: RWKV7Model(RWKVConfig(**CONFIG)).blocks[1].att.w0.data}
-    assert same(m, want, torch.float32)
+    for allowed in ((gone,), 'blocks.1.att.'):
+        assert same(AutoModel.from_pretrained(path, allow_missing=allowed, **options), want, torch.float32)
+
+
+@pytest.mark.parametrize('options', OPTIONS)
+def test_names_with_a_prefix(tmp_path, model, options):
+    """As a module around the model saves them: not one tensor was loaded, and nothing said so."""
+    path = store(tmp_path, model, 'pth', {f'model.{k}': v for k, v in model.state_dict().items()})
+    with pytest.raises(ValueError, match=r"model's tensors: emb\.weight.* and \d+ more\..* tensors: model\.emb\.weight"):
+        AutoModel.from_pretrained(path, **options)
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('options', OPTIONS)
+def test_tensors_that_are_not_the_models(tmp_path, model, kind, options):
+    path = store(tmp_path, model, kind, {**model.state_dict(), 'blocks.1.att.more': torch.zeros(2)})
+    with pytest.raises(ValueError, match='blocks.1.att.more'):
+        AutoModel.from_pretrained(path, strict=True, **options)
+    if kind != 'transformers':   # always strict
+        assert same(AutoModel.from_pretrained(path, strict=False, **options), model.state_dict(), torch.float32)
+
+
+def test_the_models_own_loader_is_strict_unless_told_otherwise(model):
+    state, gone, other = model.state_dict(), 'blocks.0.ln0.bias', RWKV7Model(model.config)
+    part = {k: v for k, v in state.items() if k != gone}
+    for wrong, name in ((part, gone), ({**state, 'more': torch.zeros(1)}, 'more')):
+        with pytest.raises(RuntimeError, match=name):
+            other.load_state_dict(wrong)
+    assert other.load_state_dict(part, strict=False).missing_keys == [gone]
+
+
+def test_a_new_embedding_by_itself_leaves_the_first_layer_norm_on(model):
+    """Only whole weights without ``ln0`` have a normalized embedding. A part of them that had one (what an adapter saves
+    besides LoRA, say) switched the first LayerNorm off."""
+    state = model.state_dict()
+    model.load_state_dict({'emb.weight': state['emb.weight'].clone()}, strict=False)
+    assert not model.blocks[0].skip_ln0 and same(model, state, torch.float32)
+
+
+def test_text_inference_from_a_file_that_lacks_a_tensor(tmp_path):
+    state = RWKV7Model(RWKVConfig(**{**CONFIG, 'head_size_a': 64})).state_dict()
+    torch.save({k: v for k, v in state.items() if k != 'ln_out.weight'}, tmp_path / 'rwkv.pth')
+    with pytest.raises(ValueError, match='ln_out.weight'):
+        InferencePipeline(str(tmp_path / 'rwkv.pth'), device='cpu', precision='fp32')
 
 
 @pytest.mark.parametrize('options', OPTIONS)
@@ -90,10 +157,11 @@ def test_the_other_ways_weights_are_stored(tmp_path, model, options):
     flat = {k: v.flatten() if k.endswith('.r_k') else v for k, v in state.items()}
     more = {**state, **{f'blocks.0.att.v{i}': torch.zeros(2, 2) for i in range(3)}}
     initial = RWKV7Model(RWKVConfig(**CONFIG)).state_dict()
-    model.config.save_pretrained(str(tmp_path))
-    for stored, skips in ((normalized, True), (flat, False), (more, False)):
-        torch.save(stored, tmp_path / 'model.pth')
-        m = AutoModel.from_pretrained(str(tmp_path), **options)
+    for i, (kind, stored, skips) in enumerate((('pth', normalized, True), ('pth', flat, False), ('pth', more, False),
+                                               ('official', normalized, True), ('official', more, False))):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        m = AutoModel.from_pretrained(store(folder, model, kind, stored), strict=True, **options)
         assert m.blocks[0].skip_ln0 is skips and m._emb_preprocessed is skips
         unused = {k: v for k, v in initial.items() if skips and '.ln0.' in k}
         assert same(m, {**state, **unused}, torch.float32)

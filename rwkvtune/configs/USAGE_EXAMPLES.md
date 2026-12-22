@@ -172,7 +172,7 @@ model = RWKV7Model(train_config)
 
 # Load checkpoint
 checkpoint = torch.load(model_config.model_path, map_location='cpu')
-model.load_state_dict(checkpoint, strict=False)
+model.load_state_dict(checkpoint)
 
 print(f"✓ Model loaded successfully!")
 print(f"  Parameters: {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B")

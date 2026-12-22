@@ -770,9 +770,11 @@ class RWKV7Model(GenerationMixin, nn.Module):
                     states[layer_idx][key][target_idx] = value[source_idx]
     
     def load_state_dict(self, state_dict, strict=True, assign: bool = False):
-        """
-        Load weights, handling RWKV7 special weight format.
-        """
+        """Load weights in any of the ways RWKV-7 files store them: a flat ``r_k``, ``v`` parameters of the first layer (no
+        model uses them), an embedding that is normalized already (there is no ``blocks.0.ln0`` then).
+
+        strict: as for any module, tensors that are missing or not the model's are an error that names them. With
+        strict=False the caller has to look at the names returned: what is missing keeps the value it has."""
         # A shallow copy is enough: entries are only replaced or dropped, never modified in place
         # (a deep copy doubled peak host memory while loading).
         new_state_dict = cast(dict[str, Any], dict(state_dict))
@@ -781,7 +783,10 @@ class RWKV7Model(GenerationMixin, nn.Module):
         ln0_weight_key = 'blocks.0.ln0.weight'
         ln0_bias_key = 'blocks.0.ln0.bias'
 
-        source_has_ln0 = ln0_weight_key in state_dict and ln0_bias_key in state_dict
+        source_has_ln0 = ln0_weight_key in state_dict or ln0_bias_key in state_dict
+        # Whether the dict says how the embedding is stored: a whole checkpoint does. A partial one does not (a layer, an
+        # adapter's saved modules, a new embedding by itself), and must not switch the first LayerNorm on or off.
+        whole = emb_key in state_dict and 'blocks.0.ln1.weight' in state_dict and len(self.blocks) > 0
 
         # Handle r_k flatten to match module parameters
         for key in list(new_state_dict.keys()):
@@ -804,17 +809,14 @@ class RWKV7Model(GenerationMixin, nn.Module):
                 # Official implementation ignores layer-0 v params (v_first = v there)
                 new_state_dict.pop(v_key, None)
 
-        load_result = super().load_state_dict(new_state_dict, strict=False, assign=assign)
+        if whole and not source_has_ln0:   # normalized: the first LayerNorm is not used, so nothing is missing
+            emb = state_dict[emb_key]
+            new_state_dict[ln0_weight_key], new_state_dict[ln0_bias_key] = emb.new_ones(emb.shape[1]), emb.new_zeros(emb.shape[1])
 
-        # Checkpoints without blocks.0.ln0 store a pre-normalized embedding. Decided only by a dict that carries the
-        # embedding: a partial dict (one layer, an adapter's saved modules) says nothing about it, and used to switch
-        # the first LayerNorm off silently, changing every output (the same fix as rwkvserve's copy, 2026-12-19).
-        if emb_key in state_dict:
-            emb_preprocessed = not source_has_ln0
-            self._emb_preprocessed = emb_preprocessed
+        load_result = super().load_state_dict(new_state_dict, strict=strict, assign=assign)
 
-            if len(self.blocks) > 0:
-                first_block = cast(RWKV7Block, self.blocks[0])
-                first_block.skip_ln0 = emb_preprocessed
+        if whole:
+            self._emb_preprocessed = not source_has_ln0
+            cast(RWKV7Block, self.blocks[0]).skip_ln0 = not source_has_ln0
 
         return load_result

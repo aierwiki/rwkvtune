@@ -300,6 +300,8 @@ trainer.train()
 
 Convert raw RWKV `.pth` weight files into a HuggingFace-style model directory that can be loaded with `AutoModel.from_pretrained()`.
 
+Loading checks the weights: a tensor of the model that the files lack is an error that names it. A part that is meant to start from its initial values is named by the caller: `AutoModel.from_pretrained(path, allow_missing=("head.",))`.
+
 ```bash
 rwkvtune-create-hub \
     --output-dir models/rwkv7-0.1b \

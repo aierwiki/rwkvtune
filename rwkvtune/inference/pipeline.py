@@ -7,6 +7,7 @@ import torch
 import numpy as np
 from typing import List, Optional, Dict, Any, Union
 
+from rwkvtune.models.auto_model import check_tensors
 from rwkvtune.models.rwkv7 import RWKV7Model, RWKV7Config
 from rwkvtune.data.tokenizers import get_tokenizer
 
@@ -160,7 +161,7 @@ class InferencePipeline:
         
         # Create and load model
         self.model = RWKV7Model(config)
-        self.model.load_state_dict(checkpoint, strict=False)
+        check_tensors(model_path, *self.model.load_state_dict(checkpoint, strict=False))
         self.model.to(self.device)
         
         # Set precision
