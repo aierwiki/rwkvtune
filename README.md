@@ -435,6 +435,15 @@ config = SFTConfig(
 | `resume_from_checkpoint` | str | None | Checkpoint path for resuming |
 | `report_to` | str | "" | Logging backend (swanlab / tensorboard / empty string) |
 
+**Fused kernels (CUDA and ROCm, bf16, opt-in by environment variable):** same outputs, faster; anything they do not cover
+keeps the eager code.
+
+| Variable | Effect |
+|----------|--------|
+| `RWKVTUNE_FUSED_MIX=1` | The six token shifts of time mix in one kernel |
+| `RWKVTUNE_FUSED_RELU2=1` | Channel mix's squared ReLU in one kernel |
+| `RWKVTUNE_FUSED_TMIX=1` | Time mix between its linear maps as one autograd node, bit-identical including all gradients. About 30% less activation memory: spend it on a smaller `grad_cp_layers` or a larger batch. `RWKVTUNE_FUSED_TMIX_KEEP=1` gives part of that memory back for speed |
+
 ### GRPOConfig
 
 **Core GRPO parameters:**

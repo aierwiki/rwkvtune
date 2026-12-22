@@ -27,6 +27,7 @@ from pathlib import Path
 # ============================================================================
 _cpu_operators = {}
 _cuda_operator_train = {}
+_cuda_train_kernels = {}   # the torch.ops namespaces behind them
 _cuda_operator_inference = {}
 _cuda_operator_infctx = None
 _load_lock = threading.Lock()
@@ -54,7 +55,7 @@ def _kernel_cflags(defines) -> list:
 
 
 def _elementwise_cflags(defines) -> list:
-    """Flags for the fused element-wise kernels (tmix_mix6, relu2).
+    """Flags for the fused element-wise kernels (tmix_mix6, relu2, tmix_core).
 
     No fast-math: these kernels are memory-bound and must round exactly as PyTorch's eager bf16 ops (fp32 denormals
     kept, no a*b+c contraction across a bf16 rounding)."""
@@ -91,9 +92,9 @@ def extension_name(kind: str, head_size=None) -> str:
     """Module name, build-cache directory and TORCH_LIBRARY namespace of one rwkvtune kernel extension.
 
     kind: 'wkv7' (training), 'wkv7s' (stateful inference), 'wkv7_infctx', 'tmix_mix6' (fused time-mix token
-    shift) or 'relu2' (fused channel-mix relu^2); head_size: compiled-in head size (None for kernels that take it
-    at run time or have none)."""
-    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2"):
+    shift), 'relu2' (fused channel-mix relu^2) or 'tmix_core' (fused time-mix arithmetic); head_size: compiled-in
+    head size (None for kernels that take it at run time or have none)."""
+    if kind not in ("wkv7", "wkv7s", "wkv7_infctx", "tmix_mix6", "relu2", "tmix_core"):
         raise ValueError(f"Unknown RWKV-7 kernel kind: {kind!r}")
     name = f"{_PACKAGE_PREFIX}_{kind}"
     if head_size is not None:
@@ -367,7 +368,7 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
                 print(f"     Next startup will use cache for faster loading!")
         else:
             print(f"[OK] [Rank {rank}] Training operator loaded")
-        ops = getattr(torch.ops, module_name)
+        ops = _cuda_train_kernels[head_size] = getattr(torch.ops, module_name)
 
         class WindBackstepping(torch.autograd.Function):
             @staticmethod
@@ -560,10 +561,18 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
         return _cuda_operator_inference[head_size]
 
 
+def load_cuda_train_kernels(head_size: int = 64):
+    """The training kernels themselves (``torch.ops`` namespace with ``forward`` / ``backward``), for a caller with its
+    own autograd node around them (``operators.fused_tmix``)."""
+    load_cuda_operator_train(head_size)
+    return _cuda_train_kernels[head_size]
+
+
 _cuda_operator_elementwise = {}
 _ELEMENTWISE_SOURCES = {
     "tmix_mix6": ("tmix_mix6_op.cpp", "tmix_mix6_cuda.cu", "fused time-mix token shift"),
     "relu2": ("relu2_op.cpp", "relu2_cuda.cu", "fused channel-mix relu^2"),
+    "tmix_core": ("tmix_core_op.cpp", "tmix_core_cuda.cu", "fused time-mix arithmetic"),
 }
 
 
@@ -604,6 +613,12 @@ def load_cuda_operator_relu2():
     """Fused channel-mix relu(h)**2 (``relu2_cuda.cu``): ``torch.ops`` namespace with ``forward`` / ``backward``.
     Used by ``operators.fused_relu2``."""
     return _load_cuda_operator_elementwise("relu2")
+
+
+def load_cuda_operator_tmix_core():
+    """Fused element-wise arithmetic of time mix around the WKV kernel (``tmix_core_cuda.cu``). Used by
+    ``operators.fused_tmix``."""
+    return _load_cuda_operator_elementwise("tmix_core")
 
 
 # ============================================================================

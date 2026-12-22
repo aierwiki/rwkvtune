@@ -11,6 +11,7 @@ from typing import Any, cast, List
 from .operators.wkv_chunked import rwkv7_wkv_chunked
 from .operators.fused_mix import fused_mix_requested, fused_mix_supported, tmix_mix6
 from .operators.fused_relu2 import fused_relu2_requested, fused_relu2_supported, relu2
+from .operators.fused_tmix import fused_tmix_requested, fused_tmix_supported, time_mix_core
 
 try:
     import deepspeed
@@ -52,6 +53,9 @@ class RWKV7TimeMix(nn.Module):
     # Fused token-shift kernel (operators/fused_mix.py) for bf16 on CUDA/ROCm; bit-identical outputs and input
     # gradient. None: follow the RWKVTUNE_FUSED_MIX environment variable (default off).
     fused_mix = None
+    # The arithmetic between the linear maps and the output projection as one autograd node (operators/fused_tmix.py):
+    # bit-identical, faster, a fraction of the activation memory. None: follow RWKVTUNE_FUSED_TMIX (default off).
+    fused_tmix = None
     
     def __init__(self, config, layer_id):
         super().__init__()
@@ -184,15 +188,22 @@ class RWKV7TimeMix(nn.Module):
         a_pre = self.a0 + (xa @ self.a1) @ self.a2
         if img is not None:
             w_pre, a_pre = img.offset('w0', self.layer_id, w_pre), img.offset('a0', self.layer_id, a_pre)
-        w = -F.softplus(-w_pre) - 0.5
-
         if self.layer_id == 0:
-            v_first = v
+            v_first, v_gate = v, None
         else:
-            v = v + (v_first - v) * torch.sigmoid(self.v0 + (xv @ self.v1) @ self.v2)
-
-        a = torch.sigmoid(a_pre)
+            v_gate = self.v0 + (xv @ self.v1) @ self.v2
         g = torch.sigmoid(xg @ self.g1) @ self.g2
+
+        fused = self.fused_tmix if self.fused_tmix is not None else fused_tmix_requested()
+        params = (self.k_k, self.k_a, self.r_k, self.ln_x.weight, self.ln_x.bias)
+        if fused and fused_tmix_supported(r, (r, k, v, w_pre, a_pre, v_gate, g, v_first), params, self.head_size):
+            xg = time_mix_core(r, k, v, w_pre, a_pre, v_gate, g, v_first, self.k_k, self.k_a, self.r_k, self.ln_x)
+            return (self.output(xg) if img is None else img.project('o', self.layer_id, xg, self.output)), v_first
+
+        w = -F.softplus(-w_pre) - 0.5
+        if v_gate is not None:
+            v = v + (v_first - v) * torch.sigmoid(v_gate)
+        a = torch.sigmoid(a_pre)
 
         kk = k * self.k_k
         kk = F.normalize(kk.view(B, T, H, -1), dim=-1, p=2.0).view(B, T, C)

@@ -20,11 +20,14 @@ typedef bf * __restrict__ F_;
 #define WKV_BOUNDS
 #endif
 
+// s_, sa_: what backward needs (40 KB per token at C = 2048); null: not written (nothing will be differentiated, or the
+// caller runs this kernel again in backward).
 __global__ void WKV_BOUNDS forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, F_ b_, bf* y_, float* s_, float* sa_) {
     constexpr int C = _C_;
     int bb = blockIdx.y, hh = blockIdx.x, i = threadIdx.x;
 
     float state[C] = {0};
+    const bool keep = s_ != nullptr;
     __shared__ float q[C], k[C], w[C], a[C], b[C];
 
     for (int t = 0; t < T; t++) {
@@ -46,7 +49,7 @@ __global__ void WKV_BOUNDS forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ 
         for (int j = 0; j < C; j++) {
             sa += a[j] * state[j];
         }
-        sa_[ind] = sa;
+        if (keep) sa_[ind] = sa;
 
         float v = to_float(v_[ind]);
         float y = 0;
@@ -58,7 +61,7 @@ __global__ void WKV_BOUNDS forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ 
         }
         y_[ind] = to_bf(y);
 
-        if ((t+1)%_CHUNK_LEN_ == 0) {
+        if (keep && (t+1)%_CHUNK_LEN_ == 0) {
             int base = (bb*H+hh)*(T/_CHUNK_LEN_)*C*C + (t/_CHUNK_LEN_)*C*C + i;
 #pragma unroll
             for (int j = 0; j < C; j++) {

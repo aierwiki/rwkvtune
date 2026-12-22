@@ -353,6 +353,14 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `resume_from_checkpoint` | str | None | 续训路径 |
 | `report_to` | str | "" | 日志工具 |
 
+**融合内核（CUDA 和 ROCm，bf16，用环境变量打开）：** 输出相同，更快；覆盖不到的情况自动走原来的代码。
+
+| 变量 | 作用 |
+|------|------|
+| `RWKVTUNE_FUSED_MIX=1` | time mix 的六路 token shift 合成一个内核 |
+| `RWKVTUNE_FUSED_RELU2=1` | channel mix 的 relu 平方合成一个内核 |
+| `RWKVTUNE_FUSED_TMIX=1` | time mix 各线性层之间的运算合成一个自动求导节点，输出和全部梯度逐位相同。激活显存少约三成：可以换成更小的 `grad_cp_layers` 或更大的批。`RWKVTUNE_FUSED_TMIX_KEEP=1` 用回一部分显存换速度 |
+
 ### GRPOConfig
 
 **核心:**
