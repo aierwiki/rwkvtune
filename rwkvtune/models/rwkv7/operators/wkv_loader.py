@@ -19,7 +19,7 @@ import sys
 import time
 import threading
 from contextlib import contextmanager
-from typing import Callable, Any
+from typing import Any, Callable, Optional
 from pathlib import Path
 
 
@@ -676,12 +676,22 @@ def load_cuda_operator_block():
 # Unified Loading Interface
 # ============================================================================
 
-def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_size: int = 64) -> Callable:
+def default_device() -> str:
+    """The device of an operator that is loaded before there are tensors to look at: RWKV_DEVICE, else a GPU if there is
+    one."""
+    chosen = os.environ.get("RWKV_DEVICE", "auto")
+    if chosen != "auto":
+        return chosen
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_wkv_operator(device: Optional[str] = None, for_inference: bool = False, head_size: int = 64) -> Callable:
     """
     Load WKV operator (unified entry point).
     
     Args:
-        device: 'cpu' or 'cuda'
+        device: 'cpu', 'cuda' or 'npu' (default: see ``default_device``)
         for_inference: Whether for inference (only affects CUDA)
         head_size: Attention head size
     
@@ -698,6 +708,7 @@ def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_si
         >>> # CUDA inference
         >>> op = load_wkv_operator(device='cuda', for_inference=True)
     """
+    device = device or default_device()
     if device in ('cpu', 'npu'):
         # This PyTorch recurrence allocates its output and state on the input device.
         return load_cpu_operator(head_size)
@@ -720,7 +731,8 @@ def rwkv7_wkv(q, w, k, v, a, b, head_size=64, state=None, return_state=False):
     """
     Convenient interface for RWKV7 WKV operation.
     
-    Automatically selects appropriate operator based on input tensor device and parameters.
+    The device of the input tensors selects the operator, and nothing else: a process may run models on several devices
+    (RWKV_DEVICE, which a trainer sets for its whole process, used to decide it).
     
     Args:
         q, w, k, v, a, b: Input tensors [B, T, C]
@@ -732,21 +744,14 @@ def rwkv7_wkv(q, w, k, v, a, b, head_size=64, state=None, return_state=False):
         Output tensor [B, T, C]
         state: Final state (only when return_state=True)
     """
-    import os
-    
-    device_type = os.environ.get("RWKV_DEVICE", "auto")
-    if device_type == "auto":
-        device_type = "cuda" if q.is_cuda else "cpu"
-    if q.device.type == "npu":
-        device_type = "npu"
-    
+    device_type = "cuda" if q.device.type == "cuda" else "cpu"   # "cpu": the PyTorch recurrence, on any other device
     for_inference = (state is not None) or return_state
     
     operator = load_wkv_operator(device=device_type, for_inference=for_inference, head_size=head_size)
     
     if for_inference and device_type == 'cuda':
         return operator(q, w, k, v, a, b, state, return_state)
-    elif for_inference and device_type in ('cpu', 'npu'):
+    elif for_inference:
         return operator(q, w, k, v, a, b, state=state, return_state=return_state)
     else:
         return operator(q, w, k, v, a, b)
