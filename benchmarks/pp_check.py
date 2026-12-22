@@ -4,7 +4,7 @@ Run on a machine with 2 GPUs (one process per GPU), from the rwkvtune directory:
 
     python -m torch.distributed.run --standalone --nproc_per_node=2 benchmarks/pp_check.py \\
         --rwkv /models/rwkv7-g1m-1.5b-20261130-ctx65536.pth --qwen /models/Qwen3.5-0.8B \\
-        --data '/data/mix/*.parquet' --init runs/r37/last.pt --steps 4 --batch 16 --token-budget 4000 \\
+        --data '/data/mix/*.parquet' --init runs/r1/last.pt --steps 4 --batch 16 --token-budget 4000 \\
         --grad-ckpt --grad-ckpt-tokens 4000 [--deterministic]
 
 Rank 0 cuts a fixed set of micro-batches from --data with the trainer's own pipeline (ShardStream, SampleFormat,

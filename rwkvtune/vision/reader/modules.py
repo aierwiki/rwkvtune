@@ -1,4 +1,4 @@
-"""Question-first image reader for a frozen RWKV-7 (ported from the vision RWKV project, ``vrwkv/reader.py``).
+"""Question-first image reader for a frozen RWKV-7.
 
 Body (RWKV-size independent, 1024 in / 1024 out):
   locality-preserving base: adaptive-avg-pool the tower's feature grid to K cells (aspect kept),

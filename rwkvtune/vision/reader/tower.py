@@ -1,5 +1,4 @@
 """Frozen Qwen3.5-0.8B vision tower for the reader (transformers Qwen3_5VisionModel) and its image processor.
-(Ported from the vision RWKV project, ``vrwkv/tower.py``.)
 
 Resolution rule (same for training and inference, decided by the image only):
 Qwen pixel budget [min_pixels, max_pixels], by default [448^2, 1344^2] (the reader recipe's values; the trainer's

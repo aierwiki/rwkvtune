@@ -3,9 +3,8 @@
 python -m rwkvtune.vision.reader.train --rwkv rwkv7-g1m-1.5b.pth --qwen Qwen3.5-0.8B/ \\
     --data '/data/mix/*.parquet,/data/teacher/*.parquet@4' --out runs/r1 --steps 40000 --resume
 
-Ported from the vision RWKV project (``vrwkv/train.py``) with the delivered recipe's options. The checkpoint
-(``<out>/last.pt``: reader, reader_ema, opt, step, args, recipe) has the same layout as the original trainer's,
-so a run can resume across the two. Stops cleanly at --stop-at / --max-minutes and saves.
+The checkpoint is ``<out>/last.pt``: reader, reader_ema, opt, step, args, recipe. Stops cleanly at --stop-at /
+--max-minutes and saves.
 
 Speed (same computation): with CUDA the frozen tower runs one micro-batch ahead on a side stream, overlapping the
 previous micro-batch's forward and backward (``data.TowerAhead``; --no-tower-overlap runs it in line), and
@@ -32,13 +31,13 @@ micro-batches in flight (default 2 x N; 1 = one at a time). With N x R processes
 --pp 1 (the default) is the one-GPU trainer, unchanged.
 
 Resolution (2026-12-20): --max-pixels sets the tower's pixel budget per image, the recipe's max_pixels (default 1344 x
-1344 = 1806336). It is a PIXEL COUNT, like the recipe field and vrwkv's VRWKV_MAX_PIXELS, also accepted as a product:
+1344 = 1806336). It is a PIXEL COUNT, like the recipe field, also accepted as a product:
 ``--max-pixels 3211264`` = ``--max-pixels 1792x1792``. An image then has up to max_pixels / 1024 features (1792 x 1792:
 3136 instead of 1764) and the recipe's k_large follows, so large images stay unpooled at inference. The checkpoint's
 recipe carries both; --resume without the option keeps the checkpoint's budget, with it the option wins (a note is
 printed); the exported directory and rwkvserve read the budget from the recipe. --init does not take it over from
-the initial weights' run. The stored images must be large enough to matter (vrwkv/convert_fv2.py area=1792); the
-token budget still caps micro-batches, an image above it alone is a micro-batch of one.
+the initial weights' run. The stored images must be large enough for it to matter; the token budget still caps
+micro-batches, an image above it alone is a micro-batch of one.
 Memory (an estimate, not measured on a GPU yet): the RWKV passes follow the padded tokens as before, so --token-budget
 and --grad-ckpt-tokens bound them as before; the tower and the reader take more per image (patches x 1.78, the
 reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --grad-ckpt-tokens auto rule was measured
@@ -60,7 +59,7 @@ The checkpoint's reader (and its moving average) holds them as ``boundary.open``
 says ``boundary``; --resume from a checkpoint without them starts them from the embeddings, a checkpoint with them
 keeps them whether or not the option is given. The exported directory and rwkvserve use them.
 
-Thinking (2026-12-20): a row with a ``think`` column (the short reasoning that leads to its answer; vrwkv/gen_think.py)
+Thinking (2026-12-20): a row with a ``think`` column (the short reasoning that leads to its answer)
 is trained with the think block open: "\\n\\nAssistant: <think" ">" think "</think>" answer "\\n\\n", the thinking, the
 closing tag and the answer all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are trained as before,
 with the closed empty block, so there is no option: mix such shards in with --data

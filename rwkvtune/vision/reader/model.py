@@ -1,9 +1,6 @@
 """Vision RWKV with a question-first reader: frozen RWKV-7 + frozen Qwen3.5 tower + trainable reader.
 
-Ported from the vision RWKV project (``vrwkv/model.py``) onto rwkvtune's ``RWKV7Model``; the math is unchanged
-(same sequence, same reader calls, same loss), so checkpoints move freely between the two.
-
-Sequence of an image sample (``question_after`` = the delivered "qiq" format):
+Sequence of an image sample (with ``question_after``, the default: question, image, question):
   [P prefix vectors] "User: {q}" "\\n<image>" [K first-look embeddings][K2 second-look embeddings] "</image>"
   "\\n{q}" "\\n\\nAssistant: <think></think" ">" answer "\\n\\n"
 A look asked for K tokens yields ``look_tokens(K, h, w)`` embeddings (the reader pools to an aspect-kept grid of about K

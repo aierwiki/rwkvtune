@@ -1,18 +1,18 @@
 """Training data for the reader: unified parquet shards, load-time cleaning, weighted mixing and length-aware
-micro-batches. Ported from the vision RWKV project (``vrwkv/data.py`` and the data half of ``vrwkv/train.py``).
+micro-batches.
 
 Unified sample (parquet columns): image (bytes), question (str), answer (str), source (str),
 kind ('mc' | 'short' | 'long' | 'multi'), optional turns (JSON list of [question, answer] about the same image).
-kind 'multi' (2026-12-22, ``vrwkv/convert_fv2.py`` group=1): the question and the turns are independent questions about
+kind 'multi' (2026-12-22): the question and the turns are independent questions about
 the image; every draw asks them in a new random order (so another one is the first, the one the reading is done with).
-Several images in one user message (agent screenshots, ``vrwkv/gen_multi.py``): optional column images (list of
+Several images in one user message (agent screenshots, say): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
-Thinking (2026-12-20, ``vrwkv/gen_think.py``): optional column think (str; empty or null: none), the short reasoning
+Thinking (2026-12-20): optional column think (str; empty or null: none), the short reasoning
 that leads to the row's answer (of its last answer when it has turns). Such a row is trained with the think block
 open: thinking, closing tag and answer are all targets (``model.VisionReaderRWKV.loss_items``). Rows without it are
 trained as before, with the closed empty block.
-Nothing to think (2026-12-22, ``vrwkv/gen_think_open.py``): optional column think_open (bool; false, null or absent:
+Nothing to think (2026-12-22): optional column think_open (bool; false, null or absent:
 no). A row with it and without a thinking text has the think block open and closes it at once, so that a model asked
 with thinking on learns which questions need none. Everything else about such a row is a direct row's (its options are
 shuffled too); next to a thinking text the column says nothing new.

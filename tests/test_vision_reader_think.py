@@ -3,8 +3,7 @@
 A sample with ``think`` is laid out with the think block open and its thinking, the closing tag and the answer as
 targets, all counted by the loss; in a multi-turn sample the thinking belongs to the last answer. A sample without it
 is assembled, and loses, exactly as before the option existed (the old ``loss_items`` / ``SampleFormat`` are spelled
-out here). The token-level cross-check against what rwkvserve renders for a request with thinking on is in
-vrwkv/tests/test_think.py.
+out here).
 """
 import collections
 import io
