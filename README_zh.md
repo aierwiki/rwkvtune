@@ -344,6 +344,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 | `weight_decay` | float | 0.0/0.01 | 权重衰减 |
 | `accumulate_grad_batches` | int | 1 | 梯度累积 |
 | `grad_cp` | int | 1 | 梯度检查点 |
+| `grad_cp_layers` | int | -1 | `grad_cp=1` 时只重算前 N 层，其余层保留激活（-1 = 全部重算）；显存允许的前提下越小越快，结果完全相同 |
 | `grad_clip` | float | 1.0 | 梯度裁剪 |
 | `devices` | int | 1 | GPU 数量 |
 | `precision` | str | bf16 | 训练精度 |

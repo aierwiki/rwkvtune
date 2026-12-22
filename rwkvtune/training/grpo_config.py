@@ -28,6 +28,7 @@ class GRPOConfig:
     chunk_ctx: int = 512  # Chunk size for infctx mode
     truncated_bptt: bool = True  # Truncated BPTT mode
     grad_cp: int = 0  # Gradient checkpoint
+    grad_cp_layers: int = -1  # With grad_cp=1: recompute only the first this many blocks, keep the rest (-1: all)
 
     # ========== GRPO Core Parameters ==========
     num_generations: int = 8  # Number of completions per prompt (G)

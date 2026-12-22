@@ -96,6 +96,7 @@ class SFTConfig:
     chunk_ctx: int = 512  # Chunk size for infctx mode (ctx_len must be divisible by chunk_ctx)
     truncated_bptt: bool = True  # Truncated BPTT (True: truncate gradient, O(chunk_size); False: full, O(seq_len))
     grad_cp: int = 1  # Gradient checkpoint (0: disabled, 1: enabled, forced for infctx)
+    grad_cp_layers: int = -1  # With grad_cp=1: recompute only the first this many blocks, keep the rest (-1: all)
     
     # ========== Optimizer Parameters ==========
     lr_init: float = 3e-4  # Initial learning rate

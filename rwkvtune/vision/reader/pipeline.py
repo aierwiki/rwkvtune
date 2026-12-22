@@ -25,7 +25,7 @@ Flags (``train.py``):
                     recomputed; with the math attention backend of pp_check --deterministic, its attention matrices
                     too), the question/second-look pass outputs of its layers and its layers' activations. Use
                     --grad-ckpt: with W > 1 the stages before the last then recompute every micro-batch (``recompute``:
-                    only the block inputs stay, B x T x C bf16 per layer), not only those above --grad-ckpt-tokens.
+                    only the block inputs stay, B x T x C bf16 per layer), whatever --grad-ckpt-tokens is.
                     Without it, the 1.5B's 10 layers keep ~10 GiB per 4000-token micro-batch on stage 0 (2026-12-19:
                     4 in flight ran a 32 GB card out of memory).
 
@@ -104,6 +104,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
+from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .data import with_grids
 from .model import answer_loss, sample_images, target_tokens
 from .modules import ImageLoRA, Reader, mix_grads, mix_sum
@@ -291,13 +292,14 @@ def load_stage_rwkv(path, lo, hi, first, last, device='cuda', dtype=torch.bfloat
     return rwkv.eval().requires_grad_(False)
 
 
-def run_blocks(rwkv, lo, hi, x, v_first, img, grad_ckpt):
+def run_blocks(rwkv, lo, hi, x, v_first, img, n_ckpt):
     """``RWKV7Model.forward_from_embeddings``' block loop over layers [lo, hi) (v_first None: the first stage's
-    ``empty_like(x)``). Returns the residual stream after layer hi - 1 and v_first."""
+    ``empty_like(x)``). n_ckpt: the first this many of them are recomputed in backward. Returns the residual stream
+    after layer hi - 1 and v_first."""
     if v_first is None:
         v_first = torch.empty_like(x)
-    for block in rwkv.blocks[lo:hi]:
-        if grad_ckpt and torch.is_grad_enabled():
+    for i, block in enumerate(rwkv.blocks[lo:hi]):
+        if i < n_ckpt and torch.is_grad_enabled():
             if img is None:
                 x, v_first = torch_checkpoint(block, x, v_first, use_reentrant=False)
             else:
@@ -628,16 +630,19 @@ class Pipeline:
         while len(self._queued) > 1:
             self._queued.pop(0).synchronize()
 
-    def recompute(self, args, large):
-        """Per stage: recompute its blocks in backward? (large: the one-GPU rule, padded tokens above
-        --grad-ckpt-tokens.) With --grad-ckpt, a stage that holds several micro-batches between their forward and
-        their backward (all but the last, with --pp-inflight above 1) recomputes every micro-batch: otherwise it keeps
-        --pp-inflight micro-batches' activations of its layers (on the 1.5B, ~0.25 MiB per token and layer: 10 GiB per
-        4000-token micro-batch for 10 layers). The last stage runs each backward right after its forward and follows
-        the one-GPU rule. Recomputation repeats the same forward, so gradients do not change (the tests compare
-        against one process that recomputes nothing)."""
-        held = bool(args.grad_ckpt) and (large or self.inflight > 1)
-        return [held] * (self.P - 1) + [bool(args.grad_ckpt) and large]
+    def recompute(self, args, tokens, keep_tokens):
+        """Per stage: how many of its blocks (the first ones) to recompute in backward for a micro-batch of ``tokens``
+        padded tokens; keep_tokens: --grad-ckpt-tokens. With --grad-ckpt, a stage that holds several micro-batches
+        between their forward and their backward (all but the last, with --pp-inflight above 1) recomputes every
+        micro-batch: otherwise it keeps --pp-inflight micro-batches' activations of its layers (on the 1.5B, ~0.25 MiB
+        per token and layer: 10 GiB per 4000-token micro-batch for 10 layers). The last stage runs each backward right after its forward and follows
+        the one-GPU rule (``blocks_to_recompute``). Recomputation repeats the same forward, so gradients do not change
+        (the tests compare against one process that recomputes nothing)."""
+        sizes = [hi - lo for lo, hi in self.bounds]
+        if not args.grad_ckpt:
+            return [0] * self.P
+        fit = [blocks_to_recompute(tokens, keep_tokens, n) for n in sizes]
+        return (sizes[:-1] if self.inflight > 1 else fit[:-1]) + fit[-1:]
 
     def stage_of(self, layer):
         return next(s for s, (lo, hi) in enumerate(self.bounds) if lo <= layer < hi)
@@ -802,7 +807,7 @@ class Pipeline:
         tmasks = model._tgt_masks
         rec['tokens'] = sum(target_tokens(n, t) for (_, n), t in zip(tgt, tmasks))
         rec['seq'] = x.shape[0] * x.shape[1]
-        ckpt = self.recompute(args, rec['seq'] > model.grad_ckpt_tokens)
+        ckpt = self.recompute(args, rec['seq'], model.grad_ckpt_tokens)
         with torch.autocast('cuda', enabled=False):   # run_rwkv(dtype=bf16)
             x, v = run_blocks(model.rwkv, lo, hi, x.to(torch.bfloat16), None, ctx, ckpt[0])
         remote, lora_mask = {}, None   # stage -> [(layer, state-channel vectors)] of the layers it holds
@@ -852,7 +857,7 @@ class Pipeline:
         with torch.no_grad():
             ctx = ImageContext(mask=img, lora=reader.lora, collect=True) if kind == 's' else ImageContext(collect=True)
             with torch.autocast('cuda', enabled=False):   # run_rwkv
-                x, v = run_blocks(model.rwkv, lo, hi, x.to(model.rwkv.emb.weight.dtype), None, ctx, False)
+                x, v = run_blocks(model.rwkv, lo, hi, x.to(model.rwkv.emb.weight.dtype), None, ctx, 0)
             acc = mix_sum(w.detach()[lo:hi], ctx.hidden)
         self.comm.send(1, kind, m, None, [x, v, acc, w.detach(), img])
         msgs = yield (AFTER_Q if kind == 'q' else AFTER_S), [(kind + 'h', self.P - 1)]
@@ -960,7 +965,7 @@ class Pipeline:
         with torch.no_grad():
             ctx = ImageContext(mask=img, lora=shard, collect=True) if kind == 's' else ImageContext(collect=True)
             with torch.autocast('cuda', enabled=False):
-                x, v = run_blocks(self.rwkv, lo, hi, x, v, ctx, False)
+                x, v = run_blocks(self.rwkv, lo, hi, x, v, ctx, 0)
             acc = mix_sum(w[lo:hi], ctx.hidden, acc)
         self._hidden[(kind, m)] = ctx.hidden
         if s == self.P - 1:

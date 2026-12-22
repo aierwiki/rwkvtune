@@ -24,6 +24,7 @@ class SimpleTrainConfig:
     epoch_begin: int = 0
     accumulate_grad_batches: int = 1
     grad_cp: int = 0
+    grad_cp_layers: int = -1  # with grad_cp=1: recompute only the first this many blocks (-1: all)
     
     # Data config
     data_file: str = ""

@@ -39,6 +39,13 @@ except ImportError:
     from rwkvtune.models.rwkv7.operators import rwkv7_wkv, load_wkv7_operator
 
 
+def blocks_to_recompute(tokens, keep_tokens, n_layer):
+    """Gradient checkpointing by budget: how many of ``n_layer`` blocks to recompute in backward for a batch of
+    ``tokens`` padded tokens, so that the activations kept are at most those of ``keep_tokens`` tokens in every block.
+    0 up to that size; above it only as many blocks as it takes, not all of them."""
+    return 0 if tokens <= keep_tokens else n_layer - keep_tokens * n_layer // tokens
+
+
 class RWKV7TimeMix(nn.Module):
     """RWKV7 Time Mix layer (attention mechanism)."""
     npu_chunked_wkv = False
@@ -521,11 +528,14 @@ class RWKV7Model(GenerationMixin, nn.Module):
         return self.forward_from_embeddings(self.emb(idx), logits_to_keep=logits_to_keep)
 
     def forward_from_embeddings(self, x, logits_to_keep=None, logit_mask=None, logit_positions=None,
-                                img=None, grad_ckpt=None, return_hidden=False):
+                                img=None, grad_ckpt=None, return_hidden=False, grad_ckpt_layers=None):
         """Run the text stack on embeddings supplied by the caller.
 
         img: optional ImageContext (vision readers): additions at image positions only.
         grad_ckpt: recompute blocks in backward; None follows ``config.grad_cp`` in training mode.
+        grad_ckpt_layers: with it, recompute only the first this many blocks and keep the activations of the others
+            (``blocks_to_recompute`` picks the number for a budget); -1: all, None follows ``config.grad_cp_layers``.
+            The last blocks are the ones to keep: backward frees theirs before it recomputes the first block.
         return_hidden: return the last block's output [B, T, C] (before ``ln_out``) instead of logits."""
         if logit_positions is not None and (logits_to_keep is not None or logit_mask is not None
                 or logit_positions.shape != (x.shape[0],) or logit_positions.dtype != torch.long):
@@ -533,9 +543,13 @@ class RWKV7Model(GenerationMixin, nn.Module):
         v_first = torch.empty_like(x)
         if grad_ckpt is None:
             grad_ckpt = getattr(self.config, 'grad_cp', 0) == 1 and self.training
+        if grad_ckpt_layers is None:
+            grad_ckpt_layers = getattr(self.config, 'grad_cp_layers', -1)
+        n_ckpt = 0 if not (grad_ckpt and torch.is_grad_enabled()) else \
+            len(self.blocks) if grad_ckpt_layers < 0 else grad_ckpt_layers
 
-        for block in self.blocks:
-            if grad_ckpt and torch.is_grad_enabled():
+        for i, block in enumerate(self.blocks):
+            if i < n_ckpt:
                 if img is None:
                     x, v_first = torch_checkpoint(block, x, v_first, use_reentrant=False)
                 else:

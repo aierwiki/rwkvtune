@@ -82,6 +82,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rwkvtune.models.rwkv7.image_context import ImageContext
+from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .modules import K_CHOICES, Reader, grid_for, look_tokens, strip_order
 
 CHUNK = 16
@@ -282,9 +283,10 @@ class VisionReaderRWKV(nn.Module):
         cfg = rwkv.config
         self.reader = reader or Reader(cfg.n_layer, cfg.n_embd, tower.out_dim if tower else 1024)
         self.recipe = recipe or ReaderRecipe()
-        # grad_ckpt='auto' recomputes RWKV blocks in backward for micro-batches above this many (padded) tokens. 9000 fits
-        # a 40-48 GB GPU at token budget 4000; larger GPUs raise it (the trainer's --grad-ckpt-tokens auto, see
-        # train.auto_grad_ckpt_tokens) and skip most recomputation (~15% of a step).
+        # grad_ckpt='auto' keeps at most the RWKV activations of this many (padded) tokens per block: a larger micro-batch
+        # recomputes the blocks that do not fit in backward. 9000 fits a 40-48 GB GPU at token budget 4000; larger GPUs
+        # raise it (the trainer's --grad-ckpt-tokens auto, see train.auto_grad_ckpt_tokens) and skip most recomputation
+        # (~15% of a step).
         self.grad_ckpt_tokens = 9000
         enc = tokenizer.encode
         self.ids_open, self.ids_close, self.ids_asst = enc(IMG_OPEN), enc(IMG_CLOSE), enc(ASSISTANT)
@@ -327,12 +329,13 @@ class VisionReaderRWKV(nn.Module):
     def logits(self, h):
         return self.rwkv.head(self.rwkv.ln_out(h))
 
-    def run_rwkv(self, x, img=None, grad_ckpt=False, dtype=None):
+    def run_rwkv(self, x, img=None, grad_ckpt=False, dtype=None, grad_ckpt_layers=None):
         """Full-sequence pass (training kernel), returns the last block's output [B, T, C]. dtype: input precision
         (the answer pass feeds bf16, as the training kernel computes in bf16 anyway)."""
+        training = {} if grad_ckpt_layers is None else {'grad_ckpt_layers': grad_ckpt_layers}   # rwkvserve's model has none
         with torch.autocast('cuda', enabled=False):
             return self.rwkv.forward_from_embeddings(x.to(dtype or self.rwkv.emb.weight.dtype), img=img,
-                                                     grad_ckpt=grad_ckpt, return_hidden=True)
+                                                     grad_ckpt=grad_ckpt, return_hidden=True, **training)
 
     def enable_prefix(self, n):
         """n prefix vectors, initialised as the embedding of a newline (nearly neutral for the frozen model)."""
@@ -743,9 +746,10 @@ class VisionReaderRWKV(nn.Module):
                 state = None
         items = self.loss_items(batch)
         x, ctx, tgt, _, idx = self.assemble(items, embeds, state)
-        if grad_ckpt == 'auto':  # recompute only when the batch is too large to keep all activations
-            grad_ckpt = x.shape[0] * x.shape[1] > self.grad_ckpt_tokens
-        h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16)
+        layers = None
+        if grad_ckpt == 'auto':  # recompute only the blocks whose activations do not fit the budget
+            layers = blocks_to_recompute(x.shape[0] * x.shape[1], self.grad_ckpt_tokens, self.rwkv.config.n_layer)
+        h = self.run_rwkv(x, ctx, grad_ckpt=bool(grad_ckpt), dtype=torch.bfloat16, grad_ckpt_layers=layers)
         loss, ntok = answer_loss(self.logits, h, tgt, idx, self._tgt_masks, len_power, turn_power)
         return loss, {'tokens': ntok, 'seq_tokens': x.shape[0] * x.shape[1]}
 

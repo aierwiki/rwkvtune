@@ -376,6 +376,7 @@ class SFTTrainer:
                 
                 # Gradient checkpoint (to reduce activation memory)
                 model_config.grad_cp = self.config.grad_cp
+                model_config.grad_cp_layers = self.config.grad_cp_layers
                 
                 # Context length (may differ from pretraining)
                 model_config.ctx_len = self.config.ctx_len

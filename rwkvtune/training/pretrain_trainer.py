@@ -247,6 +247,7 @@ class PretrainTrainer:
 
                 # Pass training parameters to model config
                 model_config.grad_cp = self.config.grad_cp
+                model_config.grad_cp_layers = self.config.grad_cp_layers
                 model_config.ctx_len = self.config.ctx_len
 
                 print(f"Loaded config from model")

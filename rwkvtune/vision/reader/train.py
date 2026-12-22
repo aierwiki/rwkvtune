@@ -42,7 +42,7 @@ Memory (an estimate, not measured on a GPU yet): the RWKV passes follow the padd
 and --grad-ckpt-tokens bound them as before; the tower and the reader take more per image (patches x 1.78, the
 reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --grad-ckpt-tokens auto rule was measured
 at the default budget. On a card that ran close to full, lower --grad-ckpt-tokens (an unpooled 3136-feature page is
-about 3400 tokens: below it, such a page is recomputed instead of kept) and read mem_gb in the first steps.
+about 3400 tokens: below it, part of such a page's blocks are recomputed) and read mem_gb in the first steps.
 
 Learned image boundary (2026-12-21): --boundary trains the inputs at the positions of the image delimiters
 "\\n<image>" and "</image>" (``modules.ImageBoundary``: one vector per delimiter token, 4 + 3, the same for every image
@@ -306,8 +306,9 @@ def parse_args(argv=None):
     ap.add_argument('--len-power', type=float, default=0.5, help='per-sample loss = sum CE / n**p')
     ap.add_argument('--grad-ckpt', action='store_true', help='recompute RWKV blocks in backward for large micro-batches')
     ap.add_argument('--grad-ckpt-tokens', default='auto',
-                    help='with --grad-ckpt: recompute only micro-batches above this many padded tokens; "auto" picks '
-                         'it from the GPU memory (9000 up to 48 GB, 13000 at 96 GB)')
+                    help='with --grad-ckpt: keep the RWKV activations of up to this many padded tokens per block; a '
+                         'larger micro-batch recomputes only the (first) blocks that do not fit; "auto" picks it from '
+                         'the GPU memory (9000 up to 48 GB, 13000 at 96 GB)')
     ap.add_argument('--no-tower-overlap', action='store_true',
                     help='run the vision tower in line (default with CUDA: one micro-batch ahead on a side stream)')
     ap.add_argument('--no-state', action='store_true', help='turn the state channel off')
@@ -433,8 +434,8 @@ def main(argv=None):
     else:
         model = pipe.attach(build(args.rwkv, args.qwen, recipe, stage=pipe.bounds[0]))
     model.grad_ckpt_tokens, note = resolve_grad_ckpt_tokens(args.grad_ckpt_tokens, model.device)
-    print('grad-ckpt: ' + (f'recompute RWKV blocks of micro-batches above {model.grad_ckpt_tokens} padded tokens '
-                            f'({note})' if args.grad_ckpt else 'off'), flush=True)
+    print('grad-ckpt: ' + (f'keep the RWKV activations of {model.grad_ckpt_tokens} padded tokens per block ({note}), '
+                            f'recompute the blocks that do not fit' if args.grad_ckpt else 'off'), flush=True)
 
     # Optimizer groups, in this order (the checkpoint's optimizer state depends on it): reader weights with decay,
     # reader vectors without, then the LoRA group, the prefix group, the image boundary group (``order_groups``).

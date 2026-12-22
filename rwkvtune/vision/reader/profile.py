@@ -36,6 +36,7 @@ from collections import Counter, defaultdict
 
 import torch
 
+from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .data import TowerAhead, with_grids
 
 # ------------------------------------------------------------------------------------------------ timers
@@ -223,7 +224,8 @@ def train_step(model, opt, params, feed, args, timer=NULL_TIMER, lr=None):
         tokens += info['tokens']
         seq_tokens += info['seq_tokens']
         longest = max(longest, info['seq_tokens'] // max(1, len(batch)))
-        recomputed += bool(args.grad_ckpt and info['seq_tokens'] > model.grad_ckpt_tokens)
+        n = model.rwkv.config.n_layer
+        recomputed += blocks_to_recompute(info['seq_tokens'], model.grad_ckpt_tokens, n) / n if args.grad_ckpt else 0
     with timer.phase('optimizer: clip + step'):
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
         if model.reader.lora is not None:

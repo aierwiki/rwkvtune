@@ -426,6 +426,7 @@ config = SFTConfig(
 | `weight_decay` | float | 0.0 (SFT) / 0.01 (Pretrain) | Weight decay |
 | `accumulate_grad_batches` | int | 1 | Gradient accumulation steps |
 | `grad_cp` | int | 1 | Gradient checkpointing (0 = off, 1 = on) |
+| `grad_cp_layers` | int | -1 | With `grad_cp=1`: recompute only the first N blocks and keep the activations of the rest (-1 = all). As small as memory allows is fastest; results are identical |
 | `grad_clip` | float | 1.0 | Gradient clipping threshold |
 | `devices` | int | 1 | Number of GPUs |
 | `precision` | str | bf16 | Training precision |
