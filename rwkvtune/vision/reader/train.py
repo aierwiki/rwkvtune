@@ -9,7 +9,8 @@ so a run can resume across the two. Stops cleanly at --stop-at / --max-minutes a
 
 Speed (same computation): with CUDA the frozen tower runs one micro-batch ahead on a side stream, overlapping the
 previous micro-batch's forward and backward (``data.TowerAhead``; --no-tower-overlap runs it in line), and
---grad-ckpt-tokens auto sizes the recompute threshold to the GPU memory (``auto_grad_ckpt_tokens``).
+--grad-ckpt-tokens auto sizes the recompute threshold to the GPU memory (``auto_grad_ckpt_tokens``). Checkpoints are
+written by a thread (``utils/background_save.py``; --sync-save writes them in line).
 
 Several GPUs of one machine (2026-12-19, ``parallel.py``): launch with torchrun, e.g. ``python -m
 torch.distributed.run --standalone --nproc_per_node=2 -m rwkvtune.vision.reader.train ...`` (the same arguments).
@@ -103,6 +104,7 @@ import time
 
 import torch
 
+from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 
 from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
@@ -388,6 +390,8 @@ def parse_args(argv=None):
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
+    ap.add_argument('--sync-save', action='store_true',
+                    help='stop training while a checkpoint is written (default: a thread writes a copy in host memory)')
     ap.add_argument('--log-every', type=int, default=10)
     ap.add_argument('--max-minutes', type=float, default=1e9)
     ap.add_argument('--resume', action='store_true', help='continue from <out>/last.pt when it exists')
@@ -608,6 +612,7 @@ def main(argv=None):
         else:
             print(f'moving average starts from the current weights (decay {args.ema})', flush=True)
     ck = None
+    saver = BackgroundSaver() if rank == 0 and not args.sync_save else None
 
     def save(path):
         out = {'reader': model.reader.state_dict(), 'opt': opt.state_dict(), 'step': step, 'args': vars(args),
@@ -616,8 +621,7 @@ def main(argv=None):
             sd = dict(model.reader.state_dict())
             sd.update(w_ema)
             out['reader_ema'] = sd
-        torch.save(out, path + '.tmp')
-        os.replace(path + '.tmp', path)
+        (save_whole if saver is None else saver.save)(out, path)
 
     trained = [p for g in opt.param_groups for p in g['params']]
     back = None
@@ -686,6 +690,8 @@ def main(argv=None):
         save(last)
         torch.save({'reader': model.reader.state_dict(), 'step': step, 'args': vars(args), 'recipe': recipe.to_dict()},
                    os.path.join(args.out, f'reader-step{step}.pt'))
+        if saver is not None:
+            saver.wait()
     print('done', step, flush=True)
     if pipe is not None:
         pipe.close()
