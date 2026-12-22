@@ -27,8 +27,8 @@ import sys
 import pytest
 import torch
 
-from test_vision_reader_dp import (SEED, STEPS, _entry, assert_equal, free_port, load, log_lines, plan,
-                                  train_argv)
+from test_vision_reader_dp import SEED, STEPS, assert_equal, load, log_lines, plan, train_argv
+from training_processes import launch_all
 
 
 # ---------------------------------------------------------------- the trainer's main() on a tiny model, any stage
@@ -165,36 +165,6 @@ def _train_pp(rank, world, argv, n_micro, result, gpu_like=False):
                f'{result}.rank{rank}.pt')
 
 
-def launch_all(*runs, timeout=600):
-    """Several independent runs at once, each as launch() starts it (its own port, torchrun-style environment).
-    runs: (fn, world, *args). A process that fails ends its run at once: its partners would otherwise wait for it
-    until the collective timeout."""
-    import multiprocessing as mp
-    import time
-    ctx = mp.get_context('spawn')
-    groups = []
-    for fn, world, *args in runs:
-        port = free_port() if world > 1 else 0
-        procs = [ctx.Process(target=_entry, args=(fn, r, world, port, tuple(args))) for r in range(world)]
-        for proc in procs:
-            proc.start()
-        groups.append(procs)
-    deadline = time.time() + timeout
-    while any(proc.is_alive() for procs in groups for proc in procs) and time.time() < deadline:
-        for procs in groups:
-            if any(proc.exitcode not in (None, 0) for proc in procs):
-                for proc in procs:
-                    proc.kill()
-        time.sleep(0.2)
-    for procs in groups:
-        for proc in procs:
-            if proc.is_alive():
-                proc.kill()
-            proc.join()
-    codes = [[proc.exitcode for proc in procs] for procs in groups]
-    assert all(c == [0] * len(c) for c in codes), codes
-
-
 @pytest.fixture(scope='module')
 def runs(tmp_path_factory):
     """4 micro-batches per step: one4 one process; pp2 two stages (split after layer 1); pp2b two stages (split after
@@ -211,16 +181,17 @@ def runs(tmp_path_factory):
 
     pp = lambda split: ('--pp', str(len(split.split(','))), '--pp-split', split)
     ckpt = ('--grad-ckpt', '--grad-ckpt-tokens', '100000')   # above every micro-batch: one GPU recomputes nothing
+    most = 4   # dppp: these runs are compared with each other, so all of them are on GPUs or none is (fewer than 4)
     launch_all(run('one4', 1, 4), run('pp2', 2, 4, *pp('1,2')), run('pp2b', 2, 4, *pp('2,1'), '--pp-inflight', '1'),
                run('one4g', 1, 4, *ckpt, gpu_like=True),
-               run('pp2g', 2, 4, *pp('1,2'), *ckpt, '--pp-inflight', '2', gpu_like=True))
-    launch_all(run('pp3', 3, 4, *pp('1,1,1')), run('one2', 1, 2), run('dppp', 4, 2, *pp('1,2')))
+               run('pp2g', 2, 4, *pp('1,2'), *ckpt, '--pp-inflight', '2', gpu_like=True), most=most)
+    launch_all(run('pp3', 3, 4, *pp('1,1,1')), run('one2', 1, 2), run('dppp', 4, 2, *pp('1,2')), most=most)
     launch_all(run('r', 1, 2, '--stop-at', '1', result='r1'), run('s', 2, 2, *pp('1,2'), '--stop-at', '2', result='s1'),
-               run('pp3g', 3, 4, *pp('1,1,1'), *ckpt, gpu_like=True))
+               run('pp3g', 3, 4, *pp('1,1,1'), *ckpt, gpu_like=True), most=most)
     launch_all(run('r', 2, 2, *pp('1,2'), '--resume', '--stop-at', '2', result='r2'),
-               run('s', 1, 2, '--resume', result='s2'))
-    launch_all(run('r', 2, 2, '--resume', '--stop-at', '3', result='r3'))
-    launch_all(run('r', 2, 2, *pp('2,1'), '--resume', result='r4'))
+               run('s', 1, 2, '--resume', result='s2'), most=most)
+    launch_all(run('r', 2, 2, '--resume', '--stop-at', '3', result='r3'), most=most)
+    launch_all(run('r', 2, 2, *pp('2,1'), '--resume', result='r4'), most=most)
     return tmp
 
 

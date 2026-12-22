@@ -28,7 +28,8 @@ from rwkvtune.vision.reader.modules import grid_for, strip_order
 import test_vision_reader_max_pixels as tiny
 from test_vision_reader_dp import assert_equal, train_argv
 from test_vision_reader_max_pixels import load, same, tiny_trainer   # noqa: F401
-from test_vision_reader_pp import _train_pp, launch_all
+from test_vision_reader_pp import _train_pp
+from training_processes import launch_all
 from test_vision_reader_reread import BATCH, assembled, make_model, micro_batches, rwkv, tok   # noqa: F401
 
 REREADS = [{'question': 'How many?', 'image': 0, 'answer': '3', 'K': 16, 'fmt': 'reread'},

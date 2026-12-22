@@ -21,55 +21,16 @@ gradients that only some ranks have. The spawned processes talk over local TCP (
 """
 import itertools
 import json
-import multiprocessing as mp
-import os
 import random
-import socket
 import sys
 
 import pytest
 import torch
 
 from rwkvtune.vision.reader.data import ShardStream
+from training_processes import launch
 
 SEED, STEPS = 5, 4
-
-
-# ---------------------------------------------------------------- spawned processes, torchrun-style environment
-def free_port():
-    s = socket.socket()
-    try:
-        s.bind(('127.0.0.1', 0))
-    except PermissionError:
-        pytest.skip('local TCP sockets are not permitted here (gloo needs them)')
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-def _entry(fn, rank, world, port, args):
-    for k in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'MASTER_ADDR', 'MASTER_PORT'):
-        os.environ.pop(k, None)
-    if world > 1:
-        os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR='127.0.0.1',
-                          MASTER_PORT=str(port))
-    torch.set_num_threads(1)
-    fn(rank, world, *args)
-
-
-def launch(fn, world, *args, timeout=600):
-    """fn(rank, world, *args) in `world` fresh processes, as torchrun would start them (no environment for 1)."""
-    port = free_port() if world > 1 else 0
-    ctx = mp.get_context('spawn')
-    procs = [ctx.Process(target=_entry, args=(fn, r, world, port, args)) for r in range(world)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout)
-    for p in procs:
-        if p.is_alive():
-            p.kill()
-    assert [p.exitcode for p in procs] == [0] * world, [p.exitcode for p in procs]
 
 
 # ---------------------------------------------------------------- the trainer's main() on a tiny model
@@ -155,8 +116,8 @@ def runs(tmp_path_factory):
     """One micro-batch per rank and step (2 per step): a one process; b two; c two to step 2, then one resumes;
     d one to step 2, then two resume. Two per rank (4 per step): e one process; f two."""
     tmp = tmp_path_factory.mktemp('dp')
-    run = lambda name, world, n_micro, *extra, result=None: launch(
-        _train, world, train_argv(tmp / name, n_micro, *extra), n_micro, str(tmp / (result or name)))
+    run = lambda name, world, n_micro, *extra, result=None: launch(   # most=2: all on GPUs, or none (with fewer than 2)
+        _train, world, train_argv(tmp / name, n_micro, *extra), n_micro, str(tmp / (result or name)), most=2)
     run('a', 1, 2)
     run('b', 2, 2)
     run('c', 2, 2, '--stop-at', '2', result='c-first')

@@ -587,7 +587,8 @@ def test_data_parallel_and_pipeline_train_the_vectors_bit_identically(tmp_path):
     the vectors at every step, the same weights and optimizer state. (Processes over local TCP: skipped where that is
     not permitted.)"""
     from test_vision_reader_dp import STEPS, assert_equal, train_argv
-    from test_vision_reader_pp import _train_pp, launch_all
+    from test_vision_reader_pp import _train_pp
+    from training_processes import launch_all
 
     on = ('--boundary', '--boundary-lr-mult', '2')
     run = lambda name, world, *extra: (_train_pp, world, train_argv(tmp_path / name, 2, *on, *extra), 2,   # noqa: E731

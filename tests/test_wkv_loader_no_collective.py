@@ -13,7 +13,7 @@ import time
 import pytest
 import torch
 
-from test_vision_reader_dp import free_port
+from training_processes import free_port
 
 
 def _rank(rank, port, tmp, ext_dir):
