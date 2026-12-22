@@ -58,7 +58,8 @@ image: ``largest_image_features`` of the recipe's max_pixels, 1764 at the defaul
 64 per image (or the image's own feature count), so a sample's image tokens stay in the single-image range (each
 image's K2 second-look tokens come on top, as at inference).
 
-Resolution: the tower reads an image at its own size inside the recipe's pixel budget [min_pixels, max_pixels], one
+Resolution: the tower reads an image at its own size inside the recipe's pixel budget [min_pixels, max_pixels] (a
+smaller image is enlarged to min_pixels, a larger one reduced to max_pixels), one
 feature per 32 x 32 pixels, so one image has at most max_pixels / 1024 features (1344 x 1344: 1764; 1792 x 1792: 3136).
 Everything that counts image tokens follows the image's actual feature grid; the two places that need the largest
 possible count take it from the recipe (``multi_k``'s shared budget, and ``k_large``, which ``pixel_budget`` sets with
@@ -158,13 +159,15 @@ def largest_image_features(max_pixels):
     return int(max_pixels) // FEATURE_PIXELS
 
 
-def pixel_budget(max_pixels=None):
-    """The ReaderRecipe fields of a tower pixel budget (the trainer's --max-pixels, a pixel count): max_pixels, and
-    k_large = all features of the largest image, so large images are still read unpooled at inference (the meaning
-    of the default 1764 at 1344 x 1344). None: {} (the recipe's defaults)."""
-    if max_pixels is None:
-        return {}
-    return {'max_pixels': int(max_pixels), 'k_large': largest_image_features(max_pixels)}
+def pixel_budget(max_pixels=None, min_pixels=None):
+    """The ReaderRecipe fields of a tower pixel budget (the trainer's --max-pixels and --min-pixels, pixel counts):
+    max_pixels, and k_large = all features of the largest image, so large images are still read unpooled at inference
+    (the meaning of the default 1764 at 1344 x 1344); min_pixels, the size smaller images are enlarged to. None: that
+    field's default is left alone."""
+    out = {} if max_pixels is None else {'max_pixels': int(max_pixels), 'k_large': largest_image_features(max_pixels)}
+    if min_pixels is not None:
+        out['min_pixels'] = int(min_pixels)
+    return out
 
 
 def split_k(budget, n_features):

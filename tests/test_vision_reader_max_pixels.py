@@ -11,7 +11,9 @@ that budget needed two constants out of the way: the trainer had no option for `
 - the data path: K, the token estimate and the micro-batches follow the image's grid under the budget, the shared K
   budget of multi-image samples follows ``largest`` (default: exactly the old rule);
 - the trainer's own main(): the checkpoint's recipe carries the budget, a resumed run keeps it without the option,
-  the option wins when given, and a run with the default budget spelled out is bit-identical to one without it.
+  the option wins when given, and a run with the default budget spelled out is bit-identical to one without it;
+- --min-pixels (2026-12-22), the size smaller images are enlarged to: the same path, each end of the budget kept or
+  overridden on its own.
 
 Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_max_pixels.py
 """
@@ -68,8 +70,22 @@ def test_recipe_fields_of_a_budget():
     assert pick_k(3087, train=False, k_small=400, k_large=ReaderRecipe().k_large) == 1764
 
 
+def test_min_pixels_is_its_own_field():
+    assert train.parse_args(BASE).min_pixels is None
+    assert train.parse_args(BASE + ['--min-pixels', '672x672']).min_pixels == 672 * 672 == 451584
+    assert train.parse_args(BASE + ['--min-pixels', '65536']).min_pixels == 256 * 256       # below the default: allowed
+    for bad in ('672', 'big', '672x', '2x672x672', '-672x672', '', '1792x1792'):   # the last: above the default maximum
+        with pytest.raises(SystemExit):
+            train.parse_args(BASE + ['--min-pixels', bad])
+    from rwkvtune.vision.reader import profile
+    assert profile.parse_args(['--rwkv', 'x', '--qwen', 'y', '--data', 'z', '--min-pixels', '672x672']).min_pixels == 451584
+    assert pixel_budget(None, 451584) == {'min_pixels': 451584}
+    assert pixel_budget(HI, 451584) == {'max_pixels': HI, 'k_large': 3136, 'min_pixels': 451584}
+    assert ReaderRecipe(**pixel_budget(None, MIN_PIXELS)) == ReaderRecipe()                 # the default spelled out
+
+
 # ---------------------------------------------------------------------------------------------- the processor
-def qwen_tower(max_pixels=None):
+def qwen_tower(max_pixels=None, min_pixels=None):
     """``Tower`` with Qwen3.5's image processor (patch 16, merge 2) and no weights, its pixel budget set the way
     ``Tower.__init__`` sets it."""
     try:
@@ -83,7 +99,7 @@ def qwen_tower(max_pixels=None):
     torch.nn.Module.__init__(tower)
     tower.merge, tower.out_dim = 2, 32
     tower.proc = Processor(patch_size=16, merge_size=2, temporal_patch_size=2)
-    r = ReaderRecipe(**pixel_budget(max_pixels))
+    r = ReaderRecipe(**pixel_budget(max_pixels, min_pixels))
     tower.set_pixels(r.min_pixels, r.max_pixels)
     return tower
 
@@ -112,6 +128,20 @@ def test_a_large_page_is_tokenised_at_the_budget():
         assert (a == b) == (round(size[0] / 32) * round(size[1] / 32) * 1024 <= LO)       # only images above the old cap grow
     lo.set_pixels(MIN_PIXELS, HI)                                                          # as a resumed run does
     assert features(lo, PAGE) == 3087 and (lo.min_pixels, lo.max_pixels) == (MIN_PIXELS, HI)
+
+
+def test_min_pixels_enlarges_small_images_only():
+    lo, up = qwen_tower(), qwen_tower(min_pixels=672 * 672)
+    assert features(lo, (640, 480)) == 15 * 20 and features(up, (640, 480)) == 19 * 25 >= 441      # a small photograph
+    assert features(lo, (100, 100)) == 196 and features(up, (100, 100)) == 441
+    rng = random.Random(0)
+    for _ in range(25):
+        size = (rng.randint(100, 2600), rng.randint(100, 2600))
+        if max(size) / min(size) > 100:
+            continue
+        a, b = features(lo, size), features(up, size)
+        assert 441 <= b <= 1764 and a <= b
+        assert (a == b) == (a >= 441)                            # images at or above the new minimum keep their grid
 
 
 # ---------------------------------------------------------------------------------------------- the data path
@@ -358,6 +388,32 @@ def test_trainer_without_the_option_is_unchanged(tiny_trainer, tmp_path, capsys)
     tower = BudgetTower(MIN_PIXELS, LO)
     assert train.keep_checkpoint_pixels(recipe, {'max_pixels': HI}, tower) is True      # k_large absent: from the budget
     assert (recipe.max_pixels, recipe.k_large, tower.max_pixels) == (HI, 3136, HI)
+
+
+@pytest.mark.filterwarnings('ignore:CUDA is not available')
+def test_trainer_keeps_each_end_of_the_budget(tiny_trainer, tmp_path, capsys):
+    small = 672 * 672
+    recipe = ReaderRecipe(two_look_k=6, **pixel_budget(HI, small)).to_dict()
+    model, _ = tiny_trainer(tmp_path / 'a', '--steps', '1', '--max-pixels', '1792x1792', '--min-pixels', '672x672')
+    assert model.tower.built == (small, HI) and load(tmp_path / 'a' / 'last.pt')['recipe'] == recipe
+    assert f'images below {small} pixels are enlarged to it' in capsys.readouterr().out
+    # resumed without either option: both ends come from the checkpoint, before any data is read
+    model, pre = tiny_trainer(tmp_path / 'a', '--steps', '2', '--resume')
+    assert model.tower.built == (MIN_PIXELS, LO) and model.tower.calls == [(small, HI)] and pre['largest'] == 3136
+    assert load(tmp_path / 'a' / 'last.pt')['recipe'] == recipe
+    assert f'max_pixels {HI}, min_pixels {small}' in capsys.readouterr().out
+    # one option given: it wins, the other end is still the checkpoint's
+    model, _ = tiny_trainer(tmp_path / 'a', '--steps', '3', '--resume', '--min-pixels', '448x448')
+    assert model.tower.calls == [(MIN_PIXELS, HI)] and load(tmp_path / 'a' / 'last.pt')['recipe']['k_large'] == 3136
+    assert 'min_pixels' in load(tmp_path / 'a' / 'last.pt')['recipe']
+    # a checkpoint of the default budget resumed with the option (how a running experiment takes it up)
+    tiny_trainer(tmp_path / 'b', '--steps', '1')
+    capsys.readouterr()
+    model, _ = tiny_trainer(tmp_path / 'b', '--steps', '2', '--resume', '--min-pixels', '672x672')
+    ck = load(tmp_path / 'b' / 'last.pt')
+    assert model.tower.built == (small, LO) and model.tower.calls == []
+    assert ck['recipe'] == ReaderRecipe(two_look_k=6, min_pixels=small).to_dict() and ck['step'] == 2
+    assert 'note: checkpoint recipe' in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------------------------- export

@@ -449,7 +449,7 @@ def ab_fused(model, opt, params, raw, args, watchdog):
 
 # ------------------------------------------------------------------------------------------------ main
 def parse_args(argv=None):
-    from .train import pixel_count
+    from .train import pixel_count, smallest_pixels
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--rwkv', required=True, help='official RWKV-7 .pth (or an rwkvtune model directory)')
     ap.add_argument('--qwen', required=True, help='Qwen3.5-0.8B directory (the vision tower is taken from it)')
@@ -481,6 +481,7 @@ def parse_args(argv=None):
     ap.add_argument('--think-open', nargs='+', default=[], metavar='SHARE:REGEX')
     ap.add_argument('--dense-k', default='')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
+    ap.add_argument('--min-pixels', type=smallest_pixels, default=None, help='as the trainer\'s --min-pixels')
     ap.add_argument('--max-pixels', type=pixel_count, default=None,
                     help='the tower\'s pixel budget per image, as the trainer\'s option (a pixel count or 1792x1792)')
     ap.add_argument('--workers', type=int, default=8)
@@ -542,7 +543,7 @@ def main(argv=None):
     watchdog.arm('model build')
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip,
-                          **pixel_budget(args.max_pixels))
+                          **pixel_budget(args.max_pixels, args.min_pixels))
     model = build(args.rwkv, args.qwen, recipe)
     thresholds = {}   # tokens -> how it was chosen (a value given twice, or auto = a given one, runs once)
     for v in args.grad_ckpt_tokens.split(','):

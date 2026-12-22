@@ -45,6 +45,10 @@ reader's attention over an unpooled page up to x 3.2 at 1792 x 1792), and the --
 at the default budget. On a card that ran close to full, lower --grad-ckpt-tokens (an unpooled 3136-feature page is
 about 3400 tokens: below it, part of such a page's blocks are recomputed) and read mem_gb in the first steps.
 
+--min-pixels (2026-12-22) is the lower end: an image with fewer pixels is enlarged to it, so it gets that many / 1024
+features (default 448 x 448: 196). Enlarging small photographs further gave a trained reader +6 points on counting
+without any training (672 x 672: 441 features). Kept from the checkpoint and read by rwkvserve like max_pixels.
+
 Learned image boundary (2026-12-21): --boundary trains the inputs at the positions of the image delimiters
 "\\n<image>" and "</image>" (``modules.ImageBoundary``: one vector per delimiter token, 4 + 3, the same for every image
 segment; what a vocabulary with trained vision_start / vision_end tokens would give, which the frozen RWKV cannot
@@ -108,7 +112,7 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 
 from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
-from .model import ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
+from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
 
@@ -236,15 +240,30 @@ def pixel_count(value):
     return n
 
 
-def keep_checkpoint_pixels(recipe, ck_recipe, tower=None):
-    """--resume without --max-pixels: the run keeps the pixel budget its checkpoint was trained with (max_pixels and
-    the k_large that goes with it), instead of falling back to the default. Updates the recipe and the tower's
-    processor in place. Returns whether anything changed (a checkpoint at this recipe's budget: nothing)."""
-    mp = (ck_recipe or {}).get('max_pixels', recipe.max_pixels)
-    if mp == recipe.max_pixels:
+def smallest_pixels(value):
+    """--min-pixels: as --max-pixels, but any count from one feature (32 x 32) up to the default max_pixels."""
+    parts = str(value).lower().replace('*', 'x').split('x')
+    n = math.prod(int(p) for p in parts) if len(parts) in (1, 2) and all(p.strip().isdigit() for p in parts) else 0
+    if not FEATURE_PIXELS <= n <= ReaderRecipe.max_pixels:
+        raise argparse.ArgumentTypeError(f'{value!r}: a pixel count is expected, e.g. 451584 or 672x672 (not a side '
+                                         f'length), from {FEATURE_PIXELS} to {ReaderRecipe.max_pixels}')
+    return n
+
+
+def keep_checkpoint_pixels(recipe, ck_recipe, tower=None, largest=True, smallest=True):
+    """--resume without --max-pixels (largest) or --min-pixels (smallest): the run keeps that end of the pixel budget
+    its checkpoint was trained with (max_pixels and the k_large that goes with it, min_pixels), instead of falling
+    back to the default. Updates the recipe and the tower's processor in place. Returns whether anything changed (a
+    checkpoint at this recipe's budget: nothing)."""
+    ck_recipe = ck_recipe or {}
+    mp = ck_recipe.get('max_pixels', recipe.max_pixels) if largest else recipe.max_pixels
+    lo = ck_recipe.get('min_pixels', recipe.min_pixels) if smallest else recipe.min_pixels
+    if (mp, lo) == (recipe.max_pixels, recipe.min_pixels):
         return False
-    recipe.max_pixels = mp
-    recipe.k_large = ck_recipe.get('k_large', recipe.largest_image_features)
+    if mp != recipe.max_pixels:
+        recipe.max_pixels = mp
+        recipe.k_large = ck_recipe.get('k_large', recipe.largest_image_features)
+    recipe.min_pixels = lo
     if tower is not None:
         tower.set_pixels(recipe.min_pixels, recipe.max_pixels)
     return True
@@ -387,6 +406,9 @@ def parse_args(argv=None):
                     help='the tower\'s pixel budget per image, a pixel count as the recipe\'s max_pixels and '
                          'VRWKV_MAX_PIXELS, or a product: 3211264 = 1792x1792 (up to 3136 features per image). Default: '
                          '1344x1344 = 1806336 (1764 features), or with --resume the checkpoint\'s')
+    ap.add_argument('--min-pixels', type=smallest_pixels, default=None,
+                    help='images with fewer pixels are enlarged to this many, a pixel count or a product: 451584 = 672x672 '
+                         '(441 features). Default: 448x448 (196 features), or with --resume the checkpoint\'s')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -464,7 +486,7 @@ def main(argv=None):
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
                           look2_pass=args.look2_pass != 0,
-                          **pixel_budget(args.max_pixels))
+                          **pixel_budget(args.max_pixels, args.min_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
     else:
@@ -508,8 +530,9 @@ def main(argv=None):
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
         ck = load_reader(model, last, rank=args.lora_rank, ema=False)
-        if args.max_pixels is None and keep_checkpoint_pixels(recipe, ck.get('recipe'), model.tower):
-            print(f'pixel budget of the checkpoint kept: max_pixels {recipe.max_pixels}', flush=True)
+        if keep_checkpoint_pixels(recipe, ck.get('recipe'), model.tower, args.max_pixels is None, args.min_pixels is None):
+            print(f'pixel budget of the checkpoint kept: max_pixels {recipe.max_pixels}, min_pixels {recipe.min_pixels}',
+                  flush=True)
         if args.reread_strip is None and (ck.get('recipe') or {}).get('reread_strip'):
             recipe.reread_strip = ck['recipe']['reread_strip']
             print(f'strip order of the checkpoint kept: reread_strip {recipe.reread_strip}', flush=True)
@@ -587,6 +610,9 @@ def main(argv=None):
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '
               f'{recipe.largest_image_features} features; inference K of large images {recipe.k_large}', flush=True)
+    if recipe.min_pixels != ReaderRecipe.min_pixels:
+        print(f'vision tower: images below {recipe.min_pixels} pixels are enlarged to it (default '
+              f'{ReaderRecipe.min_pixels}), {recipe.min_pixels // FEATURE_PIXELS} features or more', flush=True)
     feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
                       dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap,
                       largest=recipe.largest_image_features)
