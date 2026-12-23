@@ -6,24 +6,26 @@
   pipeline parallel carry it.
 - rows of kind 'multi': every draw asks the row's questions in a new order, none lost, options shuffled with their
   letters; other rows draw exactly what they drew before.
-- --multi-single: a share of these rows asks one of its questions alone, every one as often, unless the image comes first;
-  with 0 nothing is drawn; other rows are untouched.
+- --multi-single: a share of these rows, by the shard's name, asks one of its questions alone, every one as often, unless the
+  image comes first; without the option nothing is drawn; other rows are untouched.
 - --turn-power: every answer of a multi-turn sample is weighed on its own; the default is the old loss.
 
 Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_multi_question.py
 """
 import collections
+import inspect
 import io
 import json
 import random
+import re
 
 import pytest
 import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from rwkvtune.vision.reader import ReaderRecipe, train
-from rwkvtune.vision.reader.data import MC_SUFFIX, SampleFormat
+from rwkvtune.vision.reader import ReaderRecipe, profile, train
+from rwkvtune.vision.reader.data import MC_SUFFIX, SampleFormat, parse_multi_single
 from rwkvtune.vision.reader.model import answer_loss, turn_spans
 
 from test_vision_reader import tiny_rwkv
@@ -121,7 +123,7 @@ def test_multi_rows_are_asked_in_a_new_order_every_time():
 
 
 def test_a_share_of_the_multi_rows_asks_one_question_alone():
-    fmt, rng = SampleFormat(0.0, blind_frac=0.5, reread_frac=0.5, multi_single=0.7), random.Random(4)
+    fmt, rng = SampleFormat(0.0, blind_frac=0.5, reread_frac=0.5, multi_single=parse_multi_single(['0.7'])), random.Random(4)
     alone, asked, r = collections.Counter(), collections.Counter(), row(5)
     for _ in range(2000):
         it = fmt(r, rng)
@@ -136,21 +138,33 @@ def test_a_share_of_the_multi_rows_asks_one_question_alone():
     assert abs(n['question_first'] - 0.7) < 0.05 and abs(n['reread'] - 0.7) < 0.08
     each = [sum(v for (_, q), v in alone.items() if q == f'Q{i}?') for i in range(5)]
     assert max(each) < 1.4 * min(each)
-    it = SampleFormat(0.0, multi_single=1.0)(row(3, kind='short'), rng)      # a conversation stays whole
+    it = SampleFormat(0.0, multi_single=parse_multi_single(['1']))(row(3, kind='short'), rng)      # a conversation stays whole
     assert len(it['turns']) == 2
     for r, more in ((row(4), 1), (row(4, kind='short'), 0), (dict(row(1), turns=''), 0)):      # one draw more, for such rows only
         a, b = random.Random(5), random.Random(5)
-        SampleFormat(1.0, multi_single=0.5)(r, a)
+        SampleFormat(1.0, multi_single=parse_multi_single(['0.5']))(r, a)
         SampleFormat(1.0)(r, b)
         [b.random() for _ in range(more)]
         assert a.getstate() == b.getstate()
 
 
-def test_the_log_says_so():
-    args = train.parse_args(['--data', 'd', '--rwkv', 'r', '--qwen', 'q', '--out', 'o', '--multi-single', '0.7'])
-    assert '0.7 of the rows of independent questions with one question alone' in train.format_note(args)
-    args.multi_single = 0.0
-    assert 'alone' not in train.format_note(args)
+def test_the_share_goes_by_the_shards_name():
+    fmt, rng = SampleFormat(0.0, multi_single=parse_multi_single(['1:fintab|docqa', '0:web', '0.5'])), random.Random(4)
+    alone = {f: sum('turns' not in fmt(dict(row(4), _file=f'/data/{f}-00001.parquet'), rng) for _ in range(400)) / 400 for f in ('fintab', 'docqa_idl', 'web', 'gqa')}
+    assert alone['fintab'] == alone['docqa_idl'] == 1 and alone['web'] == 0 and abs(alone['gqa'] - 0.5) < 0.08
+
+
+def test_the_option_of_the_trainer_and_the_profiler():
+    must = ['--data', 'd', '--rwkv', 'r', '--qwen', 'q', '--out', 'o']
+    args = train.parse_args(must + ['--multi-single', '1:fintab', '0.5'])
+    assert 'one question alone, unless the image comes first: 1:fintab, 0.5' in train.format_note(args)
+    assert train.parse_args(must).multi_single == [] and 'alone' not in train.format_note(train.parse_args(must))
+    for bad in ('-1', '1.5', 'x', '0.5:('):
+        with pytest.raises(SystemExit):
+            train.parse_args(must + ['--multi-single', bad])
+    text = inspect.getsource(profile)      # every option of the sample formats that it reads is one of its own
+    assert {o for o in re.findall(r'args\.(\w+)', text) if o.startswith(('multi_', 'think_', 'blind_', 'reread_', 'mc_'))} <= \
+        {o.replace('-', '_') for o in re.findall(r"add_argument\('--([\w-]+)'", text)}
 
 
 def test_other_rows_draw_what_they_drew():

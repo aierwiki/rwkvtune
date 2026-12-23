@@ -92,8 +92,10 @@ Several questions per image (2026-12-22): a row of kind 'multi' (``turns`` = mor
 image) is asked in a new random order at every draw (``data.SampleFormat``). Reading an image costs a thousand
 tokens and a short answer trains a few, so such rows train several answers per reading. --turn-power Q weighs the
 answers of every multi-turn row one by one (``model.answer_loss``); without it they share one answer's weight.
-The image is read with the first question in mind, so the later ones rather train a memory of the whole image.
---multi-single P asks a share P of these rows only the first one, except where the image comes before its questions.
+The image is read with the first question in mind, so the later ones rather train a memory of the whole image: on dense pages
+(tables, scans) they are out of reach and slow the first one down (500 steps with the same pages, one question a row: 60 % of
+the held-out look-ups on report tables right; five or six a row: 45 %). --multi-single SHARE:REGEX asks that share of these
+rows only the first one, except where the image comes before its questions.
 
 Loss: --robust-loss huber:K or gce:Q bounds the loss of the tokens the model finds nearly impossible, for the late part of
 a training on data with noisy labels (``utils/robust_loss.py``). The logged loss is then this one, not cross-entropy.
@@ -121,7 +123,7 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_size_jitter, parse_think_open, prefetcher,
+from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
                    with_grids)
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
@@ -393,8 +395,9 @@ def parse_args(argv=None):
                     'over question + first look (1, the default of a new run) or on the question pass (0)')
     ap.add_argument('--turn-power', type=float, default=None, metavar='Q', help='weigh the T answers of a multi-turn row '
                     'one by one: their sum / T ** Q (default: all their tokens as one answer)')
-    ap.add_argument('--multi-single', type=float, default=0.0, metavar='P', help='rows of independent questions (kind multi) whose '
-                    'image is read with a question: this share asks that question alone (default 0: all of them, in turn)')
+    ap.add_argument('--multi-single', nargs='+', default=[], metavar='SHARE[:REGEX]', help='rows of independent questions (kind multi) '
+                    'whose image is read with a question: this share asks that question alone, of the shards whose name REGEX '
+                    'finds (the first one that does counts; without it all of them). Default: every question, in turn')
     ap.add_argument('--robust-loss', default=None, metavar='huber:K|gce:Q', help='bound the loss of target tokens the model '
                     'finds nearly impossible (wrong labels, questions out of reach): huber:0.05 is linear below a probability '
                     'of 0.05 (default: cross-entropy; rwkvtune.utils.robust_loss)')
@@ -472,6 +475,10 @@ def parse_args(argv=None):
         parse_robust_loss(args.robust_loss)
     except ValueError as e:
         ap.error(f'--robust-loss: {e}')
+    try:
+        parse_multi_single(args.multi_single)
+    except (ValueError, re.error) as e:
+        ap.error(f'--multi-single: {e}')
     if args.size_jitter is not None:
         try:
             args.size_jitter = parse_size_jitter(args.size_jitter)
@@ -491,7 +498,7 @@ def format_note(args):
     if args.think_open:
         note += ' | asked with thinking on, nothing to think: ' + ', '.join(args.think_open)
     if args.multi_single:
-        note += f' | {args.multi_single:g} of the rows of independent questions with one question alone, unless the image comes first'
+        note += ' | rows of independent questions with one question alone, unless the image comes first: ' + ', '.join(args.multi_single)
     if args.size_jitter:
         note += f' | {args.size_jitter[0]:g} of the images up to {args.size_jitter[1]:.0%} larger or smaller a side'
     return note
@@ -643,7 +650,7 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), args.multi_single)
+                       parse_think_open(args.think_open), parse_multi_single(args.multi_single))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:

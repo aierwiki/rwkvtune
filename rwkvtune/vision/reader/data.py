@@ -175,7 +175,7 @@ def expand_mix(spec, log=print):
     return files
 
 
-REREAD_MAX_IMAGES = 8   # rwkvserve's ReaderRunner.max_images (16 image segments a conversation) / 2 readings
+REREAD_MAX_IMAGES = 8   # a row with more images is not laid out with two readings of each: it would be too long (a server takes more, reader_max_images)
 
 
 class SampleFormat:
@@ -185,19 +185,22 @@ class SampleFormat:
     think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
     first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
     a row with the think_open column. The draw is the row's last one and only made for such rows.
-    multi_single: of the rows of independent questions (kind 'multi') whose image is read with a question, that share asks
-    this question alone. The image is read for the first question only, so the later ones train something else, a memory
-    of the whole image, with most of the row's loss. An image that comes before its questions is asked all of them. One draw
-    more for such rows, the last one, only when it is nonzero."""
+    multi_single: [(share, compiled pattern)] (--multi-single): of the rows of independent questions (kind 'multi') whose image
+    is read with a question and whose shard name a pattern finds (the first one that does counts), that share asks this
+    question alone. The image is read for the first question only, so the later ones train something else, a memory of the
+    whole image, with most of the row's loss. An image that comes before its questions is asked all of them. One draw more
+    for such rows, the last one."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=0.0):
-        self.multi_single = multi_single
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=()):
+        self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
 
-    def asked_to_think(self, r, rng):
+    @staticmethod
+    def drawn(shares, r, rng):
+        """Whether this draw of a row falls into the share of the first pattern that finds its shard's name."""
         name = os.path.basename(r.get('_file') or '')
-        for share, pattern in self.think_open:
+        for share, pattern in shares:
             if pattern.search(name):
                 return rng.random() < share
         return False
@@ -239,12 +242,27 @@ class SampleFormat:
             if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
                     and clean_question(q):
                 item['fmt'] = REREAD      # ... and is read again once the question is known
-        if self.think_open and not think and not item.get('think_open') and self.asked_to_think(r, rng):
+        if self.think_open and not think and not item.get('think_open') and self.drawn(self.think_open, r, rng):
             item['think_open'] = True
         if self.multi_single and r.get('kind') == 'multi' and item.get('turns') and item.get('fmt') != 'image_first' \
-                and rng.random() < self.multi_single:
+                and self.drawn(self.multi_single, r, rng):
             del item['turns']
         return item
+
+
+def parse_multi_single(specs):
+    """--multi-single's "SHARE:REGEX" texts, or "SHARE" for every shard, as SampleFormat's multi_single. 0 leaves shards out."""
+    out = []
+    for spec in specs or ():
+        share, _, pattern = spec.partition(':')
+        try:
+            share = float(share)
+        except ValueError:
+            share = -1
+        if not 0 <= share <= 1:
+            raise ValueError(f'{spec!r}: "SHARE" or "SHARE:REGEX" is expected, the share between 0 and 1')
+        out.append((share, re.compile(pattern)))
+    return out
 
 
 def parse_think_open(specs):
