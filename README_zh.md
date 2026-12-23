@@ -366,7 +366,7 @@ config = SFTConfig(devices=4, strategy="deepspeed_stage_2", precision="bf16")
 
 | 变量 | 作用 |
 |------|------|
-| `RWKVTUNE_FUSED_MIX=1` | time mix 的六路 token shift 合成一个内核 |
+| `RWKVTUNE_FUSED_MIX=1` | time mix 的六路 token shift 合成一个内核。六个混合向量的梯度对位置求和用的是原子加：1.5B 模型 795 个梯度里约 20 个每次运行末位都不同，打开 `torch.use_deterministic_algorithms(True)` 也一样。`RWKVTUNE_FUSED_BLOCK` 和 `RWKVTUNE_PACKED` 用的是这个内核的反传，也是这样 |
 | `RWKVTUNE_FUSED_CMIX=1` | channel mix 的 token shift 合成一个内核，relu 平方并进 value 投影的反传节点；value 参与训练或挂了适配器时，每层少留一份 `dim_ffn` 通道的激活 |
 | `RWKVTUNE_FUSED_RELU2=1` | channel mix 的 relu 平方合成一个内核（已包含在 `RWKVTUNE_FUSED_CMIX` 里） |
 | `RWKVTUNE_FUSED_TMIX=1` | time mix 各线性层之间的运算合成一个自动求导节点，输出和全部梯度逐位相同。激活显存少约三成：可以换成更小的 `grad_cp_layers` 或更大的批。`RWKVTUNE_FUSED_TMIX_KEEP=1` 用回一部分显存换速度 |
