@@ -111,6 +111,13 @@ of the message it reads (``model.image_places``); without it the readings of a m
 recipe carries it (``image_numbers``), rwkvserve follows; --resume without the option keeps the checkpoint's. The K of each
 image is --multi-k-total's (or --multi-k-cap's): by default they share one image's, so a page among others is read coarsely.
 
+Images of one view (2026-12-24): --image-changes compares an image with the earlier ones of its message that show the same view
+(two screenshots around an action, two versions of a page or a sheet) and marks in its features what is different
+(``modules.ImageChanges``, 2 M weights in an optimizer group of their own, --image-changes-lr-mult). Read one by one, both
+pictures are read right and what changed between them is not found: a sequence model cannot lay one over the other from its
+state. It starts at zero, on resume as well; one image, images of other sizes and unrelated ones are read as without it. The
+checkpoint's recipe says ``image_changes``, and a checkpoint that has it keeps it whether or not the option is given.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
@@ -342,13 +349,14 @@ def grow_prefix(model, opt, n):
 
 def order_groups(opt, reader):
     """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary,
-    second-look LoRA.
+    second-look LoRA, comparison of images.
     A checkpoint's optimizer state is matched to the groups by position, and a resumed run builds the groups its
     checkpoint has in this order before loading it; so a group that is new on resume, added after the loaded ones,
     moves to its place here (the optimizer's per-parameter state follows the parameters, not the positions)."""
     heads = [None if reader.lora is None else reader.lora.A_r, reader.prefix,
              None if reader.boundary is None else reader.boundary.open,
-             None if reader.look2_lora is None else reader.look2_lora.A_r]
+             None if reader.look2_lora is None else reader.look2_lora.A_r,
+             None if reader.changes is None else reader.changes.inner.weight]
     opt.param_groups[2:] = sorted(opt.param_groups[2:],
                                   key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
@@ -455,6 +463,10 @@ def parse_args(argv=None):
     ap.add_argument('--image-numbers', type=int, choices=(0, 1), default=None,
                     help='1: the reader is told which image of a message with several it reads ("[Image 2 of 3]" before the '
                          'question). Default: 0, or with --resume the checkpoint\'s')
+    ap.add_argument('--image-changes', action='store_true',
+                    help='an image that shows the view of an earlier one of its message is read with what is different from it '
+                         '(starts at zero; a checkpoint that has it keeps it)')
+    ap.add_argument('--image-changes-lr-mult', type=float, default=1.0)
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -528,6 +540,8 @@ def format_note(args):
         note += ' | one image asked about among images of other rows: ' + ', '.join(args.among)
     if args.image_numbers:
         note += ' | the reader told which image of several it reads'
+    if args.image_changes:
+        note += ' | images compared with the earlier ones of the same view'
     return note
 
 
@@ -599,6 +613,11 @@ def main(argv=None):
         opt.add_param_group({'params': list(a.parameters()), 'weight_decay': 0.0, 'lr_mult': mult})
         print(f'second-look LoRA: rank {a.rank}, {sum(p.numel() for p in a.parameters()) / 1e6:.1f}M parameters', flush=True)
 
+    def add_changes_group():
+        a = model.reader.changes
+        opt.add_param_group({'params': list(a.parameters()), 'weight_decay': 0.0, 'lr_mult': args.image_changes_lr_mult})
+        print(f'comparison of images of one view: {sum(p.numel() for p in a.parameters()) / 1e6:.1f}M parameters', flush=True)
+
     step, ck = 0, None
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
@@ -621,6 +640,7 @@ def main(argv=None):
         had_prefix = 'prefix' in ck['reader']
         had_boundary = 'boundary.open' in ck['reader']
         had_look2 = 'look2_lora.A_r' in ck['reader']
+        had_changes = 'changes.out.weight' in ck['reader']
         if had_lora:
             add_lora_group()
         if had_prefix:
@@ -629,6 +649,8 @@ def main(argv=None):
             add_boundary_group()
         if had_look2:
             add_look2_group()
+        if had_changes:
+            add_changes_group()
         opt.load_state_dict(ck['opt'])
         if args.prefix and not had_prefix:
             model.enable_prefix(args.prefix)
@@ -646,6 +668,9 @@ def main(argv=None):
         if args.look2_lora_rank and not had_look2:   # new on resume: from zero, no output changes at first
             model.enable_look2_lora(args.look2_lora_rank)
             add_look2_group()
+        if args.image_changes and not had_changes:   # new on resume: from zero, no output changes at first
+            model.enable_changes()
+            add_changes_group()
         order_groups(opt, model.reader)
         step = ck['step']
         print(f'resumed from step {step}', flush=True)
@@ -668,6 +693,10 @@ def main(argv=None):
             model.enable_look2_lora(args.look2_lora_rank)
         if model.reader.look2_lora is not None:
             add_look2_group()
+        if args.image_changes and model.reader.changes is None:
+            model.enable_changes()
+        if model.reader.changes is not None:
+            add_changes_group()
     if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
         dp.broadcast_(model.reader.parameters())
 
@@ -683,6 +712,7 @@ def main(argv=None):
                        parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     args.image_numbers = int(recipe.image_numbers)
+    args.image_changes = recipe.image_changes
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '
@@ -755,6 +785,8 @@ def main(argv=None):
             torch.nn.utils.clip_grad_norm_(model.reader.lora.parameters(), 1.0)
         if model.reader.look2_lora is not None:
             torch.nn.utils.clip_grad_norm_(model.reader.look2_lora.parameters(), 1.0)
+        if model.reader.changes is not None:
+            torch.nn.utils.clip_grad_norm_(model.reader.changes.parameters(), 1.0)
         opt.step()
         step += 1
         if w_ema is not None:

@@ -52,7 +52,9 @@ image-position LoRA covers each image's first look (``lora_skip_second``); state
 positions of every image. With the recipe's ``image_numbers`` the reader is told which image it reads: its question starts
 with "[Image 2 of 3]" (``image_places``; blind: that alone). Without it the readings of a message's images differ in nothing but
 the pixels, so of a question about the second one the reader cannot know which reading it is for. RWKV's sequence is the same
-either way. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
+either way. With the recipe's ``image_changes`` the features of an image that shows the view of an earlier one of its message
+again (screenshots around an action, two versions of a page) carry what is different from it (``modules.ImageChanges``), in
+every reading. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
 training ``multi_k``: one draw of the single-image rule for the images' total feature count (capped at one largest
 image: ``largest_image_features`` of the recipe's max_pixels, 1764 at the default 1344 x 1344), split evenly, at least
 64 per image (or the image's own feature count), so a sample's image tokens stay in the single-image range (each
@@ -115,10 +117,11 @@ class ReaderRecipe:
     look2_pass: bool = True           # the second look is conditioned on an RWKV pass over question + first look;
                                       # False: on the question pass, as the first look (one RWKV pass less)
     image_numbers: bool = False       # the reader is told which image of a message with several it reads (image_places)
+    image_changes: bool = False       # an image of an earlier one's view is read with what is different (modules.ImageChanges)
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip', 'image_numbers'):   # off is not written: recipes without the option stay as they were
+        for k in ('boundary', 'reread_strip', 'image_numbers', 'image_changes'):   # off is not written: recipes stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -269,8 +272,9 @@ def reader_state_dict(ck, ema=True):
 
 
 def load_reader(model, path_or_ck, rank=0, ema=True):
-    """Load reader weights from a training checkpoint (path or dict). Enables the prefix, the image boundary vectors
-    and the image-position LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it has none).
+    """Load reader weights from a training checkpoint (path or dict). Enables the prefix, the image boundary vectors, the
+    comparison of images and the image-position LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it
+    has none).
     Returns the dict."""
     ck = path_or_ck if isinstance(path_or_ck, dict) else torch.load(
         path_or_ck, map_location=model.device, weights_only=False)
@@ -287,8 +291,10 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
         model.enable_lora(rank)
     if 'look2_lora.A_r' in sd and model.reader.look2_lora is None:
         model.enable_look2_lora(sd['look2_lora.A_r'].shape[1])
+    if 'changes.out.weight' in sd and model.reader.changes is None:
+        model.enable_changes()
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.')) for k in missing), (
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'changes.')) for k in missing), (
         missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
@@ -378,6 +384,12 @@ class VisionReaderRWKV(nn.Module):
         self.reader.enable_boundary(*init)
         self.recipe.boundary = True
         return self.reader.boundary
+
+    def enable_changes(self):
+        """Images compared with the earlier ones of their message (``modules.ImageChanges``), from zero: no output changes at
+        first. The recipe records it."""
+        self.recipe.image_changes = True
+        return self.reader.enable_changes()
 
     def _check_boundary(self, opening, closing):
         """One vector per delimiter token: the sequence keeps every position."""
@@ -690,23 +702,30 @@ class VisionReaderRWKV(nn.Module):
                 Ks += [self.inference_k(f) for f in feats]
         return Ks
 
+    def changed_grids(self, grids):
+        """The grids of one message's images, in order, with what is different from the images before them when the reader
+        compares images (``modules.ImageChanges``); else the grids themselves."""
+        if self.reader.changes is None or len(grids) < 2:
+            return grids
+        return [self.reader.changes(g, grids[:i]) for i, g in enumerate(grids)]
+
     def read_args(self, samples, grids, train=True):
         """``read_images``' arguments for every image reading of `samples`: (questions, Ks, blind, grids), one entry
         per reading, each image read with its sample's question and format. One reading per image, in order; a
         re-read sample has two of each of its images (all blind, then all with the question), both with the image's
-        one K and its one grid (`grids`: one per image, as the tower made them)."""
+        one K and its one grid (`grids`: one per image, as the tower made them; ``changed_grids``)."""
         reps = [len(sample_images(b)) for b in samples]
         assert len(grids) == sum(reps), (len(grids), sum(reps))
         Ks = self.image_ks(samples, grids, train)
         out_q, out_k, out_b, out_g = [], [], [], []
         g = 0
         for b, n in zip(samples, reps):
-            fmt = b.get('fmt')
+            fmt, own = b.get('fmt'), self.changed_grids(grids[g:g + n])
             for blind in ((True, False) if fmt == REREAD else (fmt == 'image_first',)):
                 out_q += [b['question']] * n
                 out_k += Ks[g:g + n]
                 out_b += [blind] * n
-                out_g += grids[g:g + n]
+                out_g += own
             g += n
         return out_q, out_k, out_b, out_g
 

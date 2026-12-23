@@ -39,6 +39,8 @@ def reader_config(sd, n_layer, d_rwkv, d_vis):
         cfg['boundary'] = [int(sd['boundary.open'].shape[0]), int(sd['boundary.close'].shape[0])]
     if 'look2_lora.A_r' in sd:   # like 'boundary': only when the reader has it
         cfg['look2_lora_rank'], cfg['ffn_dim'] = int(sd['look2_lora.A_r'].shape[1]), int(sd['look2_lora.A_fv'].shape[2])
+    if 'changes.out.weight' in sd:
+        cfg['changes'] = True
     return cfg
 
 
@@ -53,6 +55,8 @@ def build_reader(cfg, state_layers):
         reader.enable_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['lora_rank'])
     if cfg.get('look2_lora_rank'):
         reader.enable_look2_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['look2_lora_rank'])
+    if cfg.get('changes'):
+        reader.enable_changes()
     return reader
 
 
@@ -66,6 +70,7 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
         raise ValueError('Checkpoints with the experimental vocabulary head are not supported')
     recipe = ReaderRecipe(**ck['recipe']) if 'recipe' in ck else ReaderRecipe(two_look_k=ck['args'].get('two_look', 0))
     recipe.boundary = 'boundary.open' in sd   # the recipe says what the exported weights hold
+    recipe.image_changes = 'changes.out.weight' in sd
     base = torch.load(rwkv_path, map_location='cpu', weights_only=True)
     n_layer = 1 + max(int(k.split('.')[1]) for k in base if k.startswith('blocks.'))
     d_rwkv = base['emb.weight'].shape[1]
@@ -130,6 +135,9 @@ def load_reader_parts(path, device='cpu'):
     if recipe.boundary != (reader.boundary is not None):   # the inputs follow the weights: no silent mismatch
         raise ValueError(f'{path}: the recipe says boundary={recipe.boundary}, but the reader weights '
                          f'{"have" if reader.boundary is not None else "have no"} image boundary vectors')
+    if recipe.image_changes != (reader.changes is not None):
+        raise ValueError(f'{path}: the recipe says image_changes={recipe.image_changes}, but the reader weights '
+                         f'{"have" if reader.changes is not None else "do not have"} the comparison of images')
     return (cfg, reader.to(device).eval().requires_grad_(False), recipe,
             resolve(path, cfg['text_model']), resolve(path, cfg['vision_tower']))
 

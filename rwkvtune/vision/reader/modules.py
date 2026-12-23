@@ -12,7 +12,8 @@ Interfaces (RWKV-size specific):
   image positions (``ImageContext.inject``);
   prefix: optional learned input vectors placed before the question of image samples;
   boundary: optional ``ImageBoundary``, learned input vectors at the positions of every image segment's delimiters;
-  lora: optional ``ImageLoRA``, low-rank additions to the frozen RWKV used at image positions only.
+  lora: optional ``ImageLoRA``, low-rank additions to the frozen RWKV used at image positions only;
+  changes: optional ``ImageChanges``, marks in an image's features what is different from an earlier image of the same view.
 Nothing here changes an RWKV parameter, and text-only inputs never touch any of it.
 """
 import functools
@@ -186,6 +187,7 @@ class Reader(nn.Module):
         # changes, and nothing is added without an image.
         self.prefix = None
         self.boundary = None  # optional learned image boundary vectors (ImageBoundary)
+        self.changes = None   # optional comparison with an earlier image (ImageChanges)
 
     def enable_prefix(self, init):
         self.prefix = nn.Parameter(init.detach().clone().float().to(self.layer_mix.device))
@@ -193,6 +195,10 @@ class Reader(nn.Module):
     def enable_boundary(self, open_init, close_init):
         self.boundary = ImageBoundary(open_init, close_init).to(self.layer_mix.device)
         return self.boundary
+
+    def enable_changes(self):
+        self.changes = ImageChanges(self.vis_in[1].in_features).to(self.layer_mix.device)
+        return self.changes
 
     def enable_lora(self, n_layer, n_embd, ffn_dim, rank):
         self.lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
@@ -319,6 +325,43 @@ class ImageBoundary(nn.Module):
         super().__init__()
         self.open = nn.Parameter(open_init.detach().clone().float())
         self.close = nn.Parameter(close_init.detach().clone().float())
+
+
+class ImageChanges(nn.Module):
+    """What an image shows differently from an earlier one of the same view (2026-12-24): two screenshots around an action, two
+    versions of a sheet or of a page of code. Every image is read on its own and an RNN cannot lay a thousand cells of one over
+    a thousand of the other from its state: a reader trained on some ten thousand such rows read either picture right and still
+    named the changed cell in 7 % of the sheets. The tower's features show it at once (a changed cell differs by half its size,
+    the others by a hundredth), so the reader is told: a cell's features get a function of their difference from the earlier
+    image's cell at the same place.
+    The function has no constant part: cells that did not change, and images that are compared with none, keep their features to
+    the bit. The nonlinearity makes "different" itself visible, whatever the direction of the difference; a linear map has no
+    such output (the change from A to B is minus the one from B to A). It starts at zero: enabling it changes nothing at first.
+    The first map starts from the same numbers in every run: machines that train rounds of one run apart and average their
+    weights (local SGD) can enable it on their own and still hold the same units."""
+    alike = 0.95    # two cells show the same from this cosine similarity on (a cell the tower saw in another context: about .99)
+    share = 0.1     # an image is a view of the earlier one when this share of its cells show the same
+
+    def __init__(self, d):
+        super().__init__()
+        self.inner = nn.Linear(d, d, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        nn.init.uniform_(self.inner.weight, -d ** -0.5, d ** -0.5, generator=torch.Generator().manual_seed(0))
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, grid, earlier):
+        """grid [h, w, d], earlier: the grids of the images before it, latest last. Those of another size are left out, of the
+        others it is compared with the one that shows the same at most cells (the latest of equal ones). No value of the
+        images is read back from the GPU."""
+        earlier = [e.to(grid.device) for e in earlier if e.shape == grid.shape]
+        if not earlier:
+            return grid
+        norm = lambda x: F.layer_norm(x.float(), x.shape[-1:])
+        g, e = norm(grid), norm(torch.stack(earlier[::-1]))
+        same = (F.cosine_similarity(e, g[None], dim=-1) > self.alike).float().mean((1, 2))
+        best = same.argmax()
+        change = (g - e[best]) * (same[best] >= self.share)
+        return grid + (grid.float().std(-1, keepdim=True) * self.out(F.gelu(self.inner(change)))).to(grid.dtype)
 
 
 class ImageLoRA(torch.nn.Module):

@@ -61,6 +61,8 @@ class FakeTower:
     def __init__(self):
         g = torch.Generator().manual_seed(1)
         self.grids = {0: torch.randn(6, 8, 32, generator=g), 1: torch.randn(5, 5, 32, generator=g)}
+        self.grids[2] = self.grids[1].clone()   # image 1 once more, something else in two cells (tests of --image-changes)
+        self.grids[2][1:3, 4] = torch.randn(2, 32, generator=g)
 
     def __call__(self, images, prepared=None):
         return [self.grids[i] for i in images]

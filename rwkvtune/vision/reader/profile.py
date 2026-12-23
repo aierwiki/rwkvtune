@@ -183,7 +183,7 @@ def make_optimizer(model, args, fused=True):
     is in those (nor in the clipped ``params``); here they may already be enabled (--init, --prefix, --boundary),
     hence the explicit exclusion."""
     params = [p for n, p in model.reader.named_parameters()
-              if p.requires_grad and not n.startswith(('lora.', 'boundary.')) and n != 'prefix']
+              if p.requires_grad and not n.startswith(('lora.', 'boundary.', 'changes.')) and n != 'prefix']
     decay = [p for p in params if p.ndim >= 2]
     no_decay = [p for p in params if p.ndim < 2]
     opt = torch.optim.AdamW([{'params': decay, 'weight_decay': args.wd}, {'params': no_decay, 'weight_decay': 0.0}],
