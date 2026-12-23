@@ -99,6 +99,7 @@ THINK_CLOSE = '</think>'
 STOP = '\n\n'
 SMALL_IMAGE_FEATURES = 400
 REREAD = 'reread'   # the re-read format: image first (read blind), then the image(s) once more, read with the question
+FOLLOWUP = 'followup'   # a later question about the image(s) of the conversation's first message, read again with it
 
 
 @dataclass
@@ -118,10 +119,12 @@ class ReaderRecipe:
                                       # False: on the question pass, as the first look (one RWKV pass less)
     image_numbers: bool = False       # the reader is told which image of a message with several it reads (image_places)
     image_changes: bool = False       # an image of an earlier one's view is read with what is different (modules.ImageChanges)
+    context: int = 0                  # the reader is given the conversation before the image's message, about this many tokens
+    #                                   of it (VisionReaderRWKV.context_ids; 0: the message alone)
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip', 'image_numbers', 'image_changes'):   # off is not written: recipes stay as they were
+        for k in ('boundary', 'reread_strip', 'image_numbers', 'image_changes', 'context'):   # off is not written: recipes stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -208,9 +211,9 @@ def sample_images(b):
 
 
 def readings(fmt):
-    """How often the format reads every image of a sample: 2 for the re-read format (blind, then with the question),
-    else 1."""
-    return 2 if fmt == REREAD else 1
+    """How often the format reads every image of a sample: 2 for the re-read format (blind, then with the question) and for a
+    follow-up question (with the first question, then with this one), else 1."""
+    return 2 if fmt in (REREAD, FOLLOWUP) else 1
 
 
 def image_places(n):
@@ -244,19 +247,20 @@ def answer_loss(logits_fn, h, tgt, idx, tmasks, len_power, turn_power=None, robu
     one answer, i.e. eight short answers weigh about 1.7 times one.
     robust_loss: "huber:K" or "gce:Q", every token's CE with a bounded tail (``utils.robust_loss``); None: CE.
     Returns (loss, answer tokens)."""
-    def token_ce(logits, i, s, n):
-        return robust(F.cross_entropy(logits, idx[i, s:s + n], reduction='none'), robust_loss)
     losses, ntok = [], 0
     for i, (s, n) in enumerate(tgt):
-        logits = logits_fn(h[i, s - 1:s - 1 + n]).float()
         if tmasks[i] is None:
-            ce = token_ce(logits, i, s, n).sum() if robust_loss else F.cross_entropy(logits, idx[i, s:s + n], reduction='sum')
-        else:   # multi-turn: only the assistant tokens count
-            m = upload(torch.tensor(tmasks[i], dtype=logits.dtype), logits.device)
-            ce = token_ce(logits, i, s, n) * m
+            logits, want = logits_fn(h[i, s - 1:s - 1 + n]).float(), idx[i, s:s + n]
+            ce = (robust(F.cross_entropy(logits, want, reduction='none'), robust_loss).sum() if robust_loss
+                  else F.cross_entropy(logits, want, reduction='sum'))
+        else:   # multi-turn: only the assistant tokens count (between two answers there may be the image once more)
+            spans = turn_spans(tmasks[i])
+            at = upload(torch.tensor([s + j for a, b in spans for j in range(a, b)]), h.device)
+            ce = robust(F.cross_entropy(logits_fn(h[i].index_select(0, at - 1)).float(), idx[i].index_select(0, at), reduction='none'),
+                        robust_loss)
             if turn_power is not None:
-                spans = turn_spans(tmasks[i])
-                losses.append(sum(ce[a:b].sum() / (b - a) ** len_power for a, b in spans) / len(spans) ** turn_power)
+                sizes = [b - a for a, b in spans]
+                losses.append(sum(c.sum() / k ** len_power for c, k in zip(ce.split(sizes), sizes)) / len(spans) ** turn_power)
                 ntok += target_tokens(n, tmasks[i])
                 continue
             ce = ce.sum()
@@ -273,8 +277,8 @@ def reader_state_dict(ck, ema=True):
 
 def load_reader(model, path_or_ck, rank=0, ema=True):
     """Load reader weights from a training checkpoint (path or dict). Enables the prefix, the image boundary vectors, the
-    comparison of images and the image-position LoRA when the checkpoint has them (or the LoRA from zero when rank > 0 and it
-    has none).
+    comparison of images, the conversation before the message and the image-position LoRA when the checkpoint has them (or the
+    LoRA from zero when rank > 0 and it has none).
     Returns the dict."""
     ck = path_or_ck if isinstance(path_or_ck, dict) else torch.load(
         path_or_ck, map_location=model.device, weights_only=False)
@@ -293,8 +297,10 @@ def load_reader(model, path_or_ck, rank=0, ema=True):
         model.enable_look2_lora(sd['look2_lora.A_r'].shape[1])
     if 'changes.out.weight' in sd and model.reader.changes is None:
         model.enable_changes()
+    if 'past' in sd and model.reader.past is None:
+        model.enable_context(ck['recipe']['context'])
     missing, unexpected = model.reader.load_state_dict(sd, strict=False)
-    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'changes.')) for k in missing), (
+    assert not unexpected and all(k.startswith(('lora.', 'prefix', 'boundary.', 'look2_lora.', 'changes.', 'past')) for k in missing), (
         missing[:4], unexpected[:4])
     assert not (had and any(k.startswith('lora.') for k in missing)), missing[:4]
     return ck
@@ -385,6 +391,12 @@ class VisionReaderRWKV(nn.Module):
         self.recipe.boundary = True
         return self.reader.boundary
 
+    def enable_context(self, tokens):
+        """The reader is given about ``tokens`` tokens of the conversation before an image's message (``context_ids``), marked by
+        a learned vector that starts at zero (``Reader.mark_past``). The recipe records it."""
+        self.recipe.context = tokens
+        return self.reader.enable_past()
+
     def enable_changes(self):
         """Images compared with the earlier ones of their message (``modules.ImageChanges``), from zero: no output changes at
         first. The recipe records it."""
@@ -438,8 +450,8 @@ class VisionReaderRWKV(nn.Module):
         if fmt is None:
             fmt = 'qiq' if self.recipe.question_after else 'plain'
         if fmt == 'image_first':
-            return (self.tok.encode('User:'), self.ids_open,
-                    self.ids_close + self.tok.encode('\n' + clean_question(question)) + asst)
+            q = clean_question(question)   # a later message may be the image alone
+            return self.tok.encode('User:'), self.ids_open, self.ids_close + (self.tok.encode('\n' + q) if q else []) + asst
         if fmt == 'qiq':
             return (q, self.ids_open,
                     self.ids_close + self.tok.encode('\n' + clean_question(question)) + asst)
@@ -449,6 +461,28 @@ class VisionReaderRWKV(nn.Module):
         """Token ids between the two readings of the re-read format: the end of the blind reading's last segment and
         the question ("</image>" "\\n{q}", as image_first has them after its image)."""
         return self.ids_close + self.tok.encode('\n' + clean_question(question))
+
+    def turn_ids(self, question, answer):
+        """Token ids of an earlier turn as text: a user message (nothing of its images; '' if it was images alone) and its answer,
+        without thinking."""
+        return (self.tok.encode(('User: ' + clean_question(question)).rstrip()) + list(self.ids_asst)
+                + self.tok.encode(self.recipe.answer_prefix) + self.tok.encode(clean_question(answer) + STOP))
+
+    def context_ids(self, history):
+        """What the reader is given of the conversation before an image's message: token ids of the earlier turns [(question,
+        answer)] as text (``turn_ids``), the latest one and those before it while all of them stay within the recipe's
+        ``context`` tokens. A longer text keeps its beginning and its end, half of that number each."""
+        limit, out = self.recipe.context, []
+
+        def short(text):
+            ids = self.tok.encode(clean_question(text))
+            return text if len(ids) <= limit else (self.tok.decode(ids[:limit // 2]) + ' ... ' + self.tok.decode(ids[-(limit // 2):]))
+        for q, a in reversed(history):
+            turn = self.turn_ids(short(q), short(a))
+            if out and len(out) + len(turn) > limit:
+                break
+            out = turn + out
+        return out
 
     def target_ids(self, answer, think=None):
         """Target token ids of an answer: the forced prefix, the answer and the stop. think (a nonempty text; the
@@ -469,24 +503,35 @@ class VisionReaderRWKV(nn.Module):
     def _question_ids(self, questions):
         return [self.tok.encode('User: ' + clean_question(q)) for q in questions]
 
-    def read_images(self, questions, grids, Ks, blind=None, strips=None, places=None):
-        """Passes 1-3. Returns (embeds list [K_i (+K2), C], state list per state layer of lists [K_i, C]).
-        blind: per-image flags; True = the reader does not see the question (the image came first).
-        strips: per-image strip widths (``strip_readings``; None: every reading row by row).
-        places: per-image texts the reader sees before the question, also of a blind reading (``image_places``; None: none)."""
+    def reading_ids(self, questions, blind=None, places=None, contexts=None):
+        """(token ids of the question pass per reading, per reading how many of them are the conversation before its message or
+        None): what the reader is told, see ``read_images``."""
         if blind:
             questions = ['' if b else q for q, b in zip(questions, blind)]
         if places:
             questions = [placed(q, p) for q, p in zip(questions, places)]
         q_ids = self._question_ids(questions)
+        if not contexts:
+            return q_ids, None
+        return [list(c) + list(ids) for c, ids in zip(contexts, q_ids)], [len(c) for c in contexts]
+
+    def read_images(self, questions, grids, Ks, blind=None, strips=None, places=None, contexts=None):
+        """Passes 1-3. Returns (embeds list [K_i (+K2), C], state list per state layer of lists [K_i, C]).
+        blind: per-image flags; True = the reader does not see the question (the image came first).
+        strips: per-image strip widths (``strip_readings``; None: every reading row by row).
+        places: per-image texts the reader sees before the question, also of a blind reading (``image_places``; None: none).
+        contexts: per-image token ids of the conversation before the image's message (``context_ids``), which the reader is
+        given first, also with a blind reading: an image that comes after its question, in a later message, is read for it
+        (None: none)."""
+        q_ids, past = self.reading_ids(questions, blind, places, contexts)
         idx, mask = self.question_batch(q_ids)
         with torch.no_grad():
             ctx = ImageContext(collect=True)
             self.run_rwkv(self.embed(idx), ctx, lengths=[len(ids) for ids in q_ids])
-        q, q_mask = self.reader.question(ctx.hidden, mask)
+        q, q_mask = self.reader.question(ctx.hidden, mask, past)
         embeds, state = self.reader(grids, Ks, q, q_mask)
         if self.two_look_k and self.recipe.look2_pass:
-            embeds, state = self._second_look(q_ids, embeds, state, grids)
+            embeds, state = self._second_look(q_ids, embeds, state, grids, past)
         elif self.two_look_k:
             embeds, state = self.join_looks(embeds, state, *self.reader(grids, self.second_look_ks(grids), q, q_mask))
         return self.strip_readings(embeds, state, grids, Ks, strips) if strips else (embeds, state)
@@ -524,14 +569,14 @@ class VisionReaderRWKV(nn.Module):
             mask[i, :len(ids)] = True
         return upload(idx, self.device), upload(mask, self.device)
 
-    def _second_look(self, q_ids, embeds, state, grids):
+    def _second_look(self, q_ids, embeds, state, grids, past=None):
         """RWKV reads question + first look (no grad); the reader, conditioned on that reading, takes
         `two_look_k` more tokens, appended to the image segment."""
         x, img, mask = self.second_look_inputs(q_ids, embeds)
         with torch.no_grad():
             ctx = ImageContext(mask=img, lora=self.reader.lora, collect=True, device=self.device)
             self.run_rwkv(x, ctx, lengths=[len(q) + len(self.ids_open) + e.shape[0] for q, e in zip(q_ids, embeds)])
-        q2, m2 = self.reader.question(ctx.hidden, mask)
+        q2, m2 = self.reader.question(ctx.hidden, mask, past)
         e2, s2 = self.reader(grids, self.second_look_ks(grids), q2, m2)
         return self.join_looks(embeds, state, e2, s2)
 
@@ -577,10 +622,13 @@ class VisionReaderRWKV(nn.Module):
     # ---------------------------------------------------------------- batch assembly
     def assemble(self, items, embeds, state, pad=True):
         """items: dicts with 'question', 'has_image', optional 'n_images' (default 1), 'fmt', 'target' ids,
-        'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask'.
+        'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask', 'history'
+        ([(question, answer)]: the turns before the message, text only; fmt 'followup': the images came with the first one, laid
+        out as an image-first message if 'blind', and its answer counts like the target).
         embeds / state: one entry per image reading, in order (several per item with
         n_images > 1: one "\\n<image>" ... "</image>" segment each; fmt 'reread': 2 x n_images, every image blind,
-        then every image read with the question). Returns (x [B, T, C], ImageContext or None,
+        then every image read with the question; fmt 'followup': 2 x n_images, every image with the first turn, then
+        every image with the question). Returns (x [B, T, C], ImageContext or None,
         per-sample (target_start, target_len), lengths, idx); per-sample target masks in self._tgt_masks and
         per-sample image segments [(start, length)] in self._img_pos. pad=False: no right padding to 16.
         With learned boundary vectors (``enable_boundary``) x has them at the delimiter positions of every segment;
@@ -589,35 +637,56 @@ class VisionReaderRWKV(nn.Module):
         C = self.rwkv.config.n_embd
         seqs, img_pos, tgt, masks = [], [], [], []
         opens, closes = [], []   # (row, first position) of every image delimiter: where the boundary vectors go
+        starts = []              # the same of every message with images: where the prefix vectors go
         P = 0 if self.reader.prefix is None else self.reader.prefix.shape[0]
         j = 0
         for it in items:
-            pre, op, post = self.prompt_parts(it['question'], it['has_image'], it.get('fmt'), bool(it.get('think')))
-            ids = ([0] * P if it['has_image'] else []) + list(pre)
-            pos = []
-            if it['has_image']:
-                for reading in range(readings(it.get('fmt'))):
+            ids, pos, first = [], [], None
+
+            def message(question, fmt, think=False):   # a user message with the images, up to the start of its answer
+                nonlocal j
+                pre, op, post = self.prompt_parts(question, True, fmt, think)
+                starts.append((len(seqs), len(ids)))
+                ids.extend([0] * P + list(pre))
+                for reading in range(readings(fmt)):
                     if reading:   # re-read: the blind reading ends with "</image>" "\n{q}"; the images once more
                         closes.append((len(seqs), len(ids)))
-                        ids += self.reread_middle(it['question'])
+                        ids.extend(self.reread_middle(question))
                     for m in range(it.get('n_images', 1)):
                         if m:   # "</image>" of the previous segment ("post" closes the last one)
                             closes.append((len(seqs), len(ids)))
-                            ids += self.ids_close
+                            ids.extend(self.ids_close)
                         opens.append((len(seqs), len(ids)))
-                        ids += op
+                        ids.extend(op)
                         k = embeds[j].shape[0]
                         pos.append((len(ids), k))
-                        ids += [0] * k
+                        ids.extend([0] * k)
                         j += 1
                 closes.append((len(seqs), len(ids)))   # "post" starts with "</image>"
-                ids += post
+                ids.extend(post)
+
+            history, fmt = list(it.get('history') or []), it.get('fmt')
+            if fmt == FOLLOWUP:   # the images' own message and its answer
+                (q0, a0), history, fmt = history[0], history[1:], None
+                message(q0, 'image_first' if it.get('blind') else None)
+                first = (len(ids), self.target_ids(a0))
+                ids += first[1]
+            for q, a in history:
+                ids += self.turn_ids(q, a)
+            if it['has_image']:
+                message(it['question'], fmt, bool(it.get('think')))
             else:
-                ids += post
+                pre, _, post = self.prompt_parts(it['question'], False, fmt, bool(it.get('think')))
+                ids += list(pre) + list(post)
             t = list(it.get('target') or [])
             cont, cmask = it.get('cont') or [], it.get('cont_mask') or []
-            tgt.append((len(ids), len(t) + len(cont)))
-            masks.append([1] * len(t) + list(cmask) if cont else None)
+            counts = [1] * len(t) + list(cmask)
+            start = len(ids)
+            if first:   # both answers count, nothing between them does
+                counts = [1] * len(first[1]) + [0] * (start - first[0] - len(first[1])) + counts
+                start = first[0]
+            tgt.append((start, len(counts)))
+            masks.append(counts if cont or first else None)
             seqs.append(ids + t + list(cont))
             img_pos.append(pos)
         self._tgt_masks = masks
@@ -630,11 +699,9 @@ class VisionReaderRWKV(nn.Module):
             idx[i, :len(s)] = torch.tensor(s)
         idx = upload(idx, dev)
         x = self.embed(idx)
-        if P:
-            rows = [i for i, p in enumerate(img_pos) if p]
-            if rows:
-                at = torch.tensor([[i for i in rows for _ in range(P)], [*range(P)] * len(rows)])
-                x = x.index_put(tuple(upload(at, dev)), self.reader.prefix.to(x.dtype).repeat(len(rows), 1))
+        if P and starts:
+            at = torch.tensor([[i for i, _ in starts for _ in range(P)], [s + n for _, s in starts for n in range(P)]])
+            x = x.index_put(tuple(upload(at, dev)), self.reader.prefix.to(x.dtype).repeat(len(starts), 1))
         if self.reader.boundary is not None and opens:
             x = self.put_boundary(x, opens, closes)
         ctx = None
@@ -712,7 +779,8 @@ class VisionReaderRWKV(nn.Module):
     def read_args(self, samples, grids, train=True):
         """``read_images``' arguments for every image reading of `samples`: (questions, Ks, blind, grids), one entry
         per reading, each image read with its sample's question and format. One reading per image, in order; a
-        re-read sample has two of each of its images (all blind, then all with the question), both with the image's
+        re-read sample has two of each of its images (all blind, then all with the question), and so has a follow-up question
+        (all with the first turn's question, or blind, then all with this one), both with the image's
         one K and its one grid (`grids`: one per image, as the tower made them; ``changed_grids``)."""
         reps = [len(sample_images(b)) for b in samples]
         assert len(grids) == sum(reps), (len(grids), sum(reps))
@@ -720,9 +788,11 @@ class VisionReaderRWKV(nn.Module):
         out_q, out_k, out_b, out_g = [], [], [], []
         g = 0
         for b, n in zip(samples, reps):
-            fmt, own = b.get('fmt'), self.changed_grids(grids[g:g + n])
-            for blind in ((True, False) if fmt == REREAD else (fmt == 'image_first',)):
-                out_q += [b['question']] * n
+            fmt, own, q = b.get('fmt'), self.changed_grids(grids[g:g + n]), b['question']
+            for q, blind in (((q, True), (q, False)) if fmt == REREAD else
+                             ((b['history'][0][0], bool(b.get('blind'))), (q, False)) if fmt == FOLLOWUP else
+                             ((q, fmt == 'image_first'),)):
+                out_q += [q] * n
                 out_k += Ks[g:g + n]
                 out_b += [blind] * n
                 out_g += own
@@ -731,11 +801,11 @@ class VisionReaderRWKV(nn.Module):
 
     def sample_strips(self, samples):
         """``read_images``' strips for the readings of `samples` (``read_args``' order): the recipe's reread_strip for
-        every reading with the question of a re-read sample, 0 for all others. None: none is in strips."""
+        every second reading of a sample's images, 0 for all others. None: none is in strips."""
         W, out = self.recipe.reread_strip, []
         for b in samples:
             n = len(sample_images(b))
-            out += [0] * n + [W] * n if b.get('fmt') == REREAD else [0] * n
+            out += [0] * n + [W] * n * (readings(b.get('fmt')) - 1)
         return out if any(out) else None
 
     def sample_places(self, samples):
@@ -746,11 +816,24 @@ class VisionReaderRWKV(nn.Module):
         out = [p for b in samples for p in image_places(len(sample_images(b))) * readings(b.get('fmt'))]
         return out if any(out) else None
 
+    def sample_contexts(self, samples):
+        """``read_images``' contexts for the readings of `samples` (``read_args``' order). None: the recipe has no ``context``,
+        or no sample has a conversation before its images' message."""
+        if not self.recipe.context or not any(b.get('history') for b in samples):
+            return None
+        out = []
+        for b in samples:
+            n, before = len(sample_images(b)), self.context_ids(b.get('history') or [])
+            # a follow-up: the images' first message is the conversation's first
+            out += [[]] * n + [before] * n if b.get('fmt') == FOLLOWUP else [before] * n * readings(b.get('fmt'))
+        return out
+
     def read_samples(self, samples, grids, train=True):
         """``read_images`` for every image reading of `samples` (``read_args``), each read with its sample's question
         and format. Returns (embeds, state), one entry per reading in order."""
         questions, Ks, blind, grids = self.read_args(samples, grids, train)
-        more = {'strips': self.sample_strips(samples), 'places': self.sample_places(samples)}
+        more = {'strips': self.sample_strips(samples), 'places': self.sample_places(samples),
+                'contexts': self.sample_contexts(samples)}
         return self.read_images(questions, grids, Ks, blind=blind, **{k: v for k, v in more.items() if v})
 
     def loss_items(self, batch):
@@ -760,7 +843,9 @@ class VisionReaderRWKV(nn.Module):
         A sample with 'think' (the reasoning that leads to its answer): the think block of its last answer is left
         open and the target is the thinking, the closing tag, the answer and the stop, all counted (``target_ids``);
         the earlier answers of a multi-turn sample stay direct. A sample with 'think_open' and no thinking is laid
-        out the same way with nothing to think: the block is open and the target closes it at once."""
+        out the same way with nothing to think: the block is open and the target closes it at once.
+        A sample with 'history' has turns before its question, text only and not trained; fmt 'followup': the images came with
+        the first of them, whose answer is trained as well (``assemble``)."""
         items = []
         for b in batch:
             turns = b.get('turns') or []
@@ -770,6 +855,8 @@ class VisionReaderRWKV(nn.Module):
                   'target': self.target_ids(b['answer'], first), 'fmt': b.get('fmt')}
             if first is not None:
                 it['think'] = True
+            if b.get('history'):
+                it.update(history=b['history'], blind=b.get('blind'))
             if turns:   # multi-turn: later turns follow the first answer, text positions only
                 cont, cmask = [], []
                 for n, (q2, a2) in enumerate(turns):
@@ -786,7 +873,7 @@ class VisionReaderRWKV(nn.Module):
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
              robust_loss=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, think, think_open (see ``loss_items``)}.
+        message), answer, optional K, fmt, turns, history, blind, think, think_open (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``);
         mean over the batch."""
@@ -812,9 +899,9 @@ class VisionReaderRWKV(nn.Module):
     @torch.no_grad()
     def prefill(self, item, embeds=None, state=None):
         """Stateful prefill of one sample (no right padding). item: {'question', 'has_image', optional 'n_images',
-        'fmt', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer prefix)}.
-        embeds: one image's [K (+K2), C], or a list of them (one per image reading: two per image when fmt is
-        'reread'); state: per state layer one image's vectors, or a list of them per reading.
+        'fmt', 'history', 'blind', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer
+        prefix)}. embeds: one image's [K (+K2), C], or a list of them (one per image reading: two per image when fmt is
+        'reread' or 'followup'); state: per state layer one image's vectors, or a list of them per reading.
         Returns (logits of the last position [V], RWKV state)."""
         several = isinstance(embeds, (list, tuple))
         if several:
@@ -831,7 +918,7 @@ class VisionReaderRWKV(nn.Module):
     def generate(self, batch, max_new=32, use_state=True, think=False, think_new=256):
         """Greedy decoding with an RNN-mode state: one prefill per sample, then one batched step per token
         (the GPT-mode reference re-ran the whole prefix for every token). batch: list of {question, image or
-        images, optional fmt, K}. Returns a list of strings (the answer after </think> when think)."""
+        images, optional fmt, history, blind, K}. Returns a list of strings (the answer after </think> when think)."""
         imgs = [b for b in batch if sample_images(b)]
         embeds, state = [], None
         if imgs:
@@ -849,8 +936,8 @@ class VisionReaderRWKV(nn.Module):
             st = None if (not has or state is None) else \
                 [layer[j] if n == 1 else layer[j:j + n] for layer in state]
             # think: leave the think block open: the frozen RWKV reasons in text first
-            lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'),
-                                  'think': think, 'target': forced}, e, st)
+            lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'), 'history': b.get('history'),
+                                  'blind': b.get('blind'), 'think': think, 'target': forced}, e, st)
             j += n
             logits.append(lg)
             states.append(s)

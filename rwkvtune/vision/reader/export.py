@@ -41,6 +41,8 @@ def reader_config(sd, n_layer, d_rwkv, d_vis):
         cfg['look2_lora_rank'], cfg['ffn_dim'] = int(sd['look2_lora.A_r'].shape[1]), int(sd['look2_lora.A_fv'].shape[2])
     if 'changes.out.weight' in sd:
         cfg['changes'] = True
+    if 'past' in sd:
+        cfg['past'] = True
     return cfg
 
 
@@ -57,6 +59,8 @@ def build_reader(cfg, state_layers):
         reader.enable_look2_lora(cfg['rwkv_layers'], cfg['d_rwkv'], cfg['ffn_dim'], cfg['look2_lora_rank'])
     if cfg.get('changes'):
         reader.enable_changes()
+    if cfg.get('past'):
+        reader.enable_past()
     return reader
 
 
@@ -138,6 +142,9 @@ def load_reader_parts(path, device='cpu'):
     if recipe.image_changes != (reader.changes is not None):
         raise ValueError(f'{path}: the recipe says image_changes={recipe.image_changes}, but the reader weights '
                          f'{"have" if reader.changes is not None else "do not have"} the comparison of images')
+    if bool(recipe.context) != (reader.past is not None):
+        raise ValueError(f'{path}: the recipe says context={recipe.context}, but the reader weights '
+                         f'{"have" if reader.past is not None else "do not have"} the mark of the conversation')
     return (cfg, reader.to(device).eval().requires_grad_(False), recipe,
             resolve(path, cfg['text_model']), resolve(path, cfg['vision_tower']))
 

@@ -120,6 +120,13 @@ pictures are read right and what changed between them is not found: a sequence m
 state. It starts at zero, on resume as well; one image, images of other sizes and unrelated ones are read as without it. The
 checkpoint's recipe says ``image_changes``, and a checkpoint that has it keeps it whether or not the option is given.
 
+Conversations (2026-12-24): --context N gives the reader about N tokens of the conversation before an image's message, not the
+message alone (``model.context_ids``; marked by a learned vector, ``modules.Reader.mark_past``, from zero, on resume as well, an
+optimizer group of its own, --context-lr-mult). "And in 2020?", or an image that comes as the result of a function called for an
+earlier question, says nothing about what to look for: read with that alone, short follow-up questions about a table were 35 %
+right, asked in full 99.6 %. --followup SHARE[:REGEX] and --later SHARE lay samples out as such conversations (``data`` docstring).
+The recipe carries ``context``, rwkvserve follows; a checkpoint that has it keeps it whether or not the option is given.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
@@ -139,7 +146,7 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_among, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
+from .data import (Later, SampleFormat, ShardStream, TowerAhead, expand_mix, parse_among, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
                    with_grids)
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
@@ -351,14 +358,14 @@ def grow_prefix(model, opt, n):
 
 def order_groups(opt, reader):
     """The optimizer's optional groups in their fixed order after the reader's two: LoRA, prefix, image boundary,
-    second-look LoRA, comparison of images.
+    second-look LoRA, comparison of images, mark of the conversation before the message.
     A checkpoint's optimizer state is matched to the groups by position, and a resumed run builds the groups its
     checkpoint has in this order before loading it; so a group that is new on resume, added after the loaded ones,
     moves to its place here (the optimizer's per-parameter state follows the parameters, not the positions)."""
     heads = [None if reader.lora is None else reader.lora.A_r, reader.prefix,
              None if reader.boundary is None else reader.boundary.open,
              None if reader.look2_lora is None else reader.look2_lora.A_r,
-             None if reader.changes is None else reader.changes.inner.weight]
+             None if reader.changes is None else reader.changes.inner.weight, reader.past]
     opt.param_groups[2:] = sorted(opt.param_groups[2:],
                                   key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
@@ -473,6 +480,15 @@ def parse_args(argv=None):
                     help='an image that shows the view of an earlier one of its message is read with what is different from it '
                          '(starts at zero; a checkpoint that has it keeps it)')
     ap.add_argument('--image-changes-lr-mult', type=float, default=1.0)
+    ap.add_argument('--context', type=int, default=0, metavar='TOKENS',
+                    help='the reader is given about this many tokens of the conversation before an image\'s message (0 = off: the '
+                         'message alone; a checkpoint that has it keeps it)')
+    ap.add_argument('--context-lr-mult', type=float, default=1.0)
+    ap.add_argument('--followup', nargs='+', default=[], metavar='SHARE[:REGEX]',
+                    help='this share of the rows with several questions (kinds multi and talk) asks a later one of them, the image '
+                         'read again with it; of the shards whose name REGEX finds, the first one that does counts (default: off)')
+    ap.add_argument('--later', type=float, default=0.0, metavar='SHARE',
+                    help='this share of the samples gets its image a message after its question (default: 0)')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -514,6 +530,14 @@ def parse_args(argv=None):
         parse_multi_single(args.multi_single)
     except (ValueError, re.error) as e:
         ap.error(f'--multi-single: {e}')
+    try:
+        parse_multi_single(args.followup)
+    except (ValueError, re.error) as e:
+        ap.error(f'--followup: {e}')
+    if not 0 <= args.later <= 1:
+        ap.error('--later is a share, between 0 and 1')
+    if args.context < 0 or 0 < args.context < 32:
+        ap.error('--context is a number of tokens, 0 (off) or at least 32')
     if args.size_jitter is not None:
         try:
             args.size_jitter = parse_size_jitter(args.size_jitter)
@@ -550,6 +574,12 @@ def format_note(args):
         note += ' | the reader told which image of several it reads'
     if args.image_changes:
         note += ' | images compared with the earlier ones of the same view'
+    if args.followup:
+        note += ' | rows of several questions asked a later one, the image read again: ' + ', '.join(args.followup)
+    if args.later:
+        note += f' | {args.later:g} of the samples get the image a message after the question'
+    if args.context:
+        note += f' | the reader given {args.context} tokens of the conversation before the message'
     return note
 
 
@@ -626,6 +656,10 @@ def main(argv=None):
         opt.add_param_group({'params': list(a.parameters()), 'weight_decay': 0.0, 'lr_mult': args.image_changes_lr_mult})
         print(f'comparison of images of one view: {sum(p.numel() for p in a.parameters()) / 1e6:.1f}M parameters', flush=True)
 
+    def add_context_group():
+        opt.add_param_group({'params': [model.reader.past], 'weight_decay': 0.0, 'lr_mult': args.context_lr_mult})
+        print(f'the reader is given the conversation before the message: {recipe.context} tokens', flush=True)
+
     step, ck = 0, None
     last = os.path.join(args.out, 'last.pt')
     if args.resume and os.path.exists(last):
@@ -649,6 +683,7 @@ def main(argv=None):
         had_boundary = 'boundary.open' in ck['reader']
         had_look2 = 'look2_lora.A_r' in ck['reader']
         had_changes = 'changes.out.weight' in ck['reader']
+        had_context = 'past' in ck['reader']
         if had_lora:
             add_lora_group()
         if had_prefix:
@@ -659,6 +694,9 @@ def main(argv=None):
             add_look2_group()
         if had_changes:
             add_changes_group()
+        if had_context:
+            recipe.context = args.context or recipe.context
+            add_context_group()
         opt.load_state_dict(ck['opt'])
         if args.prefix and not had_prefix:
             model.enable_prefix(args.prefix)
@@ -679,6 +717,9 @@ def main(argv=None):
         if args.image_changes and not had_changes:   # new on resume: from zero, no output changes at first
             model.enable_changes()
             add_changes_group()
+        if args.context and not had_context:   # new on resume: the mark from zero
+            model.enable_context(args.context)
+            add_context_group()
         order_groups(opt, model.reader)
         step = ck['step']
         print(f'resumed from step {step}', flush=True)
@@ -705,6 +746,11 @@ def main(argv=None):
             model.enable_changes()
         if model.reader.changes is not None:
             add_changes_group()
+        if args.context and model.reader.past is None:
+            model.enable_context(args.context)
+        if model.reader.past is not None:
+            recipe.context = args.context or recipe.context
+            add_context_group()
     if dp is not None:   # every rank starts from rank 0's reader (the same seed already gives the same one)
         dp.broadcast_(model.reader.parameters())
 
@@ -717,10 +763,11 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among, args.among_unnamed))
+                       parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among, args.among_unnamed),
+                       parse_multi_single(args.followup), Later(args.later) if args.later else None)
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     args.image_numbers = int(recipe.image_numbers)
-    args.image_changes = recipe.image_changes
+    args.image_changes, args.context = recipe.image_changes, recipe.context
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '

@@ -188,6 +188,7 @@ class Reader(nn.Module):
         self.prefix = None
         self.boundary = None  # optional learned image boundary vectors (ImageBoundary)
         self.changes = None   # optional comparison with an earlier image (ImageChanges)
+        self.past = None      # optional mark of the question vectors that are the conversation so far (mark_past)
 
     def enable_prefix(self, init):
         self.prefix = nn.Parameter(init.detach().clone().float().to(self.layer_mix.device))
@@ -200,6 +201,10 @@ class Reader(nn.Module):
         self.changes = ImageChanges(self.vis_in[1].in_features).to(self.layer_mix.device)
         return self.changes
 
+    def enable_past(self):
+        self.past = nn.Parameter(torch.zeros(self.d, device=self.layer_mix.device))
+        return self.past
+
     def enable_lora(self, n_layer, n_embd, ffn_dim, rank):
         self.lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
         return self.lora
@@ -208,11 +213,20 @@ class Reader(nn.Module):
         self.look2_lora = ImageLoRA(n_layer, n_embd, ffn_dim, rank).to(self.layer_mix.device)
         return self.look2_lora
 
-    def question(self, hidden, mask):
-        """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]."""
+    def question(self, hidden, mask, past=None):
+        """hidden: list of L tensors [B, Tq, d_rwkv] (RWKV layer outputs); mask [B, Tq]; past: ``mark_past``."""
         w = torch.softmax(self.layer_mix, 0)
         mixed = mix_sum(w, hidden) if any(x.requires_grad for x in hidden) else _MixSum.apply(w, *hidden)
-        return self.q_in(mixed), mask
+        return self.mark_past(self.q_in(mixed), past), mask
+
+    def mark_past(self, q, past):
+        """The question vectors q [B, Tq, d] with ``past`` added to the first past[i] of row i, those of the conversation before
+        the message (None: no row has any). RWKV reads from left to right: when it read an earlier question it did not know
+        that another one follows, so nothing else tells the two apart."""
+        if self.past is None or not past or not any(past):
+            return q
+        at = torch.arange(q.shape[1])[None] < torch.tensor(past)[:, None]
+        return q + upload(at, q.device)[..., None] * self.past.to(q.dtype)
 
     def forward(self, grids, Ks, q, q_mask):
         """grids: list of [h, w, d_vis] tower features (one per sample); Ks: target K per sample;

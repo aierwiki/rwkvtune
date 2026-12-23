@@ -2,9 +2,10 @@
 micro-batches.
 
 Unified sample (parquet columns): image (bytes), question (str), answer (str), source (str),
-kind ('mc' | 'short' | 'long' | 'multi'), optional turns (JSON list of [question, answer] about the same image).
+kind ('mc' | 'short' | 'long' | 'multi' | 'talk'), optional turns (JSON list of [question, answer] about the same image).
 kind 'multi' (2026-12-22): the question and the turns are independent questions about
 the image; every draw asks them in a new random order (so another one is the first, the one the reading is done with).
+kind 'talk' (2026-12-24): a conversation; a later question may lean on what was said before ("And in 2020?").
 Several images in one user message (agent screenshots, say): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
@@ -36,6 +37,13 @@ unrelated pictures and a question about one of them is everyday use, and rows ma
 heart; put together at every draw, no two are alike. People mostly do not say which picture they mean (2026-12-24,
 --among-unnamed SHARE): that share of these samples keeps its question as it is. The more the question says what it is about
 (``tells``), the more often its image is anywhere and has to be found by that; one that says nothing is about the last image.
+Conversations (2026-12-24), as a server lays them out that reads the images again for a later question:
+--followup "SHARE[:REGEX]": a share of the rows with several questions (kinds 'multi' and 'talk') asks a later one of them, the
+image read once more with it (``model.FOLLOWUP``): the images' own message with the first question, its answer, for some
+samples a turn or two as text, then the question. Both answers are trained, so a reading trains as much as in another format.
+--later SHARE: a share of the samples gets the image a message after its question (``Later``), as an agent does that is asked
+something, takes a screenshot and is given it: the message with the image says nothing about what to look for.
+With the recipe's ``context`` the reader is given the conversation before the message in both.
 """
 import collections
 import contextlib
@@ -53,7 +61,7 @@ import torch
 from PIL import Image
 
 from ..processing import rgb_on_ground
-from .model import LARGEST_IMAGE_FEATURES, REREAD, clean_question, multi_k, pick_k, readings
+from .model import FOLLOWUP, LARGEST_IMAGE_FEATURES, REREAD, clean_question, multi_k, pick_k, readings
 
 
 MC_SUFFIX = "\nAnswer with the option's letter from the given choices directly."
@@ -278,6 +286,47 @@ class Among:
             item['turns'] = [(name_image(q, at + 1, n, rng), a) for q, a in item['turns']]
 
 
+def call(name, arguments):
+    """An assistant's call of a function in the RWKV-7 G1 models' format."""
+    return '```json\n' + json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False, separators=(',', ':')) + '\n```'
+
+
+class Later:
+    """--later: the sample's images come a message after its question. What the assistant says to the question and what the user
+    says with the images is one of a few exchanges: asked for in words, or by calling a function whose result they are (half of
+    the samples; now and then after another call)."""
+    ASKED = (('Please send me the image.', ''), ('Sure, please share it.', 'Here it is.'), ('Of course. Could you upload it?', ''),
+             ('I need to see it first.', 'Here you go.'), ('Please attach the image and I will take a look.', 'Attached.'))
+    ASKED_ZH = (('请把图片发给我。', ''), ('好的，请上传图片。', '给你。'), ('我需要先看到图片。', '图在这里。'), ('没问题，请发图。', ''))
+    CALLS = (('screenshot', {}), ('take_screenshot', {}), ('view_image', {'path': 'image.png'}), ('read_file', {'path': 'docs/page_3.png'}),
+             ('open_image', {'file': 'screenshot_2.png'}), ('get_attachment', {'id': 1}), ('capture_window', {'title': 'main'}))
+    BEFORE = ((('list_files', {'path': '.'}), 'image.png\nnotes.txt\nreport.pdf'), (('run', {'command': 'ls'}), 'app.py  image.png  static'),
+              (('open_page', {'url': 'http://localhost:3000'}), '{"status":"ok"}'), (('search', {'query': 'latest file'}), '["image.png"]'))
+    RESULT = 'Function output:'   # what a function returned, in the models' format
+
+    def __init__(self, share):
+        self.share = share
+
+    def __call__(self, item, rng=random):
+        """item: a sample with one question (its last draw), changed in place when the draw falls on it."""
+        if rng.random() >= self.share or item.get('turns') or item.get('history') or item.get('fmt') == REREAD \
+                or not clean_question(item['question']):
+            return
+        q = item['question']
+        if rng.random() < 0.5:
+            says, text = rng.choice(self.ASKED_ZH if CHINESE.search(q) else self.ASKED)
+            item['history'] = [(q, says)]
+        else:
+            text, item['history'] = self.RESULT, [(q, call(*rng.choice(self.CALLS)))]
+            if rng.random() < 0.3:
+                first, result = rng.choice(self.BEFORE)
+                item['history'] = [(q, call(*first)), (f'{self.RESULT}\n{result}', item['history'][0][1])]
+        item['question'] = text
+        item.pop('fmt', None)
+        if not text or text != self.RESULT and rng.random() < 0.5:
+            item['fmt'] = 'image_first'
+
+
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
@@ -290,11 +339,14 @@ class SampleFormat:
     question alone. The image is read for the first question only, so the later ones train something else, a memory of the
     whole image, with most of the row's loss. An image that comes before its questions is asked all of them. One draw more
     for such rows, the last one.
-    among: an ``Among`` (--among), the last thing that happens to a one-image sample; None: no draw is made for it."""
+    among: an ``Among`` (--among), the last thing but one that happens to a one-image sample; None: no draw is made for it.
+    followup: [(share, compiled pattern)] (--followup): of the rows with several questions (kinds 'multi' and 'talk') whose shard
+    name a pattern finds (the first one that does counts), that share asks a later one, the image read again with it
+    (``follow_up``). later: a ``Later`` (--later), the last thing that happens to a sample; None: no draw is made for it."""
 
     def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=(),
-                 among=None):
-        self.among = among
+                 among=None, followup=(), later=None):
+        self.among, self.followup, self.later = among, tuple(followup or ()), later
         self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
@@ -307,6 +359,15 @@ class SampleFormat:
             if pattern.search(name):
                 return rng.random() < share
         return False
+
+    @staticmethod
+    def follow_up(item, talk, rng=random):
+        """A sample with later questions (``turns``) as a follow-up question, in place: a 'talk' row's at any place after its first,
+        with the turns before it; of independent questions the second to fourth."""
+        qas = [(item['question'], item['answer'])] + item.pop('turns')
+        at = rng.randrange(1, len(qas)) if talk else min(len(qas) - 1, rng.choices((1, 2, 3), (6, 3, 1))[0])
+        item.update(question=qas[at][0], answer=qas[at][1], history=qas[:at], blind=item.get('fmt') in ('image_first', REREAD),
+                    fmt=FOLLOWUP)
 
     def __call__(self, r, rng=random):
         """One parquet row -> one training item, or None if an image does not decode. Rows with several images
@@ -345,18 +406,24 @@ class SampleFormat:
             if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
                     and clean_question(q):
                 item['fmt'] = REREAD      # ... and is read again once the question is known
+        if self.followup and item.get('turns') and not think and r.get('kind') in ('multi', 'talk') \
+                and len(ims) <= REREAD_MAX_IMAGES and self.drawn(self.followup, r, rng):
+            self.follow_up(item, r['kind'] == 'talk', rng)
         if self.think_open and not think and not item.get('think_open') and self.drawn(self.think_open, r, rng):
             item['think_open'] = True
         if self.multi_single and r.get('kind') == 'multi' and item.get('turns') and item.get('fmt') != 'image_first' \
                 and self.drawn(self.multi_single, r, rng):
             del item['turns']
-        if self.among and 'image' in item:
+        if self.among and 'image' in item and item.get('fmt') != FOLLOWUP:
             self.among(item, r, rng)
+        if self.later:
+            self.later(item, rng)
         return item
 
 
 def parse_multi_single(specs):
-    """--multi-single's "SHARE:REGEX" texts, or "SHARE" for every shard, as SampleFormat's multi_single. 0 leaves shards out."""
+    """The "SHARE:REGEX" texts, or "SHARE" for every shard, of --multi-single and --followup, as SampleFormat's multi_single and
+    followup. 0 leaves shards out."""
     out = []
     for spec in specs or ():
         share, _, pattern = spec.partition(':')
@@ -499,7 +566,7 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
                      else multi_k(feats, dense=dense, largest=largest,   # cap 0: shared budget
                                   per_image_cap=multi_k_total // len(ims) if multi_k_total else multi_k_cap))
         item['prep'] = prep
-        turns = item.get('turns') or []
+        turns = (item.get('turns') or []) + (item.get('history') or [])
         k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
         item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
                        + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)

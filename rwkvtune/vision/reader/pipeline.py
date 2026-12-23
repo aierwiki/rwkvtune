@@ -106,7 +106,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .data import with_grids
-from .model import answer_loss, placed, sample_images, target_tokens
+from .model import answer_loss, sample_images, target_tokens
 from .modules import ImageLoRA, Reader, mix_grads, mix_sum
 
 # Phases of a micro-batch on stage 0 (task priority: lower first).
@@ -782,17 +782,12 @@ class Pipeline:
             if grids is None:
                 grids = model.tower_grids(batch, prepared)
             questions, Ks, blind, grids = model.read_args(imgs, grids)   # per reading (re-read: two per image)
-            if blind:
-                questions = ['' if b else q for q, b in zip(questions, blind)]
-            places = model.sample_places(imgs)
-            if places:
-                questions = [placed(q, p) for q, p in zip(questions, places)]
-            q_ids = model._question_ids(questions)
+            q_ids, past = model.reading_ids(questions, blind, model.sample_places(imgs), model.sample_contexts(imgs))
             idx, mask = model.question_batch(q_ids)
             with torch.no_grad():
                 x = model.embed(idx)
             h = yield from self._mix_pass(m, 'q', model, x, None, rec)
-            q = reader.q_in(h)
+            q = reader.mark_past(reader.q_in(h), past)
             embeds, state = reader(grids, Ks, q, mask)
             if model.two_look_k and not model.recipe.look2_pass:
                 embeds, state = model.join_looks(embeds, state, *reader(grids, model.second_look_ks(grids), q, mask))
@@ -800,7 +795,7 @@ class Pipeline:
                 x, img, mask = model.second_look_inputs(q_ids, embeds)
                 img = img.to(x.device)
                 h = yield from self._mix_pass(m, 's', model, x, img, rec)
-                e2, s2 = reader(grids, model.second_look_ks(grids), reader.q_in(h), mask)
+                e2, s2 = reader(grids, model.second_look_ks(grids), reader.mark_past(reader.q_in(h), past), mask)
                 embeds, state = model.join_looks(embeds, state, e2, s2)
             strips = model.sample_strips(imgs)
             if strips:
