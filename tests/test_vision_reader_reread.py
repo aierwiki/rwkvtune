@@ -514,7 +514,7 @@ def test_sample_format_reread_share_and_rows():
         b = first(r, random.Random(i))
         assert a['fmt'] == 'reread' and b['fmt'] == 'image_first'
         assert comparable(dict(a, fmt=None)) == comparable(dict(b, fmt=None))
-    # at most REREAD_MAX_IMAGES images (rwkvserve serves 16 segments: 8 images read twice); a question to read with
+    # at most REREAD_MAX_IMAGES images (each read twice); a question to read with
     many = lambda k: {'image': None, 'images': [png(32, 32, 40 + i) for i in range(k)], 'question': 'Which?',   # noqa
                       'answer': '1', 'kind': 'short'}
     assert REREAD_MAX_IMAGES == 8

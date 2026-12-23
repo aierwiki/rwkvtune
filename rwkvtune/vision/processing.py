@@ -31,6 +31,26 @@ def short_answer_prefix(prefix):
     return prefix if prefix.startswith(OFFICIAL_SHORT_ANSWER_PREFIX) else OFFICIAL_SHORT_ANSWER_PREFIX + prefix
 
 
+def rgb_on_ground(image):
+    """The picture in RGB, its clear parts on a ground.
+
+    Dropping the alpha channel leaves whatever colour is stored under the clear parts, mostly black: the black writing of
+    a diagram saved without a background is gone. White is the ground, or black when little is drawn and what is drawn
+    is so light that it would be gone on white (a white logo). Pictures without clear parts are converted as ever."""
+    from PIL import Image, ImageStat
+
+    if image.mode not in ("RGBA", "LA", "PA", "RGBa", "La") and "transparency" not in image.info:
+        return image.convert("RGB")
+    image = image.convert("RGBA")
+    alpha = image.getchannel("A")
+    if alpha.getextrema()[0] == 255:
+        return image.convert("RGB")
+    drawn = alpha.point(lambda a: 255 if a >= 128 else 0)
+    cover = ImageStat.Stat(drawn).mean[0] / 255
+    light = 0 < cover < 0.5 and ImageStat.Stat(image.convert("L"), drawn).mean[0] > 200
+    return Image.alpha_composite(Image.new("RGBA", image.size, "black" if light else "white"), image).convert("RGB")
+
+
 @torch.no_grad()
 def encode_image_grids(encoder, processor, device, images, merge):
     """Encode a list of RGB images, retaining each merged spatial grid."""
@@ -147,7 +167,7 @@ class VisionProcessor:
 
         if isinstance(image, Image.Image):
             buffer = io.BytesIO()
-            image.convert("RGB").save(buffer, format="PNG")
+            rgb_on_ground(image).save(buffer, format="PNG")
             return buffer.getvalue()
         if isinstance(image, dict):
             image = image.get("bytes") or image.get("path")
@@ -183,7 +203,7 @@ class VisionProcessor:
             needs_grid = not cached and key not in self.region_cache
             if needs_grid and key not in missing:
                 with Image.open(io.BytesIO(payload)) as opened:
-                    missing[key] = opened.convert("RGB")
+                    missing[key] = rgb_on_ground(opened)
         if missing:
             grids = encode_image_grids(self.encoder, self.processor, next(self.encoder.parameters()).device,
                                        list(missing.values()), self.encoder.spatial_merge_size)

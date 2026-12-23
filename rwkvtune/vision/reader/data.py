@@ -23,7 +23,7 @@ right; the answer itself was there in 73%).
 Re-read (2026-12-21, the trainer's --reread-frac): a share of the image-first samples (--blind-frac) is laid out in the
 re-read format instead (``model`` docstring; rwkvserve's ``ReaderRunner.render(reread=True)``): the images read blind,
 the question, the same images read again with the question, the question again. Any image-first sample can be: one
-image or several (at most REREAD_MAX_IMAGES: rwkvserve serves 16 image segments a conversation), with turns or
+image or several (at most REREAD_MAX_IMAGES: more, each read twice, would be too long a sample), with turns or
 thinking; not one whose question is empty (rwkvserve re-reads only a message with text). Its K per image is the one the
 sample has without the option (``pick_k``; ``multi_k`` over its images when it has several), the same for both
 readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
@@ -44,6 +44,7 @@ import time
 import torch
 from PIL import Image
 
+from ..processing import rgb_on_ground
 from .model import LARGEST_IMAGE_FEATURES, REREAD, clean_question, multi_k, pick_k, readings
 
 
@@ -210,7 +211,7 @@ class SampleFormat:
         (column images) give items with 'images' (list of PIL), the others items with 'image'."""
         try:
             blobs = r.get('images')
-            ims = [Image.open(io.BytesIO(b)).convert('RGB') for b in (blobs if blobs else [r['image']])]
+            ims = [rgb_on_ground(Image.open(io.BytesIO(b))) for b in (blobs if blobs else [r['image']])]
         except Exception:
             return None
         im = ims[0]
