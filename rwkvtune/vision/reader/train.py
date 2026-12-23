@@ -106,10 +106,12 @@ pictures at sides up to AMOUNT longer or shorter, inside the pixel budget (``dat
 
 Several unrelated images: --among SHARE:MOST[:REGEX] asks a share of the one-image rows with their image among up to MOST - 1
 images of other rows, the question naming its place (``data.Among``). A reader trained on one image a question answers about
-the last one it is given (65 % right alone, 41 % as one of three or four). --image-numbers 1 also tells the reader which image
-of the message it reads (``model.image_places``); without it the readings of a message differ in nothing but the pixels. The
-recipe carries it (``image_numbers``), rwkvserve follows; --resume without the option keeps the checkpoint's. The K of each
-image is --multi-k-total's (or --multi-k-cap's): by default they share one image's, so a page among others is read coarsely.
+the last one it is given (65 % right alone, 41 % as one of three or four). --among-unnamed SHARE of them keep their question,
+as people mostly do not say which picture they mean (after training on named ones only, unnamed ones: 66 % right alone, 37 % as
+one of three that is not the last). --image-numbers 1 also tells the reader which image of the message it reads
+(``model.image_places``); without it the readings of a message differ in nothing but the pixels. The recipe carries it
+(``image_numbers``), rwkvserve follows; --resume without the option keeps the checkpoint's. The K of each image is
+--multi-k-total's (or --multi-k-cap's): by default they share one image's, so a page among others is read coarsely.
 
 Images of one view (2026-12-24): --image-changes compares an image with the earlier ones of its message that show the same view
 (two screenshots around an action, two versions of a page or a sheet) and marks in its features what is different
@@ -460,6 +462,10 @@ def parse_args(argv=None):
                     help='this share of the one-image rows is asked with its image among images of other rows, 2 to MOST in '
                          'all, the question naming its place; of the shards whose name REGEX finds (the first one that does '
                          'counts; without it all of them). 0.05:4 = one row in twenty (default: off)')
+    ap.add_argument('--among-unnamed', type=float, default=0.0, metavar='SHARE',
+                    help='this share of the --among rows keeps its question as it is instead of naming the image, among images of '
+                         'other sources: the less the question says what it is about, the more often the image is the last '
+                         'one (default: 0)')
     ap.add_argument('--image-numbers', type=int, choices=(0, 1), default=None,
                     help='1: the reader is told which image of a message with several it reads ("[Image 2 of 3]" before the '
                          'question). Default: 0, or with --resume the checkpoint\'s')
@@ -516,7 +522,7 @@ def parse_args(argv=None):
     if args.multi_k_total < 0 or args.multi_k_total and args.multi_k_cap:
         ap.error('--multi-k-total is a number of tokens shared evenly, instead of --multi-k-cap for each image')
     try:
-        parse_among(args.among)
+        parse_among(args.among, args.among_unnamed)
     except (ValueError, re.error) as e:
         ap.error(f'--among: {e}')
     return args
@@ -538,6 +544,8 @@ def format_note(args):
         note += f' | {args.size_jitter[0]:g} of the images up to {args.size_jitter[1]:.0%} larger or smaller a side'
     if args.among:
         note += ' | one image asked about among images of other rows: ' + ', '.join(args.among)
+        if args.among_unnamed:
+            note += f', {args.among_unnamed:g} of them without saying which'
     if args.image_numbers:
         note += ' | the reader told which image of several it reads'
     if args.image_changes:
@@ -709,7 +717,7 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among))
+                       parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among, args.among_unnamed))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     args.image_numbers = int(recipe.image_numbers)
     args.image_changes = recipe.image_changes

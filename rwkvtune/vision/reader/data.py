@@ -33,7 +33,9 @@ Pictures of one size in one message stay pictures of one size (``other_sizes``):
 Among other images (2026-12-23, the trainer's --among "SHARE:MOST[:REGEX]"): a share of the one-image rows is asked with its
 image somewhere among images of other rows, the question saying which one it is about (``Among``). A message with several
 unrelated pictures and a question about one of them is everyday use, and rows made for it beforehand are few and learned by
-heart; put together at every draw, no two are alike.
+heart; put together at every draw, no two are alike. People mostly do not say which picture they mean (2026-12-24,
+--among-unnamed SHARE): that share of these samples keeps its question as it is. The more the question says what it is about
+(``tells``), the more often its image is anywhere and has to be found by that; one that says nothing is about the last image.
 """
 import collections
 import contextlib
@@ -194,6 +196,32 @@ NAMED_ZH_LAST = NAMED_ZH + ('最后一张图：{q}', '看最后一张图。{q}')
 CHINESE = re.compile('[\u3400-\u9fff]')
 
 
+VAGUE = frozenset(
+    'a an the of in on at to for from by with and or is are was were be do does did has have can there it its this that these those '
+    'what which who whom whose where when why how many much number count color colour name title text word words written shown show '
+    'shows see seen visible given above below left right top bottom image images picture photo photograph figure screenshot page '
+    'document chart graph table diagram main thing things object objects item items type kind value people person man woman say says '
+    'option options answer correct following statement true false yes no not than all read transcribe describe list tell caption line lines '
+    'please note question respond'.split())
+VAGUE_ZH = re.compile('请|读出|识别|转写|描述|列出|所有|全部|这张|这个|图片|图中|图上|图里|照片|截图|画面|页面|文档|图表|表格|内容|标题|名称|名字|文字|颜色|数量|什么|多少|哪[个些张里]?|几[个张]?|'
+                      '怎么|如何|为什么|是否|请问|根据|[的是了吗呢啊在有和与或上中里下这那图表页人写叫个张它]')
+
+
+SEVERAL = re.compile(r'\b(images|pictures|photos|photographs|screenshots|(first|second|third|fourth|last|left|right|other|previous|next) '
+                     r'(image|picture|photo|photograph|screenshot))\b|张图|[两几哪]张', re.I)
+
+
+def tells(q):
+    """How much a question says about the image it belongs to, for telling that image from images of other kinds: the number of its
+    words that would not fit any picture, 2 for more of them (two Chinese characters are a word). 0: "What is it?", 1: "What colour
+    is the car?", 2: "What was the total revenue in 2019?". Read is its first line with a question mark, else its first: the other
+    lines say how to answer."""
+    lines = q.strip().split('\n')
+    q = next((x for x in lines if '?' in x or '？' in x), lines[0]).lower()
+    words = [w for w in re.findall(r'[^\W_]+', CHINESE.sub(' ', q)) if w not in VAGUE]
+    return min(2, len(words) + len(CHINESE.findall(VAGUE_ZH.sub(' ', q))) // 2)
+
+
 def name_image(q, i, n, rng=random):
     """The question with the image it is about named by its place, number i (from 1) of the n images of its message, in one of
     several wordings: Chinese ones for a question in Chinese."""
@@ -206,10 +234,14 @@ class Among:
     """--among: puts the image of a sample at a random place among 1 to most - 1 images of other rows; every question of the
     sample then names it (``name_image``). shares: [(share, compiled pattern)], as SampleFormat's multi_single.
     The others come from the latest `keep` one-image rows (the stream is shuffled, so they are a sample of the mix); in `alike`
-    of the cases, where there are enough of them, only from rows of the same source, which nothing but the place tells apart."""
+    of the cases, where there are enough of them, only from rows of the same source, which nothing but the place tells apart.
+    unnamed (--among-unnamed): this share of the samples keeps its questions as they are, among images of other sources only. Its
+    image is the last one in `last` of the cases, by how much the question ``tells`` (nothing, a word, more), else at any place:
+    what a question does not say it is taken to mean the latest picture by. A question that speaks of several images itself
+    (``SEVERAL``) is named all the same. 0: no draw is made for it."""
 
-    def __init__(self, shares, most, keep=256, alike=0.3):
-        self.shares, self.most, self.alike = tuple(shares), most, alike
+    def __init__(self, shares, most, keep=256, alike=0.3, unnamed=0.0, last=(1.0, 0.6, 0.25)):
+        self.shares, self.most, self.alike, self.unnamed, self.last = tuple(shares), most, alike, unnamed, last
         self.latest, self.lock = collections.deque(maxlen=keep), threading.Lock()   # (source, image as stored)
 
     def __call__(self, item, r, rng=random):
@@ -222,8 +254,11 @@ class Among:
         if not SampleFormat.drawn(self.shares, r, rng) or not clean_question(item['question']):
             return
         n = rng.randint(2, self.most)
+        unnamed = self.unnamed > 0 and rng.random() < self.unnamed and not SEVERAL.search(item['question'])
         same = [x for x in others if x[0] == source]
-        if len(same) >= n - 1 and rng.random() < self.alike:
+        if unnamed:
+            others = [x for x in others if x[0] != source]
+        elif len(same) >= n - 1 and rng.random() < self.alike:
             others = same
         if len(others) < n - 1:
             return
@@ -232,8 +267,12 @@ class Among:
         except Exception:   # an image that does not decode: its own row is left out too
             return
         at = rng.randrange(n)
+        if unnamed and rng.random() < self.last[tells(item['question'])]:
+            at = n - 1
         ims.insert(at, item.pop('image'))
         item['images'] = ims
+        if unnamed:
+            return
         item['question'] = name_image(item['question'], at + 1, n, rng)
         if item.get('turns'):
             item['turns'] = [(name_image(q, at + 1, n, rng), a) for q, a in item['turns']]
@@ -331,9 +370,13 @@ def parse_multi_single(specs):
     return out
 
 
-def parse_among(specs):
+def parse_among(specs, unnamed=0.0):
     """--among's "SHARE:MOST" or "SHARE:MOST:REGEX" texts as an ``Among`` (None for none of them). The most images a sample
-    gets is one number for all shards."""
+    gets is one number for all shards. unnamed: --among-unnamed, the share of these samples whose question does not say which."""
+    if not 0 <= unnamed <= 1:
+        raise ValueError(f'the unnamed share {unnamed:g} is not between 0 and 1')
+    if unnamed and not specs:
+        raise ValueError('an unnamed share needs --among')
     shares, most = [], set()
     for spec in specs or ():
         share, _, rest = spec.partition(':')
@@ -349,7 +392,7 @@ def parse_among(specs):
         most.add(n)
     if len(most) > 1:
         raise ValueError(f'one number of images for all shards, not {sorted(most)}')
-    return Among(shares, *most) if shares else None
+    return Among(shares, *most, unnamed=unnamed) if shares else None
 
 
 def parse_think_open(specs):

@@ -3,6 +3,8 @@
 - --among: a share of the one-image rows comes among images of other rows; the image at the place the question names is the
   row's own, in every wording, English and Chinese, for later questions too; numbers and places of images are drawn evenly;
   rows of several images and other shards are left alone; without the option nothing is drawn.
+- --among-unnamed: that share keeps its question and has images of other sources only around its own, which is the last one the
+  more often the less the question says what it is about (``tells``); the other samples are those of --among alone.
 - --image-numbers (recipe ``image_numbers``): the reader's question of every reading of a message with several images starts
   with the image's place, a blind reading's is that alone; one image and RWKV's own sequence are as without it; the recipe
   names it only when it is on, training resumes with it, pipeline parallel gives the same losses (test_vision_reader_pp).
@@ -20,7 +22,7 @@ import torch
 from PIL import Image
 
 from rwkvtune.vision.reader import ReaderRecipe, train
-from rwkvtune.vision.reader.data import ORDINALS, Among, SampleFormat, name_image, parse_among, prefetcher
+from rwkvtune.vision.reader.data import ORDINALS, Among, SampleFormat, name_image, parse_among, prefetcher, tells
 from rwkvtune.vision.reader.model import image_places
 
 from test_vision_reader import tiny_rwkv
@@ -138,6 +140,63 @@ def test_which_rows():
     assert 'image' in broken(row(5), rng) and broken(dict(row(5), image=b'none either'), rng) is None
 
 
+@pytest.mark.parametrize('q, n', [
+    ('What is it?', 0), ('How many people are in the image?', 0), ('Which option is correct?', 0), ('图中有几个人？', 0), ('这是什么？', 0), ('', 0),
+    ('What color is the car?', 1), ('What is the invoice number?\nAnswer the question with a single word.', 1), ('这张表的合计是多少？', 1),
+    ('What was the total revenue in 2019?', 2), ('What is the man holding in his left hand?', 2), ('第三季度营业收入是多少？', 2), ('发票号码是多少？', 2),
+    ('What is the title of the image?\nThe quarterly revenue report', 0),
+    ('Note: You only need to respond with A, B, C.\nHow many cars are there?\n(A) 1\n(B) 2', 1), ('Read all the text in the image, line by line.', 0),
+    ('读出图中的文字。', 0), ('Transcribe the text.', 0), ('Wie hoch war der Umsatz im Jahr?', 2)])
+def test_how_much_a_question_says(q, n):
+    assert tells(q) == n
+
+
+def test_unnamed_ones():
+    """Questions of three kinds among images of other sources: as they are, their image last the more often the less they say."""
+    ask = ['What is it?', 'What colour is the car?', 'What was the total revenue in 2019?']
+    fmt, rng = SampleFormat(among=parse_among(['0.5:4'], 0.6)), random.Random(9)
+    last, seen, named = collections.defaultdict(list), collections.Counter(), 0
+    for k in range(12000):
+        q = ask[k % 3]
+        item = fmt(row(k, 'abcdefghij'[k // 3 % 10], question=q, kind='multi', turns=json.dumps([['And that?', str(k)]])), rng)
+        if 'images' not in item:
+            assert item['question'] in (q, 'And that?')
+            continue
+        asked = [item['question']] + [t for t, _ in item['turns']]
+        where = [colour(im) for im in item['images']].index(k)
+        if set(asked) != {q, 'And that?'}:
+            named += 1
+            assert all(place_of(t.replace('car', ''), len(item['images'])) == where + 1 for t in asked)
+            continue
+        assert all(colour(im) // 3 % 10 != k // 3 % 10 for i, im in enumerate(item['images']) if i != where)
+        n = len(item['images'])
+        last[tells(item['question'])].append(where == n - 1)
+        seen[n] += 1
+        if tells(item['question']) == 2 and where < n - 1:
+            seen['before', where, n] += 1
+    total = sum(map(len, last.values()))
+    assert abs(total / (total + named) - 0.6) < 0.03 and min(seen[n] for n in (2, 3, 4)) > 0.28 * total
+    share = {k: sum(v) / len(v) for k, v in last.items()}
+    third = (1 / 2 + 1 / 3 + 1 / 4) / 3                      # the last place by chance, over 2 to 4 images
+    assert share[0] == 1 and abs(share[1] - (0.6 + 0.4 * third)) < 0.05 and abs(share[2] - (0.25 + 0.75 * third)) < 0.06
+    assert all(seen['before', w, n] > 0 for n in (2, 3, 4) for w in range(n - 1))
+
+
+def test_unnamed_ones_off():
+    """A share of 0 draws nothing: the samples of --among as they were."""
+    a, b = random.Random(7), random.Random(7)
+    x, y = SampleFormat(among=parse_among(['0.5:4'])), SampleFormat(among=parse_among(['0.5:4'], 0.0))
+    for k in range(300):
+        p, q = x(row(k, 'ab'[k % 2]), a), y(row(k, 'ab'[k % 2]), b)
+        assert p['question'] == q['question'] and len(p.get('images', [1])) == len(q.get('images', [1]))
+    assert a.getstate() == b.getstate()
+    only = SampleFormat(among=parse_among(['1:3'], 1.0))      # images of its own source are no company for an unnamed one
+    assert all('image' in only(row(k, 'a'), b) for k in range(20))
+    for k, q in enumerate(['Which of the images is the sharpest?', 'Is the left image brighter?', '哪张图最清楚？', '两张有什么不同？'] * 5):
+        item = only(row(20 + k, 'b', question=q), b)           # a question about several images itself: named
+        assert item['question'] != q and q in item['question'] and colour(item['images'][place_of(item['question'].replace(q, ''), len(item['images'])) - 1]) == 20 + k
+
+
 def test_off_draws_nothing():
     a, b = random.Random(7), random.Random(7)
     plain, none = SampleFormat(0.5, 0.4, 2000, 0.5), SampleFormat(0.5, 0.4, 2000, 0.5, among=parse_among([]))
@@ -217,6 +276,13 @@ def test_options():
     got = parse_among(args.among)
     assert got.most == 3 and [(s, p.pattern) for s, p in got.shares] == [(0.1, '^doc'), (0.05, '')]
     assert train.format_note(args).endswith('one image asked about among images of other rows: 0.1:3:^doc, 0.05:3 | the reader told which image of several it reads')
+    assert args.among_unnamed == got.unnamed == 0
+    args = train.parse_args(BASE + ['--among', '0.1:3', '--among-unnamed', '0.5'])
+    assert parse_among(args.among, args.among_unnamed).unnamed == 0.5
+    assert train.format_note(args).endswith('one image asked about among images of other rows: 0.1:3, 0.5 of them without saying which')
+    for bad in (['--among', '0.1:3', '--among-unnamed', '1.5'], ['--among', '0.1:3', '--among-unnamed', '-1'], ['--among-unnamed', '0.5']):
+        with pytest.raises(SystemExit):
+            train.parse_args(BASE + bad)
     for bad in (['0.1'], ['0.1:1'], ['0.1:9'], ['2:3'], ['x:3'], ['0.1:3:('], ['0.1:3', '0.1:4'], ['']):
         with pytest.raises(SystemExit):
             train.parse_args(BASE + ['--among', *bad])
