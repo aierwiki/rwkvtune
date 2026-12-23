@@ -17,7 +17,7 @@ import torch
 from PIL import Image, ImageDraw
 
 from rwkvtune.vision.reader import train
-from rwkvtune.vision.reader.data import SampleFormat, other_size, parse_size_jitter, prefetcher
+from rwkvtune.vision.reader.data import SampleFormat, other_size, other_sizes, parse_size_jitter, prefetcher
 
 from test_vision_reader_max_pixels import BASE, GridOnly, load, png, qwen_tower, take, tiny_trainer   # noqa: F401
 
@@ -96,6 +96,32 @@ def test_share_of_the_pictures():
         n = sum(h * w // 4 for _, h, w in x['prep']['image_grid_thw'].tolist())
         k = x['K'] if isinstance(x['K'], int) else sum(x['K'])
         assert k <= n and x['est'] >= k
+
+
+def test_pictures_of_one_size_stay_so():
+    """Screenshots before and after an action, with an unrelated picture between them."""
+    tower, rng = qwen_tower(HI, LO), random.Random(3)
+    a = Image.new('RGB', (640, 480), 'white')
+    ImageDraw.Draw(a).rectangle((100, 100, 300, 200), fill='red')
+    b, c = a.copy(), Image.new('RGB', (900, 700))
+    ImageDraw.Draw(b).rectangle((500, 400, 600, 440), fill='blue')
+    moved, apart = 0, 0
+    for _ in range(300):
+        x, y, z = other_sizes([a, c, b], tower, 0.5, 0.25, rng)
+        assert x.size == z.size
+        moved += x is not a
+        apart += (x is a) != (y is c)
+        assert x.crop((0, 0, x.width // 2, x.height // 2)).tobytes() == z.crop((0, 0, x.width // 2, x.height // 2)).tobytes()
+        assert x.tobytes() != z.tobytes()
+    assert 100 < moved < 170 and 100 < apart < 200          # half of them another size, pictures of other sizes on their own
+
+
+def test_one_picture_draws_as_before():
+    tower, im = qwen_tower(HI, LO), Image.new('RGB', (640, 480))
+    r, s = random.Random(5), random.Random(5)
+    for _ in range(50):
+        old = other_size(im, tower, 0.25, r) if r.random() < 0.5 else im
+        assert other_sizes([im], tower, 0.5, 0.25, s)[0].size == old.size and r.getstate() == s.getstate()
 
 
 def test_off(monkeypatch):

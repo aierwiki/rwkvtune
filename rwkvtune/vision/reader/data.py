@@ -29,6 +29,7 @@ sample has without the option (``pick_k``; ``multi_k`` over its images when it h
 readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
 Size jitter (2026-12-23, the trainer's --size-jitter "SHARE:AMOUNT"): a share of the pictures comes a little larger or
 smaller than the tower would take them (``other_size``), so that a row drawn again meets the tower's patches elsewhere.
+Pictures of one size in one message stay pictures of one size (``other_sizes``): two screenshots around an action.
 Among other images (2026-12-23, the trainer's --among "SHARE:MOST[:REGEX]"): a share of the one-image rows is asked with its
 image somewhere among images of other rows, the question saying which one it is about (``Among``). A message with several
 unrelated pictures and a question about one of them is everyday use, and rows made for it beforehand are few and learned by
@@ -391,6 +392,20 @@ def other_size(im, tower, amount, rng=random):
     return im if (a, b) == (h, w) else im.resize((b * cell, a * cell), Image.BICUBIC)
 
 
+def other_sizes(ims, tower, share, amount, rng=random):
+    """The pictures of one message, each with probability `share` at ``other_size``. Pictures of one size come at one size
+    again, whatever is drawn: what differs between them is found cell by cell (--image-changes)."""
+    out, drawn = [], {}
+    for im in ims:
+        if im.size not in drawn:
+            new = other_size(im, tower, amount, rng) if rng.random() < share else im
+            drawn[im.size] = new.size
+        else:
+            new = im if drawn[im.size] == im.size else im.resize(drawn[im.size], Image.BICUBIC)
+        out.append(new)
+    return out
+
+
 def pool_order(item):
     """Sorts a pool for its micro-batches: by estimated tokens among samples whose images are of like sizes too. The
     images of a micro-batch are padded to its longest, in the reader and in the second look's pass; one large image and
@@ -417,7 +432,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
     image's own grid as the tower prepared it, so they follow the budget by themselves.
     multi_k_cap, multi_k_total: ``multi_k``'s per_image_cap for samples of several images, the same for all of them, or an
     even share of a total (0, 0: one image's budget shared).
-    size_jitter: (share, amount), that share of the images at ``other_size``. None: no draw is made for it.
+    size_jitter: (share, amount), that share of the images at ``other_size``, the same one for the images of a message that
+    have one size (``other_sizes``). None: no draw is made for it.
     A row that cannot be prepared is left out with a line in the log; ROW_FAILURES of them in a row, or an error of the
     stream, end the training with that error.
     Yields (items, batch, prepared)."""
@@ -433,7 +449,7 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
             return None
         ims = item.get('images') or [item['image']]
         if size_jitter:
-            ims = [other_size(im, tower, size_jitter[1]) if random.random() < size_jitter[0] else im for im in ims]
+            ims = other_sizes(ims, tower, *size_jitter)
         prep = tower.prepare(ims)
         feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
         item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
