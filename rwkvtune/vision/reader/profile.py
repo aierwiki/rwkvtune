@@ -569,7 +569,7 @@ def main(argv=None):
     if not files:
         sys.exit(f'profile: no parquet files match {args.data!r}')
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open))
+                       parse_think_open(args.think_open), args.multi_single)
     raw = prefetcher(iter(ShardStream(files, seed=args.seed)), model.tower, fmt, args.token_budget,
                      workers=args.workers, extra_k=args.two_look,
                      dense_re=re.compile(args.dense_k) if args.dense_k else None,

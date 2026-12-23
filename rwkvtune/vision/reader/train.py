@@ -92,6 +92,8 @@ Several questions per image (2026-12-22): a row of kind 'multi' (``turns`` = mor
 image) is asked in a new random order at every draw (``data.SampleFormat``). Reading an image costs a thousand
 tokens and a short answer trains a few, so such rows train several answers per reading. --turn-power Q weighs the
 answers of every multi-turn row one by one (``model.answer_loss``); without it they share one answer's weight.
+The image is read with the first question in mind, so the later ones rather train a memory of the whole image.
+--multi-single P asks a share P of these rows only the first one, except where the image comes before its questions.
 
 Loss: --robust-loss huber:K or gce:Q bounds the loss of the tokens the model finds nearly impossible, for the late part of
 a training on data with noisy labels (``utils/robust_loss.py``). The logged loss is then this one, not cross-entropy.
@@ -391,6 +393,8 @@ def parse_args(argv=None):
                     'over question + first look (1, the default of a new run) or on the question pass (0)')
     ap.add_argument('--turn-power', type=float, default=None, metavar='Q', help='weigh the T answers of a multi-turn row '
                     'one by one: their sum / T ** Q (default: all their tokens as one answer)')
+    ap.add_argument('--multi-single', type=float, default=0.0, metavar='P', help='rows of independent questions (kind multi) whose '
+                    'image is read with a question: this share asks that question alone (default 0: all of them, in turn)')
     ap.add_argument('--robust-loss', default=None, metavar='huber:K|gce:Q', help='bound the loss of target tokens the model '
                     'finds nearly impossible (wrong labels, questions out of reach): huber:0.05 is linear below a probability '
                     'of 0.05 (default: cross-entropy; rwkvtune.utils.robust_loss)')
@@ -486,6 +490,8 @@ def format_note(args):
             note += f' | second reading in strips of {args.reread_strip} columns'
     if args.think_open:
         note += ' | asked with thinking on, nothing to think: ' + ', '.join(args.think_open)
+    if args.multi_single:
+        note += f' | {args.multi_single:g} of the rows of independent questions with one question alone, unless the image comes first'
     if args.size_jitter:
         note += f' | {args.size_jitter[0]:g} of the images up to {args.size_jitter[1]:.0%} larger or smaller a side'
     return note
@@ -637,7 +643,7 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open))
+                       parse_think_open(args.think_open), args.multi_single)
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:

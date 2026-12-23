@@ -184,9 +184,14 @@ class SampleFormat:
     image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it).
     think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
     first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
-    a row with the think_open column. The draw is the row's last one and only made for such rows."""
+    a row with the think_open column. The draw is the row's last one and only made for such rows.
+    multi_single: of the rows of independent questions (kind 'multi') whose image is read with a question, that share asks
+    this question alone. The image is read for the first question only, so the later ones train something else, a memory
+    of the whole image, with most of the row's loss. An image that comes before its questions is asked all of them. One draw
+    more for such rows, the last one, only when it is nonzero."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=()):
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=0.0):
+        self.multi_single = multi_single
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
 
@@ -236,6 +241,9 @@ class SampleFormat:
                 item['fmt'] = REREAD      # ... and is read again once the question is known
         if self.think_open and not think and not item.get('think_open') and self.asked_to_think(r, rng):
             item['think_open'] = True
+        if self.multi_single and r.get('kind') == 'multi' and item.get('turns') and item.get('fmt') != 'image_first' \
+                and rng.random() < self.multi_single:
+            del item['turns']
         return item
 
 

@@ -6,6 +6,8 @@
   pipeline parallel carry it.
 - rows of kind 'multi': every draw asks the row's questions in a new order, none lost, options shuffled with their
   letters; other rows draw exactly what they drew before.
+- --multi-single: a share of these rows asks one of its questions alone, every one as often, unless the image comes first;
+  with 0 nothing is drawn; other rows are untouched.
 - --turn-power: every answer of a multi-turn sample is weighed on its own; the default is the old loss.
 
 Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_multi_question.py
@@ -116,6 +118,39 @@ def test_multi_rows_are_asked_in_a_new_order_every_time():
     assert r['question'] == 'Q0?'   # the row itself is untouched
     it = fmt(row(3, kind='short'), rng)   # a conversation keeps its order
     assert it['question'] == 'Q0?' and it['turns'] == [('Q1?', 'a1'), ('Q2?', 'a2')]
+
+
+def test_a_share_of_the_multi_rows_asks_one_question_alone():
+    fmt, rng = SampleFormat(0.0, blind_frac=0.5, reread_frac=0.5, multi_single=0.7), random.Random(4)
+    alone, asked, r = collections.Counter(), collections.Counter(), row(5)
+    for _ in range(2000):
+        it = fmt(r, rng)
+        f = it.get('fmt') or 'question_first'
+        asked[f] += 1
+        if 'turns' not in it:
+            alone[f, it['question']] += 1
+        else:
+            assert len(it['turns']) == 4
+    n = {f: sum(v for (g, _), v in alone.items() if g == f) / asked[f] for f in asked}
+    assert set(n) == {'question_first', 'image_first', 'reread'} and n['image_first'] == 0
+    assert abs(n['question_first'] - 0.7) < 0.05 and abs(n['reread'] - 0.7) < 0.08
+    each = [sum(v for (_, q), v in alone.items() if q == f'Q{i}?') for i in range(5)]
+    assert max(each) < 1.4 * min(each)
+    it = SampleFormat(0.0, multi_single=1.0)(row(3, kind='short'), rng)      # a conversation stays whole
+    assert len(it['turns']) == 2
+    for r, more in ((row(4), 1), (row(4, kind='short'), 0), (dict(row(1), turns=''), 0)):      # one draw more, for such rows only
+        a, b = random.Random(5), random.Random(5)
+        SampleFormat(1.0, multi_single=0.5)(r, a)
+        SampleFormat(1.0)(r, b)
+        [b.random() for _ in range(more)]
+        assert a.getstate() == b.getstate()
+
+
+def test_the_log_says_so():
+    args = train.parse_args(['--data', 'd', '--rwkv', 'r', '--qwen', 'q', '--out', 'o', '--multi-single', '0.7'])
+    assert '0.7 of the rows of independent questions with one question alone' in train.format_note(args)
+    args.multi_single = 0.0
+    assert 'alone' not in train.format_note(args)
 
 
 def test_other_rows_draw_what_they_drew():
