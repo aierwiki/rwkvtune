@@ -104,6 +104,13 @@ Picture size: the tower sees a picture at one size only, decided by its pixels, 
 features again, and print always meets the patches at the same places. --size-jitter SHARE:AMOUNT gives a share of the
 pictures at sides up to AMOUNT longer or shorter, inside the pixel budget (``data.other_size``). Inference is unchanged.
 
+Several unrelated images: --among SHARE:MOST[:REGEX] asks a share of the one-image rows with their image among up to MOST - 1
+images of other rows, the question naming its place (``data.Among``). A reader trained on one image a question answers about
+the last one it is given (65 % right alone, 41 % as one of three or four). --image-numbers 1 also tells the reader which image
+of the message it reads (``model.image_places``); without it the readings of a message differ in nothing but the pixels. The
+recipe carries it (``image_numbers``), rwkvserve follows; --resume without the option keeps the checkpoint's. The K of each
+image is --multi-k-cap's: by default they share one image's, so a page among others is read coarsely.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
@@ -123,7 +130,7 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
+from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_among, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
                    with_grids)
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
@@ -438,6 +445,13 @@ def parse_args(argv=None):
     ap.add_argument('--size-jitter', default=None, metavar='SHARE:AMOUNT',
                     help='this share of the pictures is given to the tower with sides up to AMOUNT longer or shorter than '
                          'usual, inside the pixel budget: 0.5:0.25 = half of them, by up to a quarter (default: off)')
+    ap.add_argument('--among', nargs='+', default=[], metavar='SHARE:MOST[:REGEX]',
+                    help='this share of the one-image rows is asked with its image among images of other rows, 2 to MOST in '
+                         'all, the question naming its place; of the shards whose name REGEX finds (the first one that does '
+                         'counts; without it all of them). 0.05:4 = one row in twenty (default: off)')
+    ap.add_argument('--image-numbers', type=int, choices=(0, 1), default=None,
+                    help='1: the reader is told which image of a message with several it reads ("[Image 2 of 3]" before the '
+                         'question). Default: 0, or with --resume the checkpoint\'s')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -484,6 +498,10 @@ def parse_args(argv=None):
             args.size_jitter = parse_size_jitter(args.size_jitter)
         except ValueError as e:
             ap.error(f'--size-jitter: {e}')
+    try:
+        parse_among(args.among)
+    except (ValueError, re.error) as e:
+        ap.error(f'--among: {e}')
     return args
 
 
@@ -501,6 +519,10 @@ def format_note(args):
         note += ' | rows of independent questions with one question alone, unless the image comes first: ' + ', '.join(args.multi_single)
     if args.size_jitter:
         note += f' | {args.size_jitter[0]:g} of the images up to {args.size_jitter[1]:.0%} larger or smaller a side'
+    if args.among:
+        note += ' | one image asked about among images of other rows: ' + ', '.join(args.among)
+    if args.image_numbers:
+        note += ' | the reader told which image of several it reads'
     return note
 
 
@@ -531,7 +553,7 @@ def main(argv=None):
     torch.manual_seed(args.seed)   # same reader initialisation on every rank (and broadcast from rank 0 below)
     recipe = ReaderRecipe(two_look_k=args.two_look, question_after=bool(args.question_after),
                           lora_skip_second=bool(args.lora_skip_second), reread_strip=args.reread_strip or 0,
-                          look2_pass=args.look2_pass != 0,
+                          look2_pass=args.look2_pass != 0, image_numbers=bool(args.image_numbers),
                           **pixel_budget(args.max_pixels, args.min_pixels))
     if pipe is None:
         model = build(args.rwkv, args.qwen, recipe)
@@ -585,6 +607,9 @@ def main(argv=None):
         if args.look2_pass is None and not (ck.get('recipe') or {}).get('look2_pass', True):
             recipe.look2_pass = False
             print('second look of the checkpoint kept: conditioned on the question pass', flush=True)
+        if args.image_numbers is None and (ck.get('recipe') or {}).get('image_numbers'):
+            recipe.image_numbers = True
+            print('image numbers of the checkpoint kept: the reader is told which image of several it reads', flush=True)
         if 'recipe' in ck and ck['recipe'] != recipe.to_dict():
             print(f'note: checkpoint recipe {ck["recipe"]} differs from {recipe.to_dict()}', flush=True)
         had_lora = 'lora.A_r' in ck['reader']
@@ -650,8 +675,9 @@ def main(argv=None):
     log = open(os.path.join(args.out, 'log.jsonl'), 'a') if rank == 0 else None
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), parse_multi_single(args.multi_single))
+                       parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
+    args.image_numbers = int(recipe.image_numbers)
     print(format_note(args), flush=True)
     if recipe.max_pixels != ReaderRecipe.max_pixels:
         print(f'vision tower: pixel budget {recipe.max_pixels} per image (default {ReaderRecipe.max_pixels}), up to '

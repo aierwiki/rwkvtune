@@ -29,7 +29,12 @@ sample has without the option (``pick_k``; ``multi_k`` over its images when it h
 readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
 Size jitter (2026-12-23, the trainer's --size-jitter "SHARE:AMOUNT"): a share of the pictures comes a little larger or
 smaller than the tower would take them (``other_size``), so that a row drawn again meets the tower's patches elsewhere.
+Among other images (2026-12-23, the trainer's --among "SHARE:MOST[:REGEX]"): a share of the one-image rows is asked with its
+image somewhere among images of other rows, the question saying which one it is about (``Among``). A message with several
+unrelated pictures and a question about one of them is everyday use, and rows made for it beforehand are few and learned by
+heart; put together at every draw, no two are alike.
 """
+import collections
 import contextlib
 import glob
 import io
@@ -179,6 +184,60 @@ def expand_mix(spec, log=print):
 REREAD_MAX_IMAGES = 8   # a row with more images is not laid out with two readings of each: it would be too long (a server takes more, reader_max_images)
 
 
+ORDINALS = ('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth')
+NAMED = ('In image {i}: {q}', 'In the {o} image: {q}', 'Image {i}: {q}', 'Look at the {o} picture. {q}', 'About picture {i}: {q}',
+         'This is about image {i} of {n}. {q}', '{q}\n(Image {i})')
+NAMED_LAST = NAMED + ('In the last image: {q}', 'Look at the last picture. {q}')
+NAMED_ZH = ('第{i}张图：{q}', '第{z}张图片：{q}', '看第{i}张图。{q}', '关于图{i}：{q}', '图{i}：{q}', '一共{n}张图，问的是第{i}张。{q}', '{q}\n（第{i}张图）')
+NAMED_ZH_LAST = NAMED_ZH + ('最后一张图：{q}', '看最后一张图。{q}')
+CHINESE = re.compile('[\u3400-\u9fff]')
+
+
+def name_image(q, i, n, rng=random):
+    """The question with the image it is about named by its place, number i (from 1) of the n images of its message, in one of
+    several wordings: Chinese ones for a question in Chinese."""
+    zh = CHINESE.search(q) is not None
+    ways = (NAMED_ZH_LAST if zh else NAMED_LAST) if i == n else (NAMED_ZH if zh else NAMED)
+    return rng.choice(ways).format(q=q, i=i, n=n, o=ORDINALS[i - 1], z='一二三四五六七八'[i - 1])
+
+
+class Among:
+    """--among: puts the image of a sample at a random place among 1 to most - 1 images of other rows; every question of the
+    sample then names it (``name_image``). shares: [(share, compiled pattern)], as SampleFormat's multi_single.
+    The others come from the latest `keep` one-image rows (the stream is shuffled, so they are a sample of the mix); in `alike`
+    of the cases, where there are enough of them, only from rows of the same source, which nothing but the place tells apart."""
+
+    def __init__(self, shares, most, keep=256, alike=0.3):
+        self.shares, self.most, self.alike = tuple(shares), most, alike
+        self.latest, self.lock = collections.deque(maxlen=keep), threading.Lock()   # (source, image as stored)
+
+    def __call__(self, item, r, rng=random):
+        """item: the one-image item of row r, changed in place when the draw falls on it."""
+        source = re.sub(r'[-_]?\d*\.parquet$', '', os.path.basename(r.get('_file') or ''))
+        blob = r.get('image') or r['images'][0]
+        with self.lock:
+            others = [x for x in self.latest if x[1] != blob]
+            self.latest.append((source, blob))
+        if not SampleFormat.drawn(self.shares, r, rng) or not clean_question(item['question']):
+            return
+        n = rng.randint(2, self.most)
+        same = [x for x in others if x[0] == source]
+        if len(same) >= n - 1 and rng.random() < self.alike:
+            others = same
+        if len(others) < n - 1:
+            return
+        try:
+            ims = [rgb_on_ground(Image.open(io.BytesIO(b))) for _, b in rng.sample(others, n - 1)]
+        except Exception:   # an image that does not decode: its own row is left out too
+            return
+        at = rng.randrange(n)
+        ims.insert(at, item.pop('image'))
+        item['images'] = ims
+        item['question'] = name_image(item['question'], at + 1, n, rng)
+        if item.get('turns'):
+            item['turns'] = [(name_image(q, at + 1, n, rng), a) for q, a in item['turns']]
+
+
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
@@ -190,9 +249,12 @@ class SampleFormat:
     is read with a question and whose shard name a pattern finds (the first one that does counts), that share asks this
     question alone. The image is read for the first question only, so the later ones train something else, a memory of the
     whole image, with most of the row's loss. An image that comes before its questions is asked all of them. One draw more
-    for such rows, the last one."""
+    for such rows, the last one.
+    among: an ``Among`` (--among), the last thing that happens to a one-image sample; None: no draw is made for it."""
 
-    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=()):
+    def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=(),
+                 among=None):
+        self.among = among
         self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
@@ -248,6 +310,8 @@ class SampleFormat:
         if self.multi_single and r.get('kind') == 'multi' and item.get('turns') and item.get('fmt') != 'image_first' \
                 and self.drawn(self.multi_single, r, rng):
             del item['turns']
+        if self.among and 'image' in item:
+            self.among(item, r, rng)
         return item
 
 
@@ -264,6 +328,27 @@ def parse_multi_single(specs):
             raise ValueError(f'{spec!r}: "SHARE" or "SHARE:REGEX" is expected, the share between 0 and 1')
         out.append((share, re.compile(pattern)))
     return out
+
+
+def parse_among(specs):
+    """--among's "SHARE:MOST" or "SHARE:MOST:REGEX" texts as an ``Among`` (None for none of them). The most images a sample
+    gets is one number for all shards."""
+    shares, most = [], set()
+    for spec in specs or ():
+        share, _, rest = spec.partition(':')
+        n, _, pattern = rest.partition(':')
+        try:
+            share, n = float(share), int(n)
+        except ValueError:
+            share = -1
+        if not 0 <= share <= 1 or not 2 <= n <= len(ORDINALS):
+            raise ValueError(f'{spec!r}: "SHARE:MOST" or "SHARE:MOST:REGEX" is expected, the share between 0 and 1, the most '
+                             f'images between 2 and {len(ORDINALS)}')
+        shares.append((share, re.compile(pattern)))
+        most.add(n)
+    if len(most) > 1:
+        raise ValueError(f'one number of images for all shards, not {sorted(most)}')
+    return Among(shares, *most) if shares else None
 
 
 def parse_think_open(specs):

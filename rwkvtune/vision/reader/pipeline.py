@@ -106,7 +106,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.models.rwkv7.model import blocks_to_recompute
 from .data import with_grids
-from .model import answer_loss, sample_images, target_tokens
+from .model import answer_loss, placed, sample_images, target_tokens
 from .modules import ImageLoRA, Reader, mix_grads, mix_sum
 
 # Phases of a micro-batch on stage 0 (task priority: lower first).
@@ -784,6 +784,9 @@ class Pipeline:
             questions, Ks, blind, grids = model.read_args(imgs, grids)   # per reading (re-read: two per image)
             if blind:
                 questions = ['' if b else q for q, b in zip(questions, blind)]
+            places = model.sample_places(imgs)
+            if places:
+                questions = [placed(q, p) for q, p in zip(questions, places)]
             q_ids = model._question_ids(questions)
             idx, mask = model.question_batch(q_ids)
             with torch.no_grad():

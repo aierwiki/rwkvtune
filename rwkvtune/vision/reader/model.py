@@ -49,7 +49,10 @@ rwkvserve's ``ReaderRunner.render`` serves them:
   [P] "User:" ("\\n<image>" [...] "</image>") x n "\\n{q}" "\\n\\nAssistant: ..."        (image first, blind)
 The prefix comes once; every image is read on its own with the same question (no question when blind); the
 image-position LoRA covers each image's first look (``lora_skip_second``); state-channel vectors are added at all
-positions of every image. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
+positions of every image. With the recipe's ``image_numbers`` the reader is told which image it reads: its question starts
+with "[Image 2 of 3]" (``image_places``; blind: that alone). Without it the readings of a message's images differ in nothing but
+the pixels, so of a question about the second one the reader cannot know which reading it is for. RWKV's sequence is the same
+either way. K per image: at inference the recipe's (``k_small`` / ``k_large``, as for one image); in
 training ``multi_k``: one draw of the single-image rule for the images' total feature count (capped at one largest
 image: ``largest_image_features`` of the recipe's max_pixels, 1764 at the default 1344 x 1344), split evenly, at least
 64 per image (or the image's own feature count), so a sample's image tokens stay in the single-image range (each
@@ -111,10 +114,11 @@ class ReaderRecipe:
     reread_strip: int = 0             # columns per strip of a re-read's second reading (0 = row by row)
     look2_pass: bool = True           # the second look is conditioned on an RWKV pass over question + first look;
                                       # False: on the question pass, as the first look (one RWKV pass less)
+    image_numbers: bool = False       # the reader is told which image of a message with several it reads (image_places)
 
     def to_dict(self):
         d = asdict(self)
-        for k in ('boundary', 'reread_strip'):   # off is not written: recipes without the option stay as they were
+        for k in ('boundary', 'reread_strip', 'image_numbers'):   # off is not written: recipes without the option stay as they were
             if not d[k]:
                 del d[k]
         if d['look2_pass']:   # likewise: the default is not written
@@ -204,6 +208,17 @@ def readings(fmt):
     """How often the format reads every image of a sample: 2 for the re-read format (blind, then with the question),
     else 1."""
     return 2 if fmt == REREAD else 1
+
+
+def image_places(n):
+    """What the reader is told before the question of each of a message's n images (the recipe's ``image_numbers``); an image
+    on its own: nothing."""
+    return [f'[Image {i} of {n}]' for i in range(1, n + 1)] if n > 1 else [''] * n
+
+
+def placed(question, place):
+    """The question as the reader gets it: behind the place of its image (``image_places``), if there is one."""
+    return f'{place} {question}'.rstrip() if place else question
 
 
 def target_tokens(n, tmask):
@@ -442,12 +457,15 @@ class VisionReaderRWKV(nn.Module):
     def _question_ids(self, questions):
         return [self.tok.encode('User: ' + clean_question(q)) for q in questions]
 
-    def read_images(self, questions, grids, Ks, blind=None, strips=None):
+    def read_images(self, questions, grids, Ks, blind=None, strips=None, places=None):
         """Passes 1-3. Returns (embeds list [K_i (+K2), C], state list per state layer of lists [K_i, C]).
         blind: per-image flags; True = the reader does not see the question (the image came first).
-        strips: per-image strip widths (``strip_readings``; None: every reading row by row)."""
+        strips: per-image strip widths (``strip_readings``; None: every reading row by row).
+        places: per-image texts the reader sees before the question, also of a blind reading (``image_places``; None: none)."""
         if blind:
             questions = ['' if b else q for q, b in zip(questions, blind)]
+        if places:
+            questions = [placed(q, p) for q, p in zip(questions, places)]
         q_ids = self._question_ids(questions)
         idx, mask = self.question_batch(q_ids)
         with torch.no_grad():
@@ -701,12 +719,20 @@ class VisionReaderRWKV(nn.Module):
             out += [0] * n + [W] * n if b.get('fmt') == REREAD else [0] * n
         return out if any(out) else None
 
+    def sample_places(self, samples):
+        """``read_images``' places for the readings of `samples` (``read_args``' order). None: the recipe has no
+        ``image_numbers``, or no sample has several images."""
+        if not self.recipe.image_numbers:
+            return None
+        out = [p for b in samples for p in image_places(len(sample_images(b))) * readings(b.get('fmt'))]
+        return out if any(out) else None
+
     def read_samples(self, samples, grids, train=True):
         """``read_images`` for every image reading of `samples` (``read_args``), each read with its sample's question
         and format. Returns (embeds, state), one entry per reading in order."""
         questions, Ks, blind, grids = self.read_args(samples, grids, train)
-        strips = self.sample_strips(samples)
-        return self.read_images(questions, grids, Ks, blind=blind, **({'strips': strips} if strips else {}))
+        more = {'strips': self.sample_strips(samples), 'places': self.sample_places(samples)}
+        return self.read_images(questions, grids, Ks, blind=blind, **{k: v for k, v in more.items() if v})
 
     def loss_items(self, batch):
         """``assemble`` items of a training batch: question, image count, answer target ids, format, and the later
