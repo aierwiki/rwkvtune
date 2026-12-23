@@ -259,6 +259,9 @@ def pool_order(item):
     return len(item.get('images') or ()) > 1, readings(item.get('fmt')), item['est']
 
 
+ROW_FAILURES = 20   # rows one worker fails to prepare in a row before the training stops
+
+
 def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0,
                largest=LARGEST_IMAGE_FEATURES):
     """Length-aware micro-batches.
@@ -273,57 +276,97 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
     largest: the features of one largest image under the tower's pixel budget (``largest_image_features`` of the
     recipe's max_pixels), the cap of ``multi_k``'s shared budget; K and the token estimate otherwise come from each
     image's own grid as the tower prepared it, so they follow the budget by themselves.
+    A row that cannot be prepared is left out with a line in the log; ROW_FAILURES of them in a row, or an error of the
+    stream, end the training with that error.
     Yields (items, batch, prepared)."""
     q = queue.Queue(maxsize=pool * 2)
     lock = threading.Lock()
     merge = tower.merge
 
-    def work():
-        while True:
-            with lock:
-                r = next(rows)
-            dense = bool(dense_re and dense_re.search(os.path.basename(r.get('_file', ''))))
-            item = fmt(r)
-            if item is None:
-                continue
-            ims = item.get('images') or [item['image']]
-            prep = tower.prepare(ims)
-            feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
-            item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
-                         else multi_k(feats, dense=dense, per_image_cap=multi_k_cap,   # cap 0: shared budget
-                                      largest=largest))
-            item['prep'] = prep
-            turns = item.get('turns') or []
-            k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
-            item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
-                           + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
-                           + len(item.get('think', '')) // 3)
-            # re-read: every image segment once more (its K, the second look, "\n<image>" + "</image>": 7 tokens)
-            # and the question once more
-            item['est'] += (readings(item.get('fmt')) - 1) * (
-                (item['K'] if len(ims) == 1 else sum(item['K'])) + (extra_k + 7) * len(ims)
-                + len(item['question']) // 3)
-            q.put(item)
-    for _ in range(workers):
-        threading.Thread(target=work, daemon=True).start()
+    def ready(r):
+        """The row's item with its prepared images, K and token estimate; None if an image does not decode."""
+        dense = bool(dense_re and dense_re.search(os.path.basename(r.get('_file', ''))))
+        item = fmt(r)
+        if item is None:
+            return None
+        ims = item.get('images') or [item['image']]
+        prep = tower.prepare(ims)
+        feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
+        item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
+                     else multi_k(feats, dense=dense, per_image_cap=multi_k_cap,   # cap 0: shared budget
+                                  largest=largest))
+        item['prep'] = prep
+        turns = item.get('turns') or []
+        k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
+        item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
+                       + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
+                       + len(item.get('think', '')) // 3)
+        # re-read: every image segment once more (its K, the second look, "\n<image>" + "</image>": 7 tokens)
+        # and the question once more
+        item['est'] += (readings(item.get('fmt')) - 1) * (
+            (item['K'] if len(ims) == 1 else sum(item['K'])) + (extra_k + 7) * len(ims)
+            + len(item['question']) // 3)
+        return item
 
-    while True:
-        items = sorted((q.get() for _ in range(pool)), key=pool_order)
-        micro, cur = [], []
-        for it in items:
-            longest = max([x['est'] for x in cur] + [it['est']])
-            if cur and (len(cur) + 1) * longest > token_budget:
+    ended = threading.Event()   # the feed was closed or dropped: its workers end, and draw no more random numbers
+
+    def put(item):
+        while not ended.is_set():
+            try:
+                return q.put(item, timeout=0.2)
+            except queue.Full:
+                pass
+
+    def work():
+        failed = 0
+        while not ended.is_set():
+            try:
+                with lock:
+                    r = next(rows)
+            except Exception as e:   # the stream itself: nothing more comes from it
+                return put(_Failure(RuntimeError('the training data ran out') if isinstance(e, StopIteration) else e))
+            try:
+                item, failed = ready(r), 0
+            except Exception as e:   # one row: left out, like one whose image does not decode
+                failed += 1
+                print(f'a row of {os.path.basename(r.get("_file") or "?")} left out: {type(e).__name__}: {e}', flush=True)
+                if failed == ROW_FAILURES:   # not the rows' fault
+                    return put(_Failure(e))
+                continue
+            if item is not None:
+                put(item)
+
+    def get():
+        item = q.get()
+        if isinstance(item, _Failure):   # raised where the training waits for it: a dead worker is no reason to wait forever
+            raise item.error
+        return item
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    try:
+        while True:
+            items = sorted([get() for _ in range(pool)], key=pool_order)
+            micro, cur = [], []
+            for it in items:
+                longest = max([x['est'] for x in cur] + [it['est']])
+                if cur and (len(cur) + 1) * longest > token_budget:
+                    micro.append(cur)
+                    cur = []
+                cur.append(it)
+            if cur:
                 micro.append(cur)
-                cur = []
-            cur.append(it)
-        if cur:
-            micro.append(cur)
-        random.shuffle(micro)
-        for mb in micro:
-            prepared = {'pixel_values': torch.cat([x['prep']['pixel_values'] for x in mb]),
-                        'image_grid_thw': torch.cat([x['prep']['image_grid_thw'] for x in mb])}
-            batch = [{k: v for k, v in x.items() if k not in ('prep', 'est')} for x in mb]
-            yield mb, batch, prepared
+            random.shuffle(micro)
+            for mb in micro:
+                prepared = {'pixel_values': torch.cat([x['prep']['pixel_values'] for x in mb]),
+                            'image_grid_thw': torch.cat([x['prep']['image_grid_thw'] for x in mb])}
+                batch = [{k: v for k, v in x.items() if k not in ('prep', 'est')} for x in mb]
+                yield mb, batch, prepared
+    finally:
+        ended.set()
+        for t in threads:
+            t.join(2)
 
 
 def with_grids(micro_batch):
