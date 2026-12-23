@@ -170,7 +170,8 @@ def runs(tmp_path_factory):
     """4 micro-batches per step: one4 one process; pp2 two stages (split after layer 1); pp2b two stages (split after
     layer 2, one micro-batch at a time); pp3 three stages; one4g, pp2g (2 in flight: later micro-batches start while
     earlier ones run backwards), pp3g the same with GPU numerics on CPU (gpu_like_autocast), --grad-ckpt above every
-    micro-batch, --image-numbers and --image-changes (the last two micro-batches have two images in a sample). 2 per step: one2 one process; dppp four processes (2
+    micro-batch, --image-numbers, --image-changes and --context (the last two micro-batches have two images in a sample, the last
+    one a follow-up question). 2 per step: one2 one process; dppp four processes (2
     pipelines of 2 stages); r: one process to step 1, two stages resume to step 2, data parallel to step 3, two stages
     (the other split) to step 4; s: two stages to step 2, one process to step 4."""
     tmp = tmp_path_factory.mktemp('pp')
@@ -181,7 +182,7 @@ def runs(tmp_path_factory):
 
     pp = lambda split: ('--pp', str(len(split.split(','))), '--pp-split', split)
     # grad-ckpt above every micro-batch: one GPU recomputes nothing
-    ckpt = ('--grad-ckpt', '--grad-ckpt-tokens', '100000', '--image-numbers', '1', '--image-changes')
+    ckpt = ('--grad-ckpt', '--grad-ckpt-tokens', '100000', '--image-numbers', '1', '--image-changes', '--context', '64')
     most = 4   # dppp: these runs are compared with each other, so all of them are on GPUs or none is (fewer than 4)
     launch_all(run('one4', 1, 4), run('pp2', 2, 4, *pp('1,2')), run('pp2b', 2, 4, *pp('2,1'), '--pp-inflight', '1'),
                run('one4g', 1, 4, *ckpt, gpu_like=True),

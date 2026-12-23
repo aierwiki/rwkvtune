@@ -38,7 +38,7 @@ def plan(step, n_micro):
     """A step's first n_micro (2 or 4) micro-batches of two samples each: the same whatever the number of processes.
     The third micro-batch has a re-read sample with two images (--reread-frac; 2026-12-21: pipeline.py reads the
     images with its own copy of the read logic, which test_vision_reader_pp holds to one process's), the fourth two images of
-    one view (--image-changes)."""
+    one view (--image-changes) and a later question about an image (--followup, --context)."""
     return [[{'question': f'How many? {step}', 'image': 0, 'answer': str(3 + step), 'K': 16},
              {'question': 'Read it.', 'image': 1, 'answer': 'B', 'K': 9, 'fmt': 'image_first',
               'turns': [('And the colour?', 'red')]}],
@@ -50,7 +50,9 @@ def plan(step, n_micro):
             [{'question': 'Colour?', 'image': 0, 'answer': 'blue' if step % 2 else 'green', 'K': 16,
               'fmt': 'image_first'},
              {'question': 'Text', 'image': None, 'answer': 'no'},
-             {'question': 'What changed?', 'images': [1, 2], 'answer': 'B5', 'K': [25, 25]}]][:n_micro]
+             {'question': 'What changed?', 'images': [1, 2], 'answer': 'B5', 'K': [25, 25]},
+             {'question': f'And here? {step}', 'image': 1, 'answer': 'red', 'K': 25, 'fmt': 'followup',
+              'history': [('What is it?', 'A door'), ('Sure?', 'Yes')]}]][:n_micro]
 
 
 def _train(rank, world, argv, n_micro, result):
