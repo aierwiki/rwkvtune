@@ -286,15 +286,25 @@ class Among:
             item['turns'] = [(name_image(q, at + 1, n, rng), a) for q, a in item['turns']]
 
 
-def call(name, arguments):
-    """An assistant's call of a function in the RWKV-7 G1 models' format."""
-    return '```json\n' + json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False, separators=(',', ':')) + '\n```'
+def call(name, arguments, tags=False):
+    """An assistant's call of a function in one of the RWKV-7 G1 models' two formats: a json fence, or tags."""
+    begin, end = ('<tool_call>', '</tool_call>') if tags else ('```json', '```')
+    return f"{begin}\n{json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False, separators=(',', ':'))}\n{end}"
+
+
+def result(text='', tags=False):
+    """What a function returned, as the user message of either format; text: '' for a result that is only an image."""
+    return '\n'.join(filter(None, ('<tool_response>', text, '</tool_response>') if tags else ('Function output:', text)))
+
+
+def is_result(text):
+    return text.startswith(('Function output:', '<tool_response>'))
 
 
 class Later:
     """--later: the sample's images come a message after its question. What the assistant says to the question and what the user
     says with the images is one of a few exchanges: asked for in words, or by calling a function whose result they are (half of
-    the samples; now and then after another call)."""
+    the samples, in either format of the models; now and then with a line of text in the result, or after another call)."""
     ASKED = (('Please send me the image.', ''), ('Sure, please share it.', 'Here it is.'), ('Of course. Could you upload it?', ''),
              ('I need to see it first.', 'Here you go.'), ('Please attach the image and I will take a look.', 'Attached.'))
     ASKED_ZH = (('请把图片发给我。', ''), ('好的，请上传图片。', '给你。'), ('我需要先看到图片。', '图在这里。'), ('没问题，请发图。', ''))
@@ -302,7 +312,7 @@ class Later:
              ('open_image', {'file': 'screenshot_2.png'}), ('get_attachment', {'id': 1}), ('capture_window', {'title': 'main'}))
     BEFORE = ((('list_files', {'path': '.'}), 'image.png\nnotes.txt\nreport.pdf'), (('run', {'command': 'ls'}), 'app.py  image.png  static'),
               (('open_page', {'url': 'http://localhost:3000'}), '{"status":"ok"}'), (('search', {'query': 'latest file'}), '["image.png"]'))
-    RESULT = 'Function output:'   # what a function returned, in the models' format
+    SAID = ('OK', 'Screenshot saved.', 'Image loaded.', '1 image', 'Captured the current window.', 'Saved to /tmp/screen.png')
 
     def __init__(self, share):
         self.share = share
@@ -317,13 +327,15 @@ class Later:
             says, text = rng.choice(self.ASKED_ZH if CHINESE.search(q) else self.ASKED)
             item['history'] = [(q, says)]
         else:
-            text, item['history'] = self.RESULT, [(q, call(*rng.choice(self.CALLS)))]
+            tags = rng.random() < 0.5
+            text, says = result(rng.choice(self.SAID) if rng.random() < 0.3 else '', tags), call(*rng.choice(self.CALLS), tags)
+            item['history'] = [(q, says)]
             if rng.random() < 0.3:
-                first, result = rng.choice(self.BEFORE)
-                item['history'] = [(q, call(*first)), (f'{self.RESULT}\n{result}', item['history'][0][1])]
+                first, out = rng.choice(self.BEFORE)
+                item['history'] = [(q, call(*first, tags)), (result(out, tags), says)]
         item['question'] = text
         item.pop('fmt', None)
-        if not text or text != self.RESULT and rng.random() < 0.5:
+        if not text or not is_result(text) and rng.random() < 0.5:   # (a function's image comes after its text)
             item['fmt'] = 'image_first'
 
 

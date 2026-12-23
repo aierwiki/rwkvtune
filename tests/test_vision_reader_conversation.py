@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from rwkvtune.vision.reader import ReaderRecipe, export, load_reader, train
-from rwkvtune.vision.reader.data import CHINESE, Later, SampleFormat, call, parse_among, parse_multi_single
+from rwkvtune.vision.reader.data import CHINESE, Later, SampleFormat, call, is_result, parse_among, parse_multi_single, result
 from rwkvtune.vision.reader.model import FOLLOWUP, STOP, answer_loss
 
 import test_vision_reader_max_pixels as tiny
@@ -371,7 +371,7 @@ def test_follow_up_rows():
 
 def test_later_rows():
     fmt, rng = SampleFormat(0.0, blind_frac=0.4, reread_frac=0.5, later=Later(0.25)), random.Random(2)
-    n, called, last, plain = 0, 0, collections.Counter(), collections.Counter()
+    n, called, last, plain, forms = 0, 0, collections.Counter(), collections.Counter(), collections.Counter()
     for _ in range(4000):
         it = fmt(row(1), rng)
         if 'history' not in it:
@@ -380,15 +380,21 @@ def test_later_rows():
         n += 1
         assert it['history'][0][0].startswith('What is the total') and it['answer'] == '0' and 'total' not in it['question']
         assert it.get('fmt') in (None, 'image_first') and (it['question'] or it['fmt'] == 'image_first')
-        if it['question'] == Later.RESULT:
+        if is_result(it['question']):
             called += 1
             last[len(it['history'])] += 1
+            tags = it['question'].startswith('<tool_response>')   # one conversation, one format
+            forms[tags, it['question'] == result('', tags)] += 1
+            begin, end = ('<tool_call>\n', '\n</tool_call>') if tags else ('```json\n', '\n```')
+            assert 'fmt' not in it and all(is_result(q) and q.startswith('<tool_response>') == tags for q, _ in it['history'][1:])
             for _, says in it['history']:
-                assert set(json.loads(says.split('```json\n')[1].split('\n```')[0])) == {'name', 'arguments'}
+                assert says.startswith(begin) and says.endswith(end)
+                assert set(json.loads(says[len(begin):-len(end)])) == {'name', 'arguments'}
     assert 0.17 < n / 4000 < 0.23   # a quarter of all but the re-read ones
     assert 0.45 < called / n < 0.55 and 0.2 < last[2] / called < 0.4 and plain['reread'] > 700
+    assert 0.4 < (forms[True, True] + forms[True, False]) / called < 0.6 and 0.2 < (forms[True, False] + forms[False, False]) / called < 0.4
     zh = [fmt(row(1, q='这张表的合计是多少？{i}'), rng) for _ in range(400)]
-    said = [it['history'][0][1] for it in zh if it.get('history') and it['question'] != Later.RESULT]
+    said = [it['history'][0][1] for it in zh if it.get('history') and not is_result(it['question'])]
     assert len(said) > 20 and all(CHINESE.search(x) for x in said)
     for r in (row(3, kind='short'), row(1, q=' {i}'[:1])):   # later turns, no question: as they are
         assert all('history' not in fmt(r, rng) for _ in range(60))
@@ -400,7 +406,7 @@ def test_with_images_of_other_rows():
     for i in range(20):
         fmt(row(1, source=f's{i}', image=row(i + 2)['image']), rng)
     it = fmt(row(1), rng)
-    assert len(it['images']) > 1 and 'image' in it['history'][0][0].lower() + ' image' and it['question'] in ('', Later.RESULT) + tuple(t for _, t in Later.ASKED)
+    assert len(it['images']) > 1 and 'image' in it['history'][0][0].lower() + ' image' and (is_result(it['question']) or it['question'] in ('',) + tuple(t for _, t in Later.ASKED))
     it = fmt(row(3, kind='talk', source='talks'), rng)
     assert 'image' in it and it['fmt'] == FOLLOWUP
 
