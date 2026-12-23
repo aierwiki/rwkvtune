@@ -96,6 +96,10 @@ answers of every multi-turn row one by one (``model.answer_loss``); without it t
 Loss: --robust-loss huber:K or gce:Q bounds the loss of the tokens the model finds nearly impossible, for the late part of
 a training on data with noisy labels (``utils/robust_loss.py``). The logged loss is then this one, not cross-entropy.
 
+Picture size: the tower sees a picture at one size only, decided by its pixels, so a row drawn again gives the same
+features again, and print always meets the patches at the same places. --size-jitter SHARE:AMOUNT gives a share of the
+pictures at sides up to AMOUNT longer or shorter, inside the pixel budget (``data.other_size``). Inference is unchanged.
+
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
 """
@@ -115,7 +119,8 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import SampleFormat, ShardStream, TowerAhead, expand_mix, parse_think_open, prefetcher, with_grids
+from .data import (SampleFormat, ShardStream, TowerAhead, expand_mix, parse_size_jitter, parse_think_open, prefetcher,
+                   with_grids)
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
@@ -423,6 +428,9 @@ def parse_args(argv=None):
     ap.add_argument('--min-pixels', type=smallest_pixels, default=None,
                     help='images with fewer pixels are enlarged to this many, a pixel count or a product: 451584 = 672x672 '
                          '(441 features). Default: 448x448 (196 features), or with --resume the checkpoint\'s')
+    ap.add_argument('--size-jitter', default=None, metavar='SHARE:AMOUNT',
+                    help='this share of the pictures is given to the tower with sides up to AMOUNT longer or shorter than '
+                         'usual, inside the pixel budget: 0.5:0.25 = half of them, by up to a quarter (default: off)')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -460,6 +468,11 @@ def parse_args(argv=None):
         parse_robust_loss(args.robust_loss)
     except ValueError as e:
         ap.error(f'--robust-loss: {e}')
+    if args.size_jitter is not None:
+        try:
+            args.size_jitter = parse_size_jitter(args.size_jitter)
+        except ValueError as e:
+            ap.error(f'--size-jitter: {e}')
     return args
 
 
@@ -473,6 +486,8 @@ def format_note(args):
             note += f' | second reading in strips of {args.reread_strip} columns'
     if args.think_open:
         note += ' | asked with thinking on, nothing to think: ' + ', '.join(args.think_open)
+    if args.size_jitter:
+        note += f' | {args.size_jitter[0]:g} of the images up to {args.size_jitter[1]:.0%} larger or smaller a side'
     return note
 
 
@@ -633,7 +648,7 @@ def main(argv=None):
               f'{ReaderRecipe.min_pixels}), {recipe.min_pixels // FEATURE_PIXELS} features or more', flush=True)
     feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
                       dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap,
-                      largest=recipe.largest_image_features)
+                      largest=recipe.largest_image_features, size_jitter=args.size_jitter)
     if torch.cuda.is_available() and not args.no_tower_overlap:
         feed = TowerAhead(feed, model)
     print('vision tower: ' + ('one micro-batch ahead on a side stream' if isinstance(feed, TowerAhead) else 'in line'),

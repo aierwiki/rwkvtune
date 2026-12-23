@@ -27,6 +27,8 @@ image or several (at most REREAD_MAX_IMAGES: rwkvserve serves 16 image segments 
 thinking; not one whose question is empty (rwkvserve re-reads only a message with text). Its K per image is the one the
 sample has without the option (``pick_k``; ``multi_k`` over its images when it has several), the same for both
 readings: the second reading is not a further image of the sample and never shares or splits the first one's budget.
+Size jitter (2026-12-23, the trainer's --size-jitter "SHARE:AMOUNT"): a share of the pictures comes a little larger or
+smaller than the tower would take them (``other_size``), so that a row drawn again meets the tower's patches elsewhere.
 """
 import contextlib
 import glob
@@ -252,6 +254,31 @@ def parse_think_open(specs):
     return out
 
 
+def parse_size_jitter(spec):
+    """--size-jitter's "SHARE:AMOUNT" as (share, amount)."""
+    try:
+        share, amount = (float(x) for x in spec.split(':'))
+    except ValueError:
+        share = amount = 0.0
+    if not 0 < share <= 1 or not 0 < amount < 1:
+        raise ValueError(f'{spec!r}: "SHARE:AMOUNT" is expected, the share above 0 and at most 1, the amount between 0 and 1')
+    return share, amount
+
+
+def other_size(im, tower, amount, rng=random):
+    """The picture at another size: sides of the tower's feature grid up to `amount` (a share of the side) longer or
+    shorter than the tower's own for it, one drawn evenly from those inside the tower's pixel budget that keep the shape
+    to within one feature. The tower's processor leaves such a size as it is. Places given relative to the picture stay
+    right. Small pictures are at the lower end of the budget and only grow, the largest ones only shrink."""
+    h, w = tower.grid_size(im)
+    cell = tower.proc.patch_size * tower.merge
+    dh, dw = int(amount * h), int(amount * w)
+    sizes = [(a, b) for a in range(max(1, h - dh), h + dh + 1) for b in range(max(1, w - dw), w + dw + 1)
+             if tower.min_pixels <= a * b * cell ** 2 <= tower.max_pixels and abs(a * w - b * h) <= max(h, w)]
+    a, b = rng.choice(sizes) if sizes else (h, w)
+    return im if (a, b) == (h, w) else im.resize((b * cell, a * cell), Image.BICUBIC)
+
+
 def pool_order(item):
     """Sorts a pool for its micro-batches: by estimated tokens among samples whose images are of like sizes too. The
     images of a micro-batch are padded to its longest, in the reader and in the second look's pass; one large image and
@@ -263,7 +290,7 @@ ROW_FAILURES = 20   # rows one worker fails to prepare in a row before the train
 
 
 def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0,
-               largest=LARGEST_IMAGE_FEATURES):
+               largest=LARGEST_IMAGE_FEATURES, size_jitter=None):
     """Length-aware micro-batches.
 
     Worker threads decode each image, run the Qwen preprocessing per sample (all its images) and pick K
@@ -276,6 +303,7 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
     largest: the features of one largest image under the tower's pixel budget (``largest_image_features`` of the
     recipe's max_pixels), the cap of ``multi_k``'s shared budget; K and the token estimate otherwise come from each
     image's own grid as the tower prepared it, so they follow the budget by themselves.
+    size_jitter: (share, amount), that share of the images at ``other_size``. None: no draw is made for it.
     A row that cannot be prepared is left out with a line in the log; ROW_FAILURES of them in a row, or an error of the
     stream, end the training with that error.
     Yields (items, batch, prepared)."""
@@ -290,6 +318,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
         if item is None:
             return None
         ims = item.get('images') or [item['image']]
+        if size_jitter:
+            ims = [other_size(im, tower, size_jitter[1]) if random.random() < size_jitter[0] else im for im in ims]
         prep = tower.prepare(ims)
         feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
         item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
