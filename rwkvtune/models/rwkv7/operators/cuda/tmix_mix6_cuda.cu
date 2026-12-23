@@ -17,8 +17,11 @@
 //   so it is bit-identical to eager autograd too. The official v5 sums g*(1-p) + g_next*p in another order (same
 //   math, different bf16 rounding).
 // - The parameter gradients (sum over B, T of g * xx) are computed only when asked for (the mixing vectors of a
-//   frozen model need none, which skips the reduction and its atomics). When computed, they use the bf16 xx and
-//   bf16 products of the eager code and accumulate in fp32; only the summation order differs from eager.
+//   frozen model need none, which skips the reduction). When computed, they use the bf16 xx and bf16 products of the
+//   eager code and accumulate in fp32; only the summation order differs from eager. The order is fixed: each tile of
+//   rows sums its own rows, writes its sums, and a second kernel adds the tiles' sums in their order, so every run
+//   gives the same bits (until 2026-12-23 the tiles added theirs with atomics, in whatever order they finished:
+//   about 20 of a 1.5B model's 795 gradient tensors differed in the last bit from run to run).
 // - V channels per thread with 2V-byte loads (forward V <= 8, backward V <= 4; 1 for odd C), for AMD (HIP) too.
 // - The same forward with one branch, and a backward of its own, serve the channel mix's token shift (cmix_shift_*).
 // - The rows may come in any order (`prev`, `next`: int32, the row one step earlier or later in the same sequence, -1 for
@@ -133,10 +136,11 @@ __device__ __forceinline__ void grad_xx(const Pack<V> (&g)[6], const Pack<V> (&p
 }
 
 // One thread: V channels x `tile` consecutive (b, t) rows; the six incoming gradients of the next row are loaded
-// once and carried over (one extra row per tile).
+// once and carried over (one extra row per tile). With PARAM, the tile's sums of the parameter gradients go to
+// part[tile, 6, C] (``sum_tiles_kernel`` adds them up).
 template <int V, bool PARAM>
 __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
-    Ptr6 g, const uint16_t* __restrict__ x, Ptr6 p, uint16_t* __restrict__ gx, float* __restrict__ gp,
+    Ptr6 g, const uint16_t* __restrict__ x, Ptr6 p, uint16_t* __restrict__ gx, float* __restrict__ part,
     const int32_t* __restrict__ prev, const int32_t* __restrict__ next, int64_t BT, int64_t T, int64_t C, int64_t tile) {
     const int64_t c = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
     if (c >= C) return;
@@ -218,11 +222,22 @@ __global__ void __launch_bounds__(THREADS) mix6_backward_kernel(
     }
 
     if (PARAM) {
+        float* out = part + static_cast<int64_t>(blockIdx.y) * 6 * C + c;
 #pragma unroll
         for (int k = 0; k < (PARAM ? 6 : 1); k++)
 #pragma unroll
-            for (int j = 0; j < V; j++) atomicAdd(gp + k * C + c + j, acc[k][j]);
+            for (int j = 0; j < V; j++) out[k * C + j] = acc[k][j];
     }
+}
+
+// gp[i] = part[0][i] + part[1][i] + ... + part[tiles - 1][i], in this order: i over the 6 * C parameter gradients.
+__global__ void __launch_bounds__(THREADS) sum_tiles_kernel(const float* __restrict__ part, float* __restrict__ gp,
+                                                            int64_t tiles, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.f;
+    for (int64_t t = 0; t < tiles; t++) s += part[t * n + i];
+    gp[i] = s;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -300,16 +315,16 @@ void launch_forward(const at::Tensor& x, const Ptrs<K>& p, const MutPtrs<K>& o, 
 }
 
 template <int V>
-void launch_backward(const Ptr6& g, const uint16_t* x, const Ptr6& p, uint16_t* gx, float* gp, const int32_t* prev,
+void launch_backward(const Ptr6& g, const uint16_t* x, const Ptr6& p, uint16_t* gx, float* part, const int32_t* prev,
                      const int32_t* next, int64_t BT, int64_t T, int64_t C, int64_t tile, cudaStream_t stream) {
     const int64_t groups = C / V;
     const int threads = static_cast<int>(groups < THREADS ? ceil_div(groups, 32) * 32 : THREADS);
     const dim3 grid(static_cast<unsigned int>(ceil_div(groups, threads)),
                     static_cast<unsigned int>(ceil_div(BT, tile)));
-    if (gp != nullptr)
-        mix6_backward_kernel<V, true><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, prev, next, BT, T, C, tile);
+    if (part != nullptr)
+        mix6_backward_kernel<V, true><<<grid, threads, 0, stream>>>(g, x, p, gx, part, prev, next, BT, T, C, tile);
     else
-        mix6_backward_kernel<V, false><<<grid, threads, 0, stream>>>(g, x, p, gx, gp, prev, next, BT, T, C, tile);
+        mix6_backward_kernel<V, false><<<grid, threads, 0, stream>>>(g, x, p, gx, part, prev, next, BT, T, C, tile);
 }
 
 template <int K>
@@ -396,6 +411,10 @@ std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g
     at::Tensor gp;
     if (param_grad) gp = at::zeros({6, C}, g0.options().dtype(at::kFloat));
     if (BT == 0 || C == 0) return param_grad ? std::vector<at::Tensor>{gx, gp} : std::vector<at::Tensor>{gx};
+    TORCH_CHECK(tile > 0, "tmix_mix6 backward: tile must be positive");
+    const int64_t tiles = ceil_div(BT, tile);
+    at::Tensor part;   // every tile's sums of the parameter gradients: every element is written by the kernel
+    if (param_grad) part = at::empty({tiles, 6, C}, g0.options().dtype(at::kFloat));
 
     Ptr6 gg, pp;
     std::vector<const void*> ptrs{gx.data_ptr()};
@@ -410,16 +429,22 @@ std::vector<at::Tensor> tmix_mix6_backward_cuda(const std::vector<at::Tensor>& g
         xp = cptr(*x);
         ptrs.push_back(x->data_ptr());
     }
-    float* gpp = param_grad ? gp.data_ptr<float>() : nullptr;
+    float* partp = param_grad ? part.data_ptr<float>() : nullptr;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     // At most 4 channels per thread: with 8 the kernel needs 180 VGPRs on RDNA3 (256 and scratch spills with the
     // parameter gradients). Measured on W7900D: V=4 (2 with parameter gradients) is as fast as any other choice.
     const int64_t vmax = vec > 0 ? (vec < 4 ? vec : 4) : (param_grad ? 2 : 4);
     switch (pick_vec(C, ptrs, vmax)) {
-        case 4: launch_backward<4>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
-        case 2: launch_backward<2>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
-        default: launch_backward<1>(gg, xp, pp, mptr(gx), gpp, list(prev), list(next), BT, T, C, tile, stream); break;
+        case 4: launch_backward<4>(gg, xp, pp, mptr(gx), partp, list(prev), list(next), BT, T, C, tile, stream); break;
+        case 2: launch_backward<2>(gg, xp, pp, mptr(gx), partp, list(prev), list(next), BT, T, C, tile, stream); break;
+        default: launch_backward<1>(gg, xp, pp, mptr(gx), partp, list(prev), list(next), BT, T, C, tile, stream); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (param_grad) {
+        const int64_t n = 6 * C;
+        sum_tiles_kernel<<<static_cast<unsigned int>(ceil_div(n, THREADS)), THREADS, 0, stream>>>(
+            partp, gp.data_ptr<float>(), tiles, n);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     return param_grad ? std::vector<at::Tensor>{gx, gp} : std::vector<at::Tensor>{gx};
 }

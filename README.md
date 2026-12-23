@@ -449,7 +449,7 @@ keeps the eager code.
 
 | Variable | Effect |
 |----------|--------|
-| `RWKVTUNE_FUSED_MIX=1` | The six token shifts of time mix in one kernel. The gradients of the six mixing vectors are summed over positions with atomic adds: about 20 of a 1.5B model's 795 gradient tensors change in the last bit from one run to the next, also under `torch.use_deterministic_algorithms(True)`. The same holds for `RWKVTUNE_FUSED_BLOCK` and `RWKVTUNE_PACKED`, which use this kernel's backward |
+| `RWKVTUNE_FUSED_MIX=1` | The six token shifts of time mix in one kernel. The gradients of the six mixing vectors are summed over positions in a fixed order (each tile of 16 rows, then the tiles in turn), not in eager's: the same bits every run, also with `RWKVTUNE_FUSED_BLOCK` and `RWKVTUNE_PACKED`, which use this kernel's backward |
 | `RWKVTUNE_FUSED_CMIX=1` | Channel mix's token shift in one kernel, its squared ReLU inside the value projection's autograd node: one tensor of `dim_ffn` channels less to keep per layer when the value map trains or carries an adapter |
 | `RWKVTUNE_FUSED_RELU2=1` | Channel mix's squared ReLU in one kernel (part of `RWKVTUNE_FUSED_CMIX`) |
 | `RWKVTUNE_FUSED_TMIX=1` | Time mix between its linear maps as one autograd node, bit-identical including all gradients. About 30% less activation memory: spend it on a smaller `grad_cp_layers` or a larger batch. `RWKVTUNE_FUSED_TMIX_KEEP=1` gives part of that memory back for speed |

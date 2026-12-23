@@ -132,6 +132,29 @@ def test_parameter_gradients_close_to_eager():
 
 
 @gpu
+@pytest.mark.parametrize("B, T, C", [(4, 512, 256), (3, 37, 30)])
+def test_parameter_gradients_are_the_same_bits_every_run(B, T, C):
+    """The mixing vectors' gradients: per tile of 16 rows the fp32 sum of the eager bf16 terms g * xx in row order, then
+    the tiles' sums in tile order. Until 2026-12-23 the tiles added theirs with atomics, in whatever order they
+    finished: the last bits changed from run to run (about 20 of a 1.5B model's 795 gradient tensors)."""
+    x, params, grads = random_mix(B, T, C, seed=5)
+    ops = wkv_loader.load_cuda_operator_tmix_mix6()
+    runs = [ops.backward(*grads, x, *params, True, 0, 16)[1] for _ in range(5)]
+    assert all(torch.equal(r, runs[0]) for r in runs[1:])
+    xx = torch.nn.ZeroPad2d((0, 0, 1, -1))(x) - x                                   # bf16, as eager
+    terms = torch.stack([(g * xx).float() for g in grads], 2).flatten(0, 1).flatten(1)   # [B * T, 6 * C]
+    tiles = -(-terms.shape[0] // 16)
+    terms = torch.cat([terms, terms.new_zeros(tiles * 16 - terms.shape[0], terms.shape[1])]).view(tiles, 16, -1)
+    sums = terms.new_zeros(tiles, terms.shape[2])
+    for row in range(16):                                                           # in a tile: row after row
+        sums = sums + terms[:, row]
+    want = terms.new_zeros(terms.shape[2])
+    for tile in range(tiles):                                                       # then tile after tile
+        want = want + sums[tile]
+    assert torch.equal(runs[0].flatten(), want)
+
+
+@gpu
 @pytest.mark.parametrize("shape", [(2, 64, 512), (3, 17, 96), (1, 1, 7), (5, 3, 11)])
 def test_relu2_kernel_matches_eager(shape):
     from rwkvtune.models.rwkv7.operators.fused_relu2 import relu2
