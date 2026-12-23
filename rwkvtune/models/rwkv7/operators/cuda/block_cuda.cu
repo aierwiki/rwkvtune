@@ -187,8 +187,8 @@ bool wide(int64_t C, std::initializer_list<const void*> one, const std::vector<a
         if (groups_ > 0) {                                                                                               \
             const unsigned int blocks_ = static_cast<unsigned int>((groups_ + THREADS - 1) / THREADS);                   \
             cudaStream_t stream_ = at::cuda::getCurrentCUDAStream();                                                     \
-            if (V_ == 8) kernel<8><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__);                                       \
-            else kernel<1><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__);                                               \
+            if (V_ == 8) { kernel<8><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                   \
+            else { kernel<1><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                           \
             C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                              \
         }                                                                                                                \
     } while (0)

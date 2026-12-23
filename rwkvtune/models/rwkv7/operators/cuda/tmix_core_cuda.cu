@@ -348,9 +348,9 @@ at::Tensor per_head(const at::Tensor& x) { return at::empty({x.size(0), x.size(1
     do {                                                                                                           \
         if ((s).BT > 0 && (s).H > 0) {                                                                             \
             cudaStream_t stream = at::cuda::getCurrentCUDAStream();                                                \
-            if ((order) == 0) kernel<0><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H);             \
-            else if ((order) == 1) kernel<1><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H);        \
-            else kernel<2><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H);                          \
+            if ((order) == 0) { kernel<0><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H); }         \
+            else if ((order) == 1) { kernel<1><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H); }    \
+            else { kernel<2><<<(s).grid, THREADS, 0, stream>>>(__VA_ARGS__, (s).BT, (s).H); }                      \
             C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                        \
         }                                                                                                          \
     } while (0)
