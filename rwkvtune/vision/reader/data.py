@@ -401,7 +401,7 @@ def pool_order(item):
 ROW_FAILURES = 20   # rows one worker fails to prepare in a row before the training stops
 
 
-def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0,
+def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, dense_re=None, multi_k_cap=0, multi_k_total=0,
                largest=LARGEST_IMAGE_FEATURES, size_jitter=None):
     """Length-aware micro-batches.
 
@@ -415,6 +415,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
     largest: the features of one largest image under the tower's pixel budget (``largest_image_features`` of the
     recipe's max_pixels), the cap of ``multi_k``'s shared budget; K and the token estimate otherwise come from each
     image's own grid as the tower prepared it, so they follow the budget by themselves.
+    multi_k_cap, multi_k_total: ``multi_k``'s per_image_cap for samples of several images, the same for all of them, or an
+    even share of a total (0, 0: one image's budget shared).
     size_jitter: (share, amount), that share of the images at ``other_size``. None: no draw is made for it.
     A row that cannot be prepared is left out with a line in the log; ROW_FAILURES of them in a row, or an error of the
     stream, end the training with that error.
@@ -435,8 +437,8 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
         prep = tower.prepare(ims)
         feats = [(h // merge) * (w // merge) for t, h, w in prep['image_grid_thw'].tolist()]
         item['K'] = (pick_k(feats[0], dense=dense) if len(ims) == 1
-                     else multi_k(feats, dense=dense, per_image_cap=multi_k_cap,   # cap 0: shared budget
-                                  largest=largest))
+                     else multi_k(feats, dense=dense, largest=largest,   # cap 0: shared budget
+                                  per_image_cap=multi_k_total // len(ims) if multi_k_total else multi_k_cap))
         item['prep'] = prep
         turns = item.get('turns') or []
         k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"

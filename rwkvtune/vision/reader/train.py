@@ -71,7 +71,7 @@ format, the layout rwkvserve serves with ``ReaderRunner.render(reread=True)`` fo
 question: "User:" (image read blind) "\\n{q}" (the same image read again, with q) "\\n{q}" "\\n\\nAssistant: ..." (every
 image blind, then every image again, for a sample with several; with --question-after 0 no "\\n{q}" at the end). The
 tower runs once per image and the reader twice, both readings with the image's one K (the sample's K without the
-option: --dense-k / --multi-k-cap apply as before). The targets are the answer's (and the thinking's) as in any format.
+option: --dense-k, --multi-k-cap and --multi-k-total apply as before). The targets are the answer's (and the thinking's) as in any format.
 Cost per re-read sample: its image tokens (and image delimiters) twice in the answer pass, the question once more, and
 a second question pass and second-look pass per image; the token budget counts all of it (``data.prefetcher``).
 --blind-frac 0.4 --reread-frac 0.5: 20% of image samples are re-read, 20% image first, 60% question first. 0 (the
@@ -109,7 +109,7 @@ images of other rows, the question naming its place (``data.Among``). A reader t
 the last one it is given (65 % right alone, 41 % as one of three or four). --image-numbers 1 also tells the reader which image
 of the message it reads (``model.image_places``); without it the readings of a message differ in nothing but the pixels. The
 recipe carries it (``image_numbers``), rwkvserve follows; --resume without the option keeps the checkpoint's. The K of each
-image is --multi-k-cap's: by default they share one image's, so a page among others is read coarsely.
+image is --multi-k-total's (or --multi-k-cap's): by default they share one image's, so a page among others is read coarsely.
 
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
 cosine over the steps from S to --steps), --lr-floor sets where it ends.
@@ -435,6 +435,9 @@ def parse_args(argv=None):
     ap.add_argument('--multi-k-cap', type=int, default=0,
                     help='multi-image samples: 0 = one K budget shared by the images (at most one large image\'s); N > 0 = '
                          'every image its own draw, at most N tokens (2026-12-19)')
+    ap.add_argument('--multi-k-total', type=int, default=0,
+                    help='multi-image samples: every image its own draw, at most an even share of N tokens (2352: two images '
+                         'up to 1176 each, four up to 588), so that few images are read finely and many still fit')
     ap.add_argument('--max-pixels', type=pixel_count, default=None,
                     help='the tower\'s pixel budget per image, a pixel count as the recipe\'s max_pixels and '
                          'VRWKV_MAX_PIXELS, or a product: 3211264 = 1792x1792 (up to 3136 features per image). Default: '
@@ -498,6 +501,8 @@ def parse_args(argv=None):
             args.size_jitter = parse_size_jitter(args.size_jitter)
         except ValueError as e:
             ap.error(f'--size-jitter: {e}')
+    if args.multi_k_total < 0 or args.multi_k_total and args.multi_k_cap:
+        ap.error('--multi-k-total is a number of tokens shared evenly, instead of --multi-k-cap for each image')
     try:
         parse_among(args.among)
     except (ValueError, re.error) as e:
@@ -686,7 +691,7 @@ def main(argv=None):
         print(f'vision tower: images below {recipe.min_pixels} pixels are enlarged to it (default '
               f'{ReaderRecipe.min_pixels}), {recipe.min_pixels // FEATURE_PIXELS} features or more', flush=True)
     feed = prefetcher(rows, model.tower, fmt, args.token_budget, workers=args.workers, extra_k=args.two_look,
-                      dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap,
+                      dense_re=re.compile(args.dense_k) if args.dense_k else None, multi_k_cap=args.multi_k_cap, multi_k_total=args.multi_k_total,
                       largest=recipe.largest_image_features, size_jitter=args.size_jitter)
     if torch.cuda.is_available() and not args.no_tower_overlap:
         feed = TowerAhead(feed, model)

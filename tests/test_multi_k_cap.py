@@ -53,3 +53,32 @@ def test_trainer_flag_defaults_to_shared():
     base = ['--rwkv', 'x', '--qwen', 'y', '--data', 'z', '--out', 'o']
     assert train.parse_args(base).multi_k_cap == 0
     assert train.parse_args(base + ['--multi-k-cap', '1024']).multi_k_cap == 1024
+
+
+def test_total_is_shared_evenly_over_the_images():
+    """--multi-k-total: every image its own draw, at most total / images, through the feed."""
+    import itertools
+    import re
+    import pytest
+    from rwkvtune.vision.reader import train
+    from rwkvtune.vision.reader.data import SampleFormat, prefetcher
+    from test_vision_reader_max_pixels import GridOnly, png, qwen_tower, take
+    base = ['--rwkv', 'x', '--qwen', 'y', '--data', 'z', '--out', 'o']
+    assert train.parse_args(base).multi_k_total == 0 and train.parse_args(base + ['--multi-k-total', '2352']).multi_k_total == 2352
+    for bad in (['--multi-k-total', '-1'], ['--multi-k-total', '2352', '--multi-k-cap', '588']):
+        with pytest.raises(SystemExit):
+            train.parse_args(base + bad)
+    page, small = png((1700, 2200)), png((300, 200))
+    rows = [{'image': None, 'images': ims, 'question': 'Same?', 'answer': 'no', 'kind': 'short'}
+            for ims in ([page] * 2, [page] * 3, [page] * 4, [page, small])] + [{'image': page, 'question': 'What?', 'answer': 'a page', 'kind': 'short'}]
+    rows = [dict(r, _file='pages-00000.parquet') for r in rows]   # a text-dense source: mostly unpooled
+    random.seed(2)
+    feed = prefetcher(itertools.cycle(rows), GridOnly(qwen_tower(1344 * 1344)), SampleFormat(), 8000, workers=1, pool=16, dense_re=re.compile('.'),
+                      multi_k_total=2352)
+    items, _ = take(feed, 400)
+    feed.close()
+    seen = {n: [x['K'] for x in items if len(x.get('images') or [0]) == n] for n in (1, 2, 3, 4)}
+    assert max(seen[1]) > 1176
+    for n in (2, 3, 4):
+        large = [k for ks in seen[n] for k in ks]
+        assert max(large) == 2352 // n and any(len(set(ks)) > 1 for ks in seen[n] if 196 not in ks)   # images draw independently
