@@ -109,6 +109,26 @@ def test_answer_tokens_after_the_closing_tag_are_the_direct_ones(rwkv, tok, answ
     assert think[-len(direct):] == direct and tok.decode(think) == '>It is below zero</think>' + answer + STOP
 
 
+def test_an_answer_cut_at_the_limit_is_not_ended(rwkv, tok):
+    """A long answer is cut at --max-answer-chars. What is left goes on, so the target has no stop: with one, whole screens written
+    out ended in the middle of a line. Where something follows it (a later turn, the message a picture is read again for), and in
+    an answer within the limit, the stop stays."""
+    model, long = make_model(rwkv, tok), 'def area(width, height):\n    return width * height\n'
+    fmt = SampleFormat(mc_shuffle=0.0, max_answer_chars=30)
+    row = dict(rows()[0], answer=long, kind='long')
+    item = fmt(row)
+    assert item['answer'] == long[:30]
+    assert model.loss_items([item])[0]['target'] == tok.encode('>') + tok.encode(long[:30])
+    assert model.loss_items([fmt(dict(row, answer='42'))])[0]['target'] == tok.encode('>') + tok.encode('42' + STOP)
+    assert model.loss_items([fmt(dict(row, think=THINK))])[0]['target'][-len(tok.encode(long[:30])):] == tok.encode(long[:30])
+    ends = tok.encode(long[:30] + STOP)
+    talk = model.loss_items([fmt(dict(row, turns=json.dumps([['And then?', long], ['And after that?', long]])))])[0]
+    assert talk['target'][1:] == ends and [talk['cont'][i:i + len(ends)] for i in range(len(talk['cont']))].count(ends) == 1
+    assert talk['cont'][-len(tok.encode(long[:30])):] == tok.encode(long[:30])
+    again = fmt(dict(row, history=json.dumps([['What is this?', long]])))
+    assert again['history'] == [('What is this?', long[:30])] and tok.decode(model.turn_ids(*again['history'][0])).endswith(long[:30].rstrip() + STOP)
+
+
 def test_think_prompt_is_the_generation_prompt(rwkv, tok):
     """What ``generate(think=True)`` prefills (the open block and the forced prefix) is the head of the training
     sequence of a row with thinking."""

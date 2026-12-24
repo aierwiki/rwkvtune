@@ -36,7 +36,7 @@ from PIL import Image
 from rwkvtune.models.rwkv7.image_context import ImageContext
 from rwkvtune.vision.reader import ReaderRecipe, VisionReaderRWKV, train
 from rwkvtune.vision.reader.data import (REREAD_MAX_IMAGES, SampleFormat, inline_options, prefetcher, reclean,
-                                         shuffle_options)
+                                        shuffle_options, text_tokens)
 from rwkvtune.vision.reader.model import CHUNK, clean_question, sample_images
 from rwkvtune.vision.reader.modules import Reader
 
@@ -522,6 +522,14 @@ def test_sample_format_reread_share_and_rows():
     assert always(dict(rows()[0], question=' \n\n '))['fmt'] == 'image_first'
     # the option needs image-first samples to choose from
     assert SampleFormat(1.0, 0.0, 2000, 1.0)(rows()[0]).get('fmt') is None
+
+
+def test_text_tokens_count_chinese_in_full():
+    """The token estimate that fills a micro-batch: a third of the characters, but a token for every Chinese one (a page of
+    small type written out was taken for a third of its size)."""
+    assert text_tokens('How many people are there?') == 26 // 3 and text_tokens() == 0
+    assert text_tokens('ab', 'cd') == 4 // 3   # added up first, as before
+    assert text_tokens('把这一段抄下来。') == 8 and text_tokens('订单 A-1024 已发货') == 5 + 8 // 3
 
 
 def test_reread_share_by_shard():

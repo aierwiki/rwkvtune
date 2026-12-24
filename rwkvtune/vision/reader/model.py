@@ -98,6 +98,12 @@ ASSISTANT = '\n\nAssistant: <think></think'
 ASSISTANT_THINK = '\n\nAssistant: <think'
 THINK_CLOSE = '</think>'
 STOP = '\n\n'
+
+
+class Cut(str):
+    """An answer that was cut at a length limit: it goes on, so no stop is trained after it (``target_ids``)."""
+
+
 SMALL_IMAGE_FEATURES = 400
 REREAD = 'reread'   # the re-read format: image first (read blind), then the image(s) once more, read with the question
 FOLLOWUP = 'followup'   # a later question about the image(s) of the conversation's first message, read again with it
@@ -500,12 +506,13 @@ class VisionReaderRWKV(nn.Module):
         the forced ">" of the direct format (an answer like "-5" is not merged into the tag as ">-" "5").
         think '' (not None): the open block is closed at once. The closing tag is encoded on its own after the
         forced ">", as rwkvserve's prompt with thinking on ends in that ">" and the model writes the tag next; the
-        direct format's "<think></think" has the tokens "></" instead, which such a prompt never contains."""
+        direct format's "<think></think" has the tokens "></" instead, which such a prompt never contains.
+        An answer that was cut at a length limit (``Cut``) gets no stop: it would teach to end in the middle of a line."""
         # prefix encoded on its own, exactly as generation forces it
         prefix = self.tok.encode(self.recipe.answer_prefix)
         if think is not None:
             prefix = prefix + self.tok.encode(think + THINK_CLOSE)
-        return prefix + self.tok.encode(answer + STOP)
+        return prefix + self.tok.encode(str(answer) if isinstance(answer, Cut) else answer + STOP)
 
     # ---------------------------------------------------------------- reader
     def _question_ids(self, questions):
@@ -680,7 +687,7 @@ class VisionReaderRWKV(nn.Module):
             if fmt == FOLLOWUP:   # the images' own message and its answer
                 (q0, a0), history, fmt = history[0], history[1:], None
                 message(q0, 'image_first' if it.get('blind') else None)
-                first = (len(ids), self.target_ids(a0))
+                first = (len(ids), self.target_ids(str(a0)))   # (the next message follows: always with its stop)
                 ids += first[1]
             for q, a in history:
                 ids += self.turn_ids(q, a)
@@ -864,7 +871,7 @@ class VisionReaderRWKV(nn.Module):
             think = b.get('think') or ('' if b.get('think_open') else None)   # None: the closed, empty block
             first = None if turns else think   # the thinking belongs to the sample's last answer
             it = {'question': b['question'], 'has_image': bool(sample_images(b)), 'n_images': len(sample_images(b)),
-                  'target': self.target_ids(b['answer'], first), 'fmt': b.get('fmt')}
+                  'target': self.target_ids(str(b['answer']) if turns else b['answer'], first), 'fmt': b.get('fmt')}
             if first is not None:
                 it['think'] = True
             if b.get('history'):
@@ -877,7 +884,7 @@ class VisionReaderRWKV(nn.Module):
                     th = think if n == len(turns) - 1 else None
                     u = self.tok.encode('User: ' + clean_question(q2)) + list(self.ids_asst if th is None
                                                                              else self.ids_asst_think)
-                    a = self.target_ids(a2, th)
+                    a = self.target_ids(a2 if n == len(turns) - 1 else str(a2), th)
                     cont += u + a
                     cmask += [0] * len(u) + [1] * len(a)
                 it['cont'], it['cont_mask'] = cont, cmask

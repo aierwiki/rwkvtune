@@ -74,7 +74,7 @@ import torch
 from PIL import Image
 
 from ..processing import rgb_on_ground
-from .model import FOLLOWUP, LARGEST_IMAGE_FEATURES, REREAD, clean_question, multi_k, pick_k, readings
+from .model import FOLLOWUP, LARGEST_IMAGE_FEATURES, REREAD, Cut, clean_question, multi_k, pick_k, readings
 
 
 MC_SUFFIX = "\nAnswer with the option's letter from the given choices directly."
@@ -392,6 +392,16 @@ class SystemMessages:
             item['system'] = rng.choice(self.texts)
 
 
+_WIDE = re.compile('[\u2e80-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff00-\uff60]')
+
+
+def text_tokens(*texts):
+    """About how many tokens the texts have together: a third of their characters, those of Chinese, Japanese and Korean
+    (a token each or more) counted in full."""
+    wide = sum(len(_WIDE.findall(t)) for t in texts)
+    return wide + (sum(map(len, texts)) - wide) // 3
+
+
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
@@ -443,6 +453,10 @@ class SampleFormat:
         item.update(question=qas[at][0], answer=qas[at][1], history=qas[:at], blind=item.get('fmt') in ('image_first', REREAD),
                     fmt=FOLLOWUP)
 
+    def within(self, answer):
+        """An answer up to the length limit; a longer one is cut there, which its type says (``Cut``): no stop follows it."""
+        return answer if len(answer) <= self.max_answer_chars else Cut(answer[:self.max_answer_chars])
+
     def __call__(self, r, rng=random):
         """One parquet row -> one training item, or None if an image does not decode. Rows with several images
         (column images) give items with 'images' (list of PIL), the others items with 'image'."""
@@ -458,7 +472,7 @@ class SampleFormat:
             qas = [shuffle_options(q, a) if len(a) == 1 and a.isupper() and rng.random() < self.mc_shuffle else (q, a)
                    for q, a in qas]
             r = dict(r, question=qas[0][0], answer=qas[0][1], turns=json.dumps(qas[1:], ensure_ascii=False))
-        q, a = reclean(r['question']), r['answer'][:self.max_answer_chars]
+        q, a = reclean(r['question']), self.within(r['answer'])
         think = (r.get('think') or '').strip()[:self.max_answer_chars]
         if r.get('kind') == 'mc':
             if not think and rng.random() < self.mc_shuffle:   # a thinking text names the options as they stand
@@ -472,9 +486,9 @@ class SampleFormat:
         if (r.get('system') or '').strip():
             item['system'] = r['system'].strip()
         if r.get('history'):   # the conversation before the images' message
-            item['history'] = [(reclean(q1), a1[:self.max_answer_chars]) for q1, a1 in json.loads(r['history'])]
+            item['history'] = [(reclean(q1), self.within(a1)) for q1, a1 in json.loads(r['history'])]
         if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
-            item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
+            item['turns'] = [(reclean(q2), self.within(a2)) for q2, a2 in json.loads(r['turns'])]
         if think:   # the reasoning before the (last) answer: trained with the think block open
             item['think'] = think
         elif r.get('think_open'):   # the think block open, and closed at once
@@ -683,14 +697,14 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
         item['prep'] = prep
         turns = (item.get('turns') or []) + (item.get('history') or [])
         k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
-        item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
-                       + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
-                       + (len(item.get('think', '')) + len(item.get('system', ''))) // 3)
+        item['est'] = (text_tokens(item['question']) + k_tokens + extra_k * len(ims) + text_tokens(item['answer']) + 24
+                       + text_tokens(*(x for turn in turns for x in turn)) + 16 * len(turns)
+                       + text_tokens(item.get('think', ''), item.get('system', '')))
         # re-read: every image segment once more (its K, the second look, "\n<image>" + "</image>": 7 tokens)
         # and the question once more
         item['est'] += (readings(item.get('fmt')) - 1) * (
             (item['K'] if len(ims) == 1 else sum(item['K'])) + (extra_k + 7) * len(ims)
-            + len(item['question']) // 3)
+            + text_tokens(item['question']))
         return item
 
     ended = threading.Event()   # the feed was closed or dropped: its workers end, and draw no more random numbers
