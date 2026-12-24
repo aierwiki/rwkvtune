@@ -460,6 +460,11 @@ def test_turns_about_other_things():
     fmt(row(1, q='Write it out.', answer='x' * 700), rng)
     assert fmt(row(1, q='Other?'), rng)['history'] == [('What is the total of item 0?', '0')]
 
+    # one with a system message has turns before it, and is nobody's turn itself
+    it = fmt(row(1, q='Click it.', system='Tools: []'), rng)
+    assert it['system'] == 'Tools: []' and it['history'] and set(it['history']) <= {('What is the total of item 0?', '0'), ('Other?', '0')}
+    assert all('Click it.' not in [q for q, _ in fmt(row(1, q=q), rng)['history']] for q in ('Other?', 'What is the total of item 0?') * 9)
+
     # several questions in one conversation keep their order after it; one that is a message after its question has it before both
     it = fmt(row(3, kind='short'), rng)
     assert len(it['turns']) == 2 and it['history'] == [('Other?', '0')]

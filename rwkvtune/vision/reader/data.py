@@ -353,7 +353,8 @@ class Unrelated:
     things until now. The turns are first questions with their answers from the latest `keep` rows (the stream is shuffled, so
     they are a sample of the mix), short ones (`longest` characters together); never the sample's own question. A follow-up question
     has them after the images' own message, when its questions are independent ones (kind 'multi'); a row of kind 'talk' refers to
-    the turns it has and is left alone."""
+    the turns it has and is left alone. A row with a system message is in nobody else's conversation: its answer, a function call
+    say, is right with that message only."""
 
     def __init__(self, share, most=3, keep=256, longest=600):
         self.share, self.most, self.longest = share, most, longest
@@ -364,7 +365,7 @@ class Unrelated:
         follow, own = item.get('fmt') == FOLLOWUP, clean_question(r['question'])
         with self.lock:
             others = [t for t in dict(self.latest).items() if t[0] != own]   # no question twice
-            if own and r['answer'].strip() and len(own) + len(r['answer']) <= self.longest:
+            if own and r['answer'].strip() and not (r.get('system') or '').strip() and len(own) + len(r['answer']) <= self.longest:
                 self.latest.append((own, r['answer']))
         if rng.random() >= self.share or follow and r.get('kind') != 'multi':
             return
