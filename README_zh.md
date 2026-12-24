@@ -209,7 +209,7 @@ adapter = trainer.save_model()  # output_vision/final/adapter.pt
 
 `rwkvtune.vision.reader` 为冻结的 RWKV-7 训练一个“先读问题再看图”的读图器：RWKV 和 Qwen3.5 视觉塔的参数都不动，不带图时输出与原模型逐位相同。安装 `pip install -e '.[vision]'`。
 
-数据是 Parquet，每行至少三列：`image`（图片文件的字节）、`question`、`answer`。可选列：`images`（一条消息里的多张图，字节列表）、`turns`（同一张图的后续问答，`[[问, 答], ...]` 的 JSON）、`think`（答案之前的思考）、`kind`（选择题写 `mc`，训练时会打乱选项）。
+数据是 Parquet，每行至少三列：`image`（图片文件的字节）、`question`、`answer`。可选列：`images`（一条消息里的多张图，字节列表）、`turns`（同一张图的后续问答，`[[问, 答], ...]` 的 JSON）、`think`（答案之前的思考）、`kind`（选择题写 `mc`，训练时会打乱选项）、`system`（系统消息；教函数调用的行把函数清单写在这里）、`history`（带图那条消息之前的对话，`[[问, 答], ...]` 的 JSON，只有文字）。答案超过 `--max-answer-chars`（2,000 字符）的部分会截掉，这样的行不会教模型“到此为止”。
 
 ```bash
 # 从一个完整的模型目录接着训练：基座、视觉塔、读图器权重和输入格式都从目录里取，命令行写了的选项优先

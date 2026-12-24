@@ -230,7 +230,7 @@ trainer.train()
 
 `rwkvtune.vision.reader` trains a reader for a frozen RWKV-7 that reads the question before it looks at the image: the weights of the RWKV and of the Qwen3.5 vision tower stay as they are, and without an image the output is bit-identical to the original model's. Install with `pip install -e '.[vision]'`.
 
-The data are Parquet files with at least three columns: `image` (the bytes of an image file), `question` and `answer`. Optional: `images` (several images of one message, a list of bytes), `turns` (later questions about the same image, JSON of `[[question, answer], ...]`), `think` (the reasoning before the answer), `kind` (`mc` for multiple choice: the options are shuffled in training).
+The data are Parquet files with at least three columns: `image` (the bytes of an image file), `question` and `answer`. Optional: `images` (several images of one message, a list of bytes), `turns` (later questions about the same image, JSON of `[[question, answer], ...]`), `think` (the reasoning before the answer), `kind` (`mc` for multiple choice: the options are shuffled in training), `system` (a system message; rows that teach function calls have the list of the functions in it), `history` (the conversation before the images' message, JSON of `[[question, answer], ...]`, text only). An answer longer than `--max-answer-chars` (2,000) is cut there, and the end of such a row is not taught as the end of an answer.
 
 ```bash
 # go on from the directory of a complete model: its RWKV weights, vision tower, reader weights and input format; options given here win
