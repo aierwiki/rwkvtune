@@ -8,6 +8,10 @@ the image; every draw asks them in a new random order (so another one is the fir
 kind 'talk' (2026-12-24): a conversation; a later question may lean on what was said before ("And in 2020?").
 System message (2026-12-24): optional column system (str; empty or null: none), the text that stands before the conversation,
 an agent's instructions and the functions it may call, say; the answer can then be such a call (``call``).
+Earlier turns (2026-12-25): optional column history (JSON list of [question, answer]; empty or null: none), the conversation
+before the message with the images, text only and not trained: what an agent has been asked and has done until now, say. With
+the recipe's ``context`` the reader is given it. Such a row's question may lean on them, so it is asked as it is: no earlier
+turn of other samples, not among other images, not as a follow-up.
 Several images in one user message (agent screenshots, say): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
@@ -354,7 +358,7 @@ class Unrelated:
     they are a sample of the mix), short ones (`longest` characters together); never the sample's own question. A follow-up question
     has them after the images' own message, when its questions are independent ones (kind 'multi'); a row of kind 'talk' refers to
     the turns it has and is left alone. A row with a system message is in nobody else's conversation: its answer, a function call
-    say, is right with that message only."""
+    say, is right with that message only; nor is one with earlier turns of its own (column history), which stay next to it."""
 
     def __init__(self, share, most=3, keep=256, longest=600):
         self.share, self.most, self.longest = share, most, longest
@@ -365,7 +369,8 @@ class Unrelated:
         follow, own = item.get('fmt') == FOLLOWUP, clean_question(r['question'])
         with self.lock:
             others = [t for t in dict(self.latest).items() if t[0] != own]   # no question twice
-            if own and r['answer'].strip() and not (r.get('system') or '').strip() and len(own) + len(r['answer']) <= self.longest:
+            if own and r['answer'].strip() and not (r.get('system') or '').strip() and not r.get('history') \
+                    and len(own) + len(r['answer']) <= self.longest:
                 self.latest.append((own, r['answer']))
         if rng.random() >= self.share or follow and r.get('kind') != 'multi':
             return
@@ -460,6 +465,8 @@ class SampleFormat:
             item['images'] = ims
         if (r.get('system') or '').strip():
             item['system'] = r['system'].strip()
+        if r.get('history'):   # the conversation before the images' message
+            item['history'] = [(reclean(q1), a1[:self.max_answer_chars]) for q1, a1 in json.loads(r['history'])]
         if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
             item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
         if think:   # the reasoning before the (last) answer: trained with the think block open
@@ -471,7 +478,7 @@ class SampleFormat:
             if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
                     and clean_question(q):
                 item['fmt'] = REREAD      # ... and is read again once the question is known
-        if self.followup and item.get('turns') and not think and r.get('kind') in ('multi', 'talk') \
+        if self.followup and item.get('turns') and not item.get('history') and not think and r.get('kind') in ('multi', 'talk') \
                 and len(ims) <= REREAD_MAX_IMAGES and self.drawn(self.followup, r, rng):
             self.follow_up(item, r['kind'] == 'talk', rng)
         if self.think_open and not think and not item.get('think_open') and self.drawn(self.think_open, r, rng):
@@ -479,7 +486,7 @@ class SampleFormat:
         if self.multi_single and r.get('kind') == 'multi' and item.get('turns') and item.get('fmt') != 'image_first' \
                 and self.drawn(self.multi_single, r, rng):
             del item['turns']
-        if self.among and 'image' in item and item.get('fmt') != FOLLOWUP:
+        if self.among and 'image' in item and not item.get('history'):
             self.among(item, r, rng)
         if self.later:
             self.later(item, rng)

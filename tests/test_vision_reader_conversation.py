@@ -484,6 +484,29 @@ def test_turns_about_other_things():
     assert it['fmt'] == FOLLOWUP and [number(q) for q, _ in it['history']] == list(range(len(it['history'])))
 
 
+def test_a_row_with_earlier_turns():
+    """Column history: the conversation before the message with the image, as it is; the row stays out of what is made of other rows."""
+    before = [['Open the  settings, then save.', SHOT], [result('OK'), call('click', {'x': 4, 'y': 5})]]
+    mine = dict(q=result('Clicked.') + '\nOpen the settings, then save.', answer=call('click', {'x': 7, 'y': 8}), history=json.dumps(before))
+    want = [('Open the  settings, then save.', SHOT), (result('OK'), call('click', {'x': 4, 'y': 5}))]
+    it = SampleFormat(0.0)(row(1, **mine), random.Random(1))
+    assert it['history'] == want and it['question'] == mine['q'] and it['answer'] == mine['answer'] and it.get('fmt') is None
+    for none in (None, '', '[]'):
+        assert not SampleFormat(0.0)(row(1, history=none), random.Random(1)).get('history')
+
+    # everything that could happen to it does: other turns come before its own, a system message; nothing else
+    rng = random.Random(3)
+    fmt = SampleFormat(0.0, among=parse_among(['1:3'], unnamed=0.5), followup=parse_multi_single(['1']), later=Later(1.0), unrelated=Unrelated(1.0),
+                       system=SystemMessages(1.0, ['x']))
+    for i in range(9):
+        fmt(row(1, q=f'Other {i}?'), rng)
+    for kind in ('short', 'multi', 'talk'):
+        it = fmt(row(3, kind=kind, **{**mine, 'history': json.dumps(before)}), rng)
+        assert it['history'][-2:] == want and 1 <= len(it['history'][:-2]) <= 3 and all(q.startswith('Other ') for q, _ in it['history'][:-2])
+        assert 'images' not in it and it.get('fmt') is None and it['system'] == 'x' and len(it['turns']) == 2
+    assert all(result('Clicked.') not in q for _ in range(30) for q, _ in fmt(row(1, q='Again?'), rng)['history'])   # nobody else's turn
+
+
 def test_system_messages(tmp_path):
     f = tmp_path / 'system.jsonl'
     f.write_text('"Be brief."\n\n"You are an agent.\\nTools:\\n[]"\n', encoding='utf-8')
