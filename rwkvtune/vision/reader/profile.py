@@ -476,6 +476,7 @@ def parse_args(argv=None):
     ap.add_argument('--boundary-lr-mult', type=float, default=1.0)
     ap.add_argument('--blind-frac', type=float, default=0.0)
     ap.add_argument('--reread-frac', type=float, default=0.0)
+    ap.add_argument('--reread-by', nargs='+', default=[], metavar='SHARE:REGEX', help='as the trainer\'s option')
     ap.add_argument('--reread-strip', type=int, default=0)
     ap.add_argument('--mc-shuffle', type=float, default=0.5)
     ap.add_argument('--think-open', nargs='+', default=[], metavar='SHARE:REGEX')
@@ -570,7 +571,8 @@ def main(argv=None):
     if not files:
         sys.exit(f'profile: no parquet files match {args.data!r}')
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
-                       parse_think_open(args.think_open), parse_multi_single(args.multi_single))
+                       parse_think_open(args.think_open), parse_multi_single(args.multi_single),
+                       reread_by=parse_multi_single(args.reread_by))
     raw = prefetcher(iter(ShardStream(files, seed=args.seed)), model.tower, fmt, args.token_budget,
                      workers=args.workers, extra_k=args.two_look,
                      dense_re=re.compile(args.dense_k) if args.dense_k else None,

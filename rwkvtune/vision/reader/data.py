@@ -396,6 +396,9 @@ class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
     image-first sample, only when it is nonzero: with 0 every draw, and so the stream, is the one without it).
+    reread_by: [(share, compiled pattern)] (--reread-by): the share in place of reread_frac for the shards whose name a
+    pattern finds (the first one that does counts). Pages to be copied word for word want 1: a page of small type cannot be
+    kept in mind by a reader that does not know yet what it will be asked, so read once and blind they only teach to invent.
     think_open: [(share, compiled pattern)] (--think-open): of the direct rows whose shard name a pattern finds (the
     first one that does counts), that share is asked with thinking on: the think block open, and closed at once, as
     a row with the think_open column. The draw is the row's last one and only made for such rows.
@@ -412,21 +415,24 @@ class SampleFormat:
     system: a ``SystemMessages`` (--system), the last thing that happens to a sample; None: no draw is made for it."""
 
     def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=(),
-                 among=None, followup=(), later=None, unrelated=None, system=None):
+                 among=None, followup=(), later=None, unrelated=None, system=None, reread_by=()):
         self.among, self.followup, self.later, self.unrelated = among, tuple(followup or ()), later, unrelated
         self.system = system
         self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
-        self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
+        self.reread_frac, self.reread_by, self.think_open = reread_frac, tuple(reread_by or ()), tuple(think_open or ())
+
+    @staticmethod
+    def share(shares, r, default=None):
+        """The share of the first pattern that finds the name of a row's shard."""
+        name = os.path.basename(r.get('_file') or '')
+        return next((share for share, pattern in shares if pattern.search(name)), default)
 
     @staticmethod
     def drawn(shares, r, rng):
         """Whether this draw of a row falls into the share of the first pattern that finds its shard's name."""
-        name = os.path.basename(r.get('_file') or '')
-        for share, pattern in shares:
-            if pattern.search(name):
-                return rng.random() < share
-        return False
+        share = SampleFormat.share(shares, r)
+        return share is not None and rng.random() < share
 
     @staticmethod
     def follow_up(item, talk, rng=random):
@@ -475,7 +481,8 @@ class SampleFormat:
             item['think_open'] = True
         if self.blind_frac and rng.random() < self.blind_frac:
             item['fmt'] = 'image_first'   # the image arrives before the question; the reader does not see it
-            if self.reread_frac and rng.random() < self.reread_frac and len(ims) <= REREAD_MAX_IMAGES \
+            reread = self.share(self.reread_by, r, self.reread_frac)
+            if reread and rng.random() < reread and len(ims) <= REREAD_MAX_IMAGES \
                     and clean_question(q):
                 item['fmt'] = REREAD      # ... and is read again once the question is known
         if self.followup and item.get('turns') and not item.get('history') and not think and r.get('kind') in ('multi', 'talk') \
@@ -498,8 +505,8 @@ class SampleFormat:
 
 
 def parse_multi_single(specs):
-    """The "SHARE:REGEX" texts, or "SHARE" for every shard, of --multi-single and --followup, as SampleFormat's multi_single and
-    followup. 0 leaves shards out."""
+    """The "SHARE:REGEX" texts, or "SHARE" for every shard, of --multi-single, --followup and --reread-by, as SampleFormat's
+    multi_single, followup and reread_by. 0 leaves shards out."""
     out = []
     for spec in specs or ():
         share, _, pattern = spec.partition(':')

@@ -82,6 +82,8 @@ Cost per re-read sample: its image tokens (and image delimiters) twice in the an
 a second question pass and second-look pass per image; the token budget counts all of it (``data.prefetcher``).
 --blind-frac 0.4 --reread-frac 0.5: 20% of image samples are re-read, 20% image first, 60% question first. 0 (the
 default) draws nothing more: the sample stream is the one without the option.
+--reread-by SHARE:REGEX sets another share for the shards whose name REGEX finds, say 1 for pages that are copied word for
+word: read once and blind, a page of small type cannot be kept in mind, and its samples would only teach to invent.
 Strip order (2026-12-22): --reread-strip W lays the second reading of every re-read sample out in vertical strips of W
 columns instead of row by row (``modules.strip_order``; W = 1: column by column; each image of a several-image sample
 on its own grid), the reader's vectors and the sequence length unchanged. The checkpoint's recipe carries it
@@ -480,6 +482,9 @@ def parse_args(argv=None):
                          'image(s) read blind, the question, the image(s) read again with it, the question again '
                          '(rwkvserve\'s render(reread=True)); --blind-frac 0.4 --reread-frac 0.5: 20%% of image '
                          'samples')
+    ap.add_argument('--reread-by', nargs='+', default=[], metavar='SHARE:REGEX',
+                    help='for the shards whose name REGEX finds, this share in place of --reread-frac (1: their images '
+                         'are never read only before the question). Several: the first one that matches a shard counts')
     ap.add_argument('--reread-strip', type=int, default=None, metavar='W',
                     help='the second reading of the re-read samples in vertical strips of W columns, each strip row by '
                          'row (1: column by column). Default: 0 = off, row by row as every other reading, or with '
@@ -566,11 +571,15 @@ def parse_args(argv=None):
         ap.error('--rwkv and --qwen are required, or --init with the directory of a complete model')
     if not 0 <= args.reread_frac <= 1:
         ap.error('--reread-frac is a share, between 0 and 1')
-    if args.reread_frac and not args.blind_frac:
-        ap.error('--reread-frac re-reads image-first samples: it needs --blind-frac')
+    try:
+        parse_multi_single(args.reread_by)
+    except (ValueError, re.error) as e:
+        ap.error(f'--reread-by: {e}')
+    if (args.reread_frac or args.reread_by) and not args.blind_frac:
+        ap.error('--reread-frac and --reread-by re-read image-first samples: they need --blind-frac')
     if args.reread_strip is not None and args.reread_strip < 0:
         ap.error('--reread-strip is a number of columns, 0 (off) or more')
-    if args.reread_strip and not args.reread_frac and not own.get('reread_strip'):
+    if args.reread_strip and not (args.reread_frac or args.reread_by) and not own.get('reread_strip'):
         ap.error('--reread-strip orders the second reading of the re-read samples: it needs --reread-frac')
     try:
         parse_think_open(args.think_open)
@@ -620,8 +629,10 @@ def format_note(args):
             f'samples | reread {args.reread_frac:g} of those')
     if args.reread_frac:
         note += f' ({args.blind_frac * args.reread_frac:.1%} of image samples; both readings of an image use its one K)'
-        if args.reread_strip:
-            note += f' | second reading in strips of {args.reread_strip} columns'
+    if args.reread_by:
+        note += ' | reread share by shard: ' + ', '.join(args.reread_by)
+    if args.reread_strip and (args.reread_frac or args.reread_by):
+        note += f' | second reading in strips of {args.reread_strip} columns'
     if args.think_open:
         note += ' | asked with thinking on, nothing to think: ' + ', '.join(args.think_open)
     if args.multi_single:
@@ -831,7 +842,7 @@ def main(argv=None):
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
                        parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among, args.among_unnamed),
                        parse_multi_single(args.followup), Later(args.later) if args.later else None,
-                       parse_unrelated(args.unrelated), parse_system(args.system))
+                       parse_unrelated(args.unrelated), parse_system(args.system), parse_multi_single(args.reread_by))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     args.image_numbers = int(recipe.image_numbers)
     args.image_changes, args.context = recipe.image_changes, recipe.context

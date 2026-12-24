@@ -524,6 +524,21 @@ def test_sample_format_reread_share_and_rows():
     assert SampleFormat(1.0, 0.0, 2000, 1.0)(rows()[0]).get('fmt') is None
 
 
+def test_reread_share_by_shard():
+    """--reread-by: pages to be copied are never read only before the question; the others keep --reread-frac, draw for draw."""
+    by = train.parse_multi_single(['1:^letters', '0:^photo'])
+    fmt, plain = SampleFormat(1.0, 0.4, 2000, 0.5, reread_by=by), SampleFormat(1.0, 0.4, 2000, 0.5)
+    seen = {}
+    for name in ('letters-00003.parquet', 'photo-1.parquet', 'office-2.parquet', None):
+        row, a, b = dict(rows()[0], **({'_file': f'/data/{name}'} if name else {})), random.Random(5), random.Random(5)
+        seen[name] = got = [fmt(row, a).get('fmt') for _ in range(2000)]
+        if name in ('office-2.parquet', None):
+            assert got == [plain(row, b).get('fmt') for _ in range(2000)]
+    share = lambda name, f: seen[name].count(f) / 2000   # noqa: E731
+    assert abs(share('letters-00003.parquet', 'reread') - 0.4) < 0.04 and share('letters-00003.parquet', 'image_first') == 0
+    assert abs(share('photo-1.parquet', 'image_first') - 0.4) < 0.04 and share('photo-1.parquet', 'reread') == 0
+
+
 def test_token_estimate_counts_both_readings():
     random.seed(1)
     budget = 900
@@ -554,7 +569,10 @@ def test_flag_checks_and_log_line(capsys):
                                        'samples | reread 0.5 of those (20.0% of image samples; both readings of an '
                                        'image use its one K)')
     assert train.format_note(train.parse_args(base + ['--blind-frac', '0.4'])).endswith('| reread 0 of those')
-    for bad in (['--reread-frac', '0.5'], ['--blind-frac', '0.4', '--reread-frac', '1.5']):
+    by = train.parse_args(base + ['--blind-frac', '0.4', '--reread-frac', '0.5', '--reread-by', '1:^letters', '0.8:^web'])
+    assert train.format_note(by) == train.format_note(args) + ' | reread share by shard: 1:^letters, 0.8:^web'
+    for bad in (['--reread-frac', '0.5'], ['--blind-frac', '0.4', '--reread-frac', '1.5'], ['--reread-by', '1:^letters'],
+                ['--blind-frac', '0.4', '--reread-by', '1.2:^letters'], ['--blind-frac', '0.4', '--reread-by', 'letters']):
         with pytest.raises(SystemExit):
             train.parse_args(base + bad)
     assert '--reread-frac' in capsys.readouterr().err
