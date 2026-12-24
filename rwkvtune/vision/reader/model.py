@@ -472,6 +472,10 @@ class VisionReaderRWKV(nn.Module):
         return (self.tok.encode(('User: ' + clean_question(question)).rstrip()) + list(self.ids_asst)
                 + self.tok.encode(self.recipe.answer_prefix) + self.tok.encode(clean_question(answer) + STOP))
 
+    def system_ids(self, text):
+        """Token ids of a system message, which stands before everything else of a conversation."""
+        return self.tok.encode('System: ' + clean_question(text) + STOP)
+
     def context_ids(self, history):
         """What the reader is given of the conversation before an image's message: token ids of the earlier turns [(question,
         answer)] as text (``turn_ids``), the latest one and those before it while all of them stay within the recipe's
@@ -626,9 +630,10 @@ class VisionReaderRWKV(nn.Module):
     # ---------------------------------------------------------------- batch assembly
     def assemble(self, items, embeds, state, pad=True):
         """items: dicts with 'question', 'has_image', optional 'n_images' (default 1), 'fmt', 'target' ids,
-        'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask', 'history'
-        ([(question, answer)]: the turns before the message, text only; fmt 'followup': the images came with the first one, laid
-        out as an image-first message if 'blind', and its answer counts like the target).
+        'think' (True: the think block before the target is left open), multi-turn 'cont' / 'cont_mask', 'system' (the system
+        message, first of all; the reader is not given it), 'history' ([(question, answer)]: the turns before
+        the message, text only; fmt 'followup': the images came with the first one, laid out as an image-first
+        message if 'blind', and its answer counts like the target).
         embeds / state: one entry per image reading, in order (several per item with
         n_images > 1: one "\\n<image>" ... "</image>" segment each; fmt 'reread': 2 x n_images, every image blind,
         then every image read with the question; fmt 'followup': 2 x n_images, every image with the first turn, then
@@ -670,6 +675,8 @@ class VisionReaderRWKV(nn.Module):
                 ids.extend(post)
 
             history, fmt = list(it.get('history') or []), it.get('fmt')
+            if it.get('system'):
+                ids += self.system_ids(it['system'])
             if fmt == FOLLOWUP:   # the images' own message and its answer
                 (q0, a0), history, fmt = history[0], history[1:], None
                 message(q0, 'image_first' if it.get('blind') else None)
@@ -849,7 +856,8 @@ class VisionReaderRWKV(nn.Module):
         the earlier answers of a multi-turn sample stay direct. A sample with 'think_open' and no thinking is laid
         out the same way with nothing to think: the block is open and the target closes it at once.
         A sample with 'history' has turns before its question, text only and not trained; fmt 'followup': the images came with
-        the first of them, whose answer is trained as well (``assemble``)."""
+        the first of them, whose answer is trained as well (``assemble``). One with 'system' has that system message before
+        everything else, not trained either."""
         items = []
         for b in batch:
             turns = b.get('turns') or []
@@ -861,6 +869,8 @@ class VisionReaderRWKV(nn.Module):
                 it['think'] = True
             if b.get('history'):
                 it.update(history=b['history'], blind=b.get('blind'))
+            if b.get('system'):
+                it['system'] = b['system']
             if turns:   # multi-turn: later turns follow the first answer, text positions only
                 cont, cmask = [], []
                 for n, (q2, a2) in enumerate(turns):
@@ -877,7 +887,7 @@ class VisionReaderRWKV(nn.Module):
     def loss(self, batch, use_state=True, grad_ckpt=True, prepared=None, len_power=0.5, grids=None, turn_power=None,
              robust_loss=None):
         """batch: list of dicts {question, image (PIL or None) or images (list of PIL, several images in one user
-        message), answer, optional K, fmt, turns, history, blind, think, think_open (see ``loss_items``)}.
+        message), answer, optional K, fmt, turns, system, history, blind, think, think_open (see ``loss_items``)}.
         grids: precomputed ``tower_grids(batch, prepared)`` (then the tower is not run here).
         Loss per sample = sum of answer-token CE / n_tokens**len_power (turn_power, robust_loss: see ``answer_loss``);
         mean over the batch."""
@@ -903,7 +913,7 @@ class VisionReaderRWKV(nn.Module):
     @torch.no_grad()
     def prefill(self, item, embeds=None, state=None):
         """Stateful prefill of one sample (no right padding). item: {'question', 'has_image', optional 'n_images',
-        'fmt', 'history', 'blind', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer
+        'fmt', 'system', 'history', 'blind', 'think' (True: the think block is left open), 'target' (forced tokens, e.g. the answer
         prefix)}. embeds: one image's [K (+K2), C], or a list of them (one per image reading: two per image when fmt is
         'reread' or 'followup'); state: per state layer one image's vectors, or a list of them per reading.
         Returns (logits of the last position [V], RWKV state)."""
@@ -922,7 +932,7 @@ class VisionReaderRWKV(nn.Module):
     def generate(self, batch, max_new=32, use_state=True, think=False, think_new=256):
         """Greedy decoding with an RNN-mode state: one prefill per sample, then one batched step per token
         (the GPT-mode reference re-ran the whole prefix for every token). batch: list of {question, image or
-        images, optional fmt, history, blind, K}. Returns a list of strings (the answer after </think> when think)."""
+        images, optional fmt, system, history, blind, K}. Returns a list of strings (the answer after </think> when think)."""
         imgs = [b for b in batch if sample_images(b)]
         embeds, state = [], None
         if imgs:
@@ -941,7 +951,7 @@ class VisionReaderRWKV(nn.Module):
                 [layer[j] if n == 1 else layer[j:j + n] for layer in state]
             # think: leave the think block open: the frozen RWKV reasons in text first
             lg, s = self.prefill({'question': b['question'], 'has_image': has, 'fmt': b.get('fmt'), 'history': b.get('history'),
-                                  'blind': b.get('blind'), 'think': think, 'target': forced}, e, st)
+                                  'system': b.get('system'), 'blind': b.get('blind'), 'think': think, 'target': forced}, e, st)
             j += n
             logits.append(lg)
             states.append(s)

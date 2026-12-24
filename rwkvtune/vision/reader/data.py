@@ -6,6 +6,8 @@ kind ('mc' | 'short' | 'long' | 'multi' | 'talk'), optional turns (JSON list of 
 kind 'multi' (2026-12-22): the question and the turns are independent questions about
 the image; every draw asks them in a new random order (so another one is the first, the one the reading is done with).
 kind 'talk' (2026-12-24): a conversation; a later question may lean on what was said before ("And in 2020?").
+System message (2026-12-24): optional column system (str; empty or null: none), the text that stands before the conversation,
+an agent's instructions and the functions it may call, say; the answer can then be such a call (``call``).
 Several images in one user message (agent screenshots, say): optional column images (list of
 bytes, in order; image is then null). A row whose images list has one entry is an ordinary one-image sample. K of
 each image: ``model.multi_k`` (one single-image draw for the sample, split over its images).
@@ -48,6 +50,9 @@ With the recipe's ``context`` the reader is given the conversation before the me
 as text (``Unrelated``). With --followup and --later alone every conversation the reader is given is about its image, and it
 learns to look for what was said before: in a conversation that went on to another image, questions with an image of their own
 were answered 7 points worse than without the conversation.
+--system SHARE:FILE: a share of the samples that have no system message gets one of the FILE's (``SystemMessages``). Agents send
+one with every request, mostly with a list of functions; a reader that never met any answers as if they were not there: asked to
+click something on a screenshot, a model that calls the right function for text alone called none.
 """
 import collections
 import contextlib
@@ -369,6 +374,18 @@ class Unrelated:
             item['history'] = history[:follow] + some + history[follow:]
 
 
+class SystemMessages:
+    """--system: gives a share of the samples one of these system messages, those that have none of their own. The answers stay
+    what they are, so texts that list functions teach to answer in words what is only a question."""
+
+    def __init__(self, share, texts):
+        self.share, self.texts = share, tuple(texts)
+
+    def __call__(self, item, rng=random):
+        if not item.get('system') and rng.random() < self.share:
+            item['system'] = rng.choice(self.texts)
+
+
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
@@ -385,11 +402,13 @@ class SampleFormat:
     followup: [(share, compiled pattern)] (--followup): of the rows with several questions (kinds 'multi' and 'talk') whose shard
     name a pattern finds (the first one that does counts), that share asks a later one, the image read again with it
     (``follow_up``). later: a ``Later`` (--later), the last thing but one that happens to a sample; None: no draw is made for it.
-    unrelated: an ``Unrelated`` (--unrelated), the last thing that happens to a sample; None: no draw is made for it."""
+    unrelated: an ``Unrelated`` (--unrelated), the last thing but one that happens to a sample; None: no draw is made for it.
+    system: a ``SystemMessages`` (--system), the last thing that happens to a sample; None: no draw is made for it."""
 
     def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=(),
-                 among=None, followup=(), later=None, unrelated=None):
+                 among=None, followup=(), later=None, unrelated=None, system=None):
         self.among, self.followup, self.later, self.unrelated = among, tuple(followup or ()), later, unrelated
+        self.system = system
         self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
@@ -438,6 +457,8 @@ class SampleFormat:
         if len(ims) > 1:
             del item['image']
             item['images'] = ims
+        if (r.get('system') or '').strip():
+            item['system'] = r['system'].strip()
         if r.get('turns'):   # multi-turn rows: later [question, answer] pairs about the same image
             item['turns'] = [(reclean(q2), a2[:self.max_answer_chars]) for q2, a2 in json.loads(r['turns'])]
         if think:   # the reasoning before the (last) answer: trained with the think block open
@@ -463,6 +484,8 @@ class SampleFormat:
             self.later(item, rng)
         if self.unrelated:
             self.unrelated(item, r, rng)
+        if self.system:
+            self.system(item, rng)
         return item
 
 
@@ -494,6 +517,24 @@ def parse_unrelated(spec):
     if not 0 <= share <= 1 or most < 1:
         raise ValueError(f'{spec!r}: a share from 0 to 1, and at least one turn')
     return Unrelated(share, most) if share else None
+
+
+def parse_system(spec):
+    """'SHARE:FILE' (--system) -> ``SystemMessages`` of the texts of FILE, a JSON string a line; None without one."""
+    if not spec:
+        return None
+    share, colon, path = str(spec).partition(':')
+    try:
+        share = float(share)
+    except ValueError:
+        colon = ''
+    if not colon or not path or not 0 <= share <= 1:
+        raise ValueError(f'{spec!r} is not SHARE:FILE, the share from 0 to 1')
+    with open(path, encoding='utf-8') as f:
+        texts = [json.loads(line) for line in f if line.strip()]
+    if not texts or not all(isinstance(t, str) and t.strip() for t in texts):
+        raise ValueError(f'{path}: a JSON string on every line is expected')
+    return SystemMessages(share, texts) if share else None
 
 
 def parse_among(specs, unnamed=0.0):
@@ -629,7 +670,7 @@ def prefetcher(rows, tower, fmt, token_budget, workers=8, pool=256, extra_k=0, d
         k_tokens = item['K'] if len(ims) == 1 else sum(item['K']) + 4 * len(ims)   # + "</image>\n<image>"
         item['est'] = (len(item['question']) // 3 + k_tokens + extra_k * len(ims) + len(item['answer']) // 3 + 24
                        + sum(len(q2) + len(a2) for q2, a2 in turns) // 3 + 16 * len(turns)
-                       + len(item.get('think', '')) // 3)
+                       + (len(item.get('think', '')) + len(item.get('system', ''))) // 3)
         # re-read: every image segment once more (its K, the second look, "\n<image>" + "</image>": 7 tokens)
         # and the question once more
         item['est'] += (readings(item.get('fmt')) - 1) * (

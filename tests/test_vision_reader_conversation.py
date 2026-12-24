@@ -10,6 +10,7 @@ to look for, the conversation before it does. Checked here:
 - the reader is given the conversation (``context_ids``: the latest turns, long texts cut) with the readings that have one and no
   others, and the mark of what is past; without the recipe's ``context`` the message alone;
 - from zero: the same model bit for bit where there is no conversation; a checkpoint resumes with it, keeps it, exports it;
+- a system message: first of all in every layout, not trained, not given to the reader; a row's own, or one of a file for a share;
 - the loader: which rows, which question, which history, turns about other things before a sample; nothing drawn without the options.
 
 Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_conversation.py
@@ -26,15 +27,15 @@ import torch.nn.functional as F
 from PIL import Image
 
 from rwkvtune.vision.reader import ReaderRecipe, export, load_reader, train
-from rwkvtune.vision.reader.data import (CHINESE, Later, SampleFormat, Unrelated, call, is_result, parse_among, parse_multi_single,
-                                         parse_unrelated, result)
+from rwkvtune.vision.reader.data import (CHINESE, Later, SampleFormat, SystemMessages, Unrelated, call, is_result, parse_among,
+                                         parse_multi_single, parse_system, parse_unrelated, prefetcher, result)
 from rwkvtune.vision.reader.model import FOLLOWUP, STOP, answer_loss
 
 import test_vision_reader_max_pixels as tiny
 from test_vision_reader import C, L, tiny_rwkv
 from test_vision_reader_boundary import BATCH, assembled, groups, log_of, make_model as boundary_model, trainer   # noqa: F401
 from test_vision_reader_look2_lora import loss_and_grads
-from test_vision_reader_max_pixels import load, same, tiny_qwen_dir, tiny_trainer   # noqa: F401
+from test_vision_reader_max_pixels import GridOnly, load, qwen_tower, same, take, tiny_qwen_dir, tiny_trainer   # noqa: F401
 
 SHOT = call('screenshot', {})
 TALK = [{'question': 'And Bo?', 'image': 0, 'answer': '7', 'K': 16, 'fmt': FOLLOWUP,
@@ -132,6 +133,26 @@ def test_first_reading_and_answer_are_those_of_the_question_alone(rwkv, tok):
     batch = TALK + BATCH   # next to other formats every sample keeps its own loss
     together = model.loss(batch, turn_power=0.5)[0].item()
     assert abs(together - sum(model.loss([b], turn_power=0.5)[0].item() for b in batch) / len(batch)) < 1e-2
+
+
+def test_a_system_message_stands_before_everything(rwkv, tok):
+    model = make_model(rwkv, tok, context=64, moved=True, boundary=True)
+    text = 'Be brief.\n\n\nTools:\n[\n{"name":"click"}\n]'
+    head = tok.encode('System: Be brief.\nTools:\n[\n{"name":"click"}\n]' + STOP)
+
+    def laid_out(b):
+        if b.get('image', 0) is None:
+            return model.assemble(model.loss_items([b]), [], None), []
+        return assembled(model, [b])[:2]
+    for b in [*TALK, *BATCH]:
+        (x, _, tgt, lens, idx), embeds = laid_out(b)
+        masks, at = model._tgt_masks, model._img_pos
+        (y, _, tgt1, lens1, idx1), embeds1 = laid_out(dict(b, system=text))
+        n = len(head)
+        assert idx1[0, :n].tolist() == head and lens1 == [lens[0] + n] and tgt1 == [(tgt[0][0] + n, tgt[0][1])]
+        assert idx1[0, n:lens1[0]].tolist() == idx[0, :lens[0]].tolist() and torch.equal(y[0, n:lens1[0]], x[0, :lens[0]])
+        assert model._tgt_masks == masks and model._img_pos == [[(s + n, k) for s, k in at[0]]]
+        assert all(torch.equal(e, e1) for e, e1 in zip(embeds, embeds1))       # the readings are the same
 
 
 def second_answer(model, b):
@@ -233,7 +254,7 @@ def test_from_zero_it_is_the_same_model(rwkv, tok):
 def test_generation_reads_the_conversation(rwkv, tok):
     """The greedy answer's first token is the argmax of the training sequence before the answer."""
     model = make_model(rwkv, tok, context=64, moved=True, boundary=True)
-    for b in TALK:
+    for b in [*TALK, dict(TALK[0], system='Be brief.'), dict(TALK[4], system='Be brief.')]:
         if b.get('image', 0) is None:
             x, ctx, tgt, lens, idx = model.assemble(model.loss_items([b]), [], None)
         else:
@@ -323,9 +344,9 @@ def test_export_and_initial_weights_carry_it(talks, rwkv, tok, tmp_path):
 
 def test_options():
     args = train.parse_args(tiny.BASE)
-    assert (args.context, args.context_lr_mult, args.followup, args.later, args.unrelated) == (0, 1.0, [], 0.0, None)
+    assert (args.context, args.context_lr_mult, args.followup, args.later, args.unrelated, args.system) == (0, 1.0, [], 0.0, None, None)
     for bad in (['--context', '5'], ['--context', '-1'], ['--later', '2'], ['--followup', '1.5:x'], ['--followup', '0.1:('],
-                ['--unrelated', '1.5'], ['--unrelated', '0.2:0'], ['--unrelated', '0.2:x']):
+                ['--unrelated', '1.5'], ['--unrelated', '0.2:0'], ['--unrelated', '0.2:x'], ['--system', '0.2'], ['--system', '0.2:/nowhere']):
         with pytest.raises(SystemExit):
             train.parse_args([*tiny.BASE, *bad])
     assert parse_unrelated(None) is None and parse_unrelated('0') is None
@@ -458,9 +479,37 @@ def test_turns_about_other_things():
     assert it['fmt'] == FOLLOWUP and [number(q) for q, _ in it['history']] == list(range(len(it['history'])))
 
 
+def test_system_messages(tmp_path):
+    f = tmp_path / 'system.jsonl'
+    f.write_text('"Be brief."\n\n"You are an agent.\\nTools:\\n[]"\n', encoding='utf-8')
+    fmt, rng = SampleFormat(0.0, blind_frac=0.4, reread_frac=0.5, system=parse_system(f'0.25:{f}')), random.Random(4)
+    got = collections.Counter(fmt(row(1), rng).get('system') for _ in range(4000))
+    assert set(got) == {None, 'Be brief.', 'You are an agent.\nTools:\n[]'} and 2900 < got[None] < 3100 and 0.8 < got['Be brief.'] / 500 < 1.2
+    fmt = SampleFormat(0.0, followup=parse_multi_single(['1']), unrelated=Unrelated(1.0), system=SystemMessages(1.0, ['x']))
+    assert fmt(row(1, system=' Mine. '), rng)['system'] == 'Mine.'              # a row's own stays
+    it = fmt(row(3), rng)
+    assert it['system'] == 'x' and it['fmt'] == FOLLOWUP
+    assert SampleFormat(0.0)(row(1, system='Mine.'), rng)['system'] == 'Mine.' and 'system' not in SampleFormat(0.0)(row(1, system=''), rng)
+    assert parse_system(None) is None and parse_system(f'0:{f}') is None
+    f.write_text('{"a": 1}\n')
+    for bad in ('0.2', f'2:{f}', f'x:{f}', f'0.2:{f}'):
+        with pytest.raises(ValueError):
+            parse_system(bad)
+
+
+def test_the_length_of_a_system_message_counts():
+    size = {}
+    for text in ('', 'word ' * 300):
+        feed = prefetcher(iter([row(1, system=text)] * 400), GridOnly(qwen_tower()), SampleFormat(0.0), 4000, workers=1, pool=4)
+        size[bool(text)] = min(x['est'] for x in take(feed, 20)[0])      # K is drawn: the smallest one
+        feed.close()
+    assert size[True] - size[False] == 1499 // 3
+
+
 def test_nothing_is_drawn_without_the_options():
     a, b = random.Random(5), random.Random(5)
-    x, y = SampleFormat(0.5, 0.4, reread_frac=0.5), SampleFormat(0.5, 0.4, reread_frac=0.5, followup=(), later=None, unrelated=None)
+    x, y = SampleFormat(0.5, 0.4, reread_frac=0.5), SampleFormat(0.5, 0.4, reread_frac=0.5, followup=(), later=None, unrelated=None,
+                                                                        system=None)
     rows = [row(4), row(1), row(3, kind='talk'), row(3, kind='short')]
     for r in rows * 20:
         x(r, a), y(r, b)
