@@ -10,7 +10,7 @@ to look for, the conversation before it does. Checked here:
 - the reader is given the conversation (``context_ids``: the latest turns, long texts cut) with the readings that have one and no
   others, and the mark of what is past; without the recipe's ``context`` the message alone;
 - from zero: the same model bit for bit where there is no conversation; a checkpoint resumes with it, keeps it, exports it;
-- the loader: which rows, which question, which history; nothing drawn without the options.
+- the loader: which rows, which question, which history, turns about other things before a sample; nothing drawn without the options.
 
 Run: PYTHONPATH=. python -m pytest tests/test_vision_reader_conversation.py
 """
@@ -26,7 +26,8 @@ import torch.nn.functional as F
 from PIL import Image
 
 from rwkvtune.vision.reader import ReaderRecipe, export, load_reader, train
-from rwkvtune.vision.reader.data import CHINESE, Later, SampleFormat, call, is_result, parse_among, parse_multi_single, result
+from rwkvtune.vision.reader.data import (CHINESE, Later, SampleFormat, Unrelated, call, is_result, parse_among, parse_multi_single,
+                                         parse_unrelated, result)
 from rwkvtune.vision.reader.model import FOLLOWUP, STOP, answer_loss
 
 import test_vision_reader_max_pixels as tiny
@@ -42,7 +43,8 @@ TALK = [{'question': 'And Bo?', 'image': 0, 'answer': '7', 'K': 16, 'fmt': FOLLO
          'history': [('What are they?', 'Two cats')]},
         {'question': '', 'image': 2, 'answer': 'B5', 'K': 12, 'fmt': 'image_first', 'history': [('How many dogs?', 'Please send it.')]},
         {'question': 'Function output:', 'image': 0, 'answer': '3', 'K': 16, 'history': [('Count them', SHOT)]},
-        {'question': 'Text only', 'image': None, 'answer': 'yes', 'history': [('Hi', 'Hello')]}]
+        {'question': 'Text only', 'image': None, 'answer': 'yes', 'history': [('Hi', 'Hello')]},
+        {'question': 'Who?', 'image': 1, 'answer': 'Ann', 'K': 9, 'history': [('Hi', 'Hello')], 'turns': [('When?', 'today')]}]
 
 
 @pytest.fixture(scope='module')
@@ -85,7 +87,9 @@ def test_layouts_token_by_token(rwkv, tok):
         enc('User: How many dogs?') + asst + enc('Please send it.' + STOP) + P + enc('User:') + image() + shut + asst + enc('B5' + STOP),
         enc('User: Count them') + asst + enc(SHOT + STOP)
         + P + enc('User: Function output:') + image() + shut + enc('\nFunction output:') + asst + enc('3' + STOP),
-        enc('User: Hi') + asst + enc('Hello' + STOP) + enc('User: Text only') + asst + enc('yes' + STOP)]
+        enc('User: Hi') + asst + enc('Hello' + STOP) + enc('User: Text only') + asst + enc('yes' + STOP),
+        enc('User: Hi') + asst + enc('Hello' + STOP) + P + enc('User: Who?') + image() + shut + enc('\nWho?') + asst + enc('Ann' + STOP)
+        + enc('User: When?') + asst + enc('today' + STOP)]
     assert next(j, None) is None and lens == [len(w) for w in want]
     for row, w in zip(idx.tolist(), want):
         assert row[:len(w)] == w and not any(row[len(w):])
@@ -93,7 +97,7 @@ def test_layouts_token_by_token(rwkv, tok):
     counted = []
     for row, (s, n), m in zip(idx.tolist(), tgt, model._tgt_masks):
         counted.append(tok.decode([t for t, c in zip(row[s:s + n], m or [1] * n) if c]))
-    assert counted == ['>5\n\n>7\n\n', '>Two cats\n\n>the left\n\n', '>B5\n\n', '>3\n\n', '>yes\n\n']
+    assert counted == ['>5\n\n>7\n\n', '>Two cats\n\n>the left\n\n', '>B5\n\n', '>3\n\n', '>yes\n\n', '>Ann\n\n>today\n\n']
     # inputs: prefix and delimiters of every message, the LoRA on every first look, state channel on all of every segment
     reader, i = model.reader, 0
     for row, spans in enumerate(model._img_pos):
@@ -107,7 +111,7 @@ def test_layouts_token_by_token(rwkv, tok):
             i += 1
         assert int(ctx.mask[row].sum()) == sum(k - k2 for _, k in spans)
         at = [p for p in range(lens[row]) if ids[p:p + 3] == P and (not spans or all(not s <= p < s + k for s, k in spans))]
-        assert len(at) == (0, 1, 2)[2 if row < 2 else 1 if row < 4 else 0]
+        assert len(at) == (2, 2, 1, 1, 0, 1)[row]
         for p in at:
             assert torch.equal(x[row, p:p + 3], reader.prefix)
 
@@ -319,10 +323,13 @@ def test_export_and_initial_weights_carry_it(talks, rwkv, tok, tmp_path):
 
 def test_options():
     args = train.parse_args(tiny.BASE)
-    assert (args.context, args.context_lr_mult, args.followup, args.later) == (0, 1.0, [], 0.0)
-    for bad in (['--context', '5'], ['--context', '-1'], ['--later', '2'], ['--followup', '1.5:x'], ['--followup', '0.1:(']):
+    assert (args.context, args.context_lr_mult, args.followup, args.later, args.unrelated) == (0, 1.0, [], 0.0, None)
+    for bad in (['--context', '5'], ['--context', '-1'], ['--later', '2'], ['--followup', '1.5:x'], ['--followup', '0.1:('],
+                ['--unrelated', '1.5'], ['--unrelated', '0.2:0'], ['--unrelated', '0.2:x']):
         with pytest.raises(SystemExit):
             train.parse_args([*tiny.BASE, *bad])
+    assert parse_unrelated(None) is None and parse_unrelated('0') is None
+    assert [(u.share, u.most) for u in map(parse_unrelated, ('0.2', '0.1:5'))] == [(0.2, 3), (0.1, 5)]
 
 
 # ------------------------------------------------------------------------------------------------- the loader
@@ -411,9 +418,49 @@ def test_with_images_of_other_rows():
     assert 'image' in it and it['fmt'] == FOLLOWUP
 
 
+def test_turns_about_other_things():
+    fmt, rng = SampleFormat(0.0, blind_frac=0.4, reread_frac=0.5, unrelated=parse_unrelated('0.25:2')), random.Random(4)
+    n, turns, forms = 0, collections.Counter(), collections.Counter()
+    for i in range(4000):
+        it = fmt(row(1, q=f'What is on page {i % 500}?'), rng)
+        said = it.get('history')
+        assert it['question'] == f'What is on page {i % 500}?' and it['answer'] == '0'
+        if said:
+            n += 1
+            turns[len(said)] += 1
+            forms[it.get('fmt')] += 1
+            assert len({q for q, _ in said}) == len(said) and it['question'] not in [q for q, _ in said]
+            assert all(q.startswith('What is on page ') and a == '0' for q, a in said)
+    assert 0.23 < n / 4000 < 0.27 and 0.45 < turns[1] / n < 0.55 and set(turns) == {1, 2} and set(forms) == {None, 'image_first', 'reread'}
+
+    # the same question again: never its own answer; a long one is nobody's turn before
+    fmt = SampleFormat(0.0, unrelated=Unrelated(1.0))
+    assert all('history' not in fmt(row(1), rng) for _ in range(9))
+    fmt(row(1, q='Write it out.', answer='x' * 700), rng)
+    assert fmt(row(1, q='Other?'), rng)['history'] == [('What is the total of item 0?', '0')]
+
+    # several questions in one conversation keep their order after it; one that is a message after its question has it before both
+    it = fmt(row(3, kind='short'), rng)
+    assert len(it['turns']) == 2 and it['history'] == [('Other?', '0')]
+    fmt = SampleFormat(0.0, later=Later(1.0), unrelated=Unrelated(1.0))
+    fmt(row(1, q='Other?'), rng)
+    it = fmt(row(1), rng)
+    assert it['history'][0] == ('Other?', '0') and it['history'][1][0] == 'What is the total of item 0?' and 'total' not in it['question']
+
+    # a follow-up: after the images' own message, and only when it does not lean on the turn before it
+    fmt = SampleFormat(0.0, followup=parse_multi_single(['1']), unrelated=Unrelated(1.0))
+    for r in [row(1, q=f'Other {i}?') for i in range(9)]:
+        fmt(r, rng)
+    it = fmt(row(3), rng)
+    assert it['fmt'] == FOLLOWUP and 'item' in it['history'][0][0] and it['history'][1][0].startswith('Other ')
+    assert 'item' in it['question'] and all('item' in q for q, _ in it['history'][1:] if not q.startswith('Other '))
+    it = fmt(row(3, kind='talk'), rng)
+    assert it['fmt'] == FOLLOWUP and [number(q) for q, _ in it['history']] == list(range(len(it['history'])))
+
+
 def test_nothing_is_drawn_without_the_options():
     a, b = random.Random(5), random.Random(5)
-    x, y = SampleFormat(0.5, 0.4, reread_frac=0.5), SampleFormat(0.5, 0.4, reread_frac=0.5, followup=(), later=None)
+    x, y = SampleFormat(0.5, 0.4, reread_frac=0.5), SampleFormat(0.5, 0.4, reread_frac=0.5, followup=(), later=None, unrelated=None)
     rows = [row(4), row(1), row(3, kind='talk'), row(3, kind='short')]
     for r in rows * 20:
         x(r, a), y(r, b)

@@ -124,7 +124,9 @@ Conversations (2026-12-24): --context N gives the reader about N tokens of the c
 message alone (``model.context_ids``; marked by a learned vector, ``modules.Reader.mark_past``, from zero, on resume as well, an
 optimizer group of its own, --context-lr-mult). "And in 2020?", or an image that comes as the result of a function called for an
 earlier question, says nothing about what to look for: read with that alone, short follow-up questions about a table were 35 %
-right, asked in full 99.6 %. --followup SHARE[:REGEX] and --later SHARE lay samples out as such conversations (``data`` docstring).
+right, asked in full 99.6 %. --followup SHARE[:REGEX] and --later SHARE lay samples out as such conversations (``data`` docstring);
+--unrelated SHARE[:MOST] puts turns about other things before a sample: without it the reader learns that whatever was said
+before is about its image.
 The recipe carries ``context``, rwkvserve follows; a checkpoint that has it keeps it whether or not the option is given.
 
 Learning rate: --lr-from S restarts the schedule at step S of a resumed run (--lr the new peak, --warmup and the
@@ -146,8 +148,8 @@ from rwkvtune.utils.background_save import BackgroundSaver, save_whole
 from rwkvtune.utils.overlap import BackwardThread
 from rwkvtune.utils.robust_loss import parse as parse_robust_loss
 
-from .data import (Later, SampleFormat, ShardStream, TowerAhead, expand_mix, parse_among, parse_multi_single, parse_size_jitter, parse_think_open, prefetcher,
-                   with_grids)
+from .data import (Later, SampleFormat, ShardStream, TowerAhead, expand_mix, parse_among, parse_multi_single, parse_size_jitter,
+                   parse_think_open, parse_unrelated, prefetcher, with_grids)
 from .model import FEATURE_PIXELS, ReaderRecipe, VisionReaderRWKV, load_reader, pixel_budget
 from .modules import Reader
 from .tower import Tower
@@ -489,6 +491,9 @@ def parse_args(argv=None):
                          'read again with it; of the shards whose name REGEX finds, the first one that does counts (default: off)')
     ap.add_argument('--later', type=float, default=0.0, metavar='SHARE',
                     help='this share of the samples gets its image a message after its question (default: 0)')
+    ap.add_argument('--unrelated', default=None, metavar='SHARE[:MOST]',
+                    help='this share of the samples comes later in a conversation about other things: one to MOST (3) turns of other '
+                         'rows, as text, before its message (default: off)')
     ap.add_argument('--max-answer-chars', type=int, default=2000)
     ap.add_argument('--ema', type=float, default=0.0, help='decay of the moving average of the reader weights')
     ap.add_argument('--save-every', type=int, default=200)
@@ -536,6 +541,10 @@ def parse_args(argv=None):
         ap.error(f'--followup: {e}')
     if not 0 <= args.later <= 1:
         ap.error('--later is a share, between 0 and 1')
+    try:
+        parse_unrelated(args.unrelated)
+    except ValueError as e:
+        ap.error(f'--unrelated: {e}')
     if args.context < 0 or 0 < args.context < 32:
         ap.error('--context is a number of tokens, 0 (off) or at least 32')
     if args.size_jitter is not None:
@@ -578,6 +587,8 @@ def format_note(args):
         note += ' | rows of several questions asked a later one, the image read again: ' + ', '.join(args.followup)
     if args.later:
         note += f' | {args.later:g} of the samples get the image a message after the question'
+    if args.unrelated:
+        note += f' | samples later in a conversation about other things (share[:most turns]): {args.unrelated}'
     if args.context:
         note += f' | the reader given {args.context} tokens of the conversation before the message'
     return note
@@ -764,7 +775,8 @@ def main(argv=None):
     model.reader.train()
     fmt = SampleFormat(args.mc_shuffle, args.blind_frac, args.max_answer_chars, args.reread_frac,
                        parse_think_open(args.think_open), parse_multi_single(args.multi_single), parse_among(args.among, args.among_unnamed),
-                       parse_multi_single(args.followup), Later(args.later) if args.later else None)
+                       parse_multi_single(args.followup), Later(args.later) if args.later else None,
+                       parse_unrelated(args.unrelated))
     args.reread_strip = recipe.reread_strip   # the one in effect: in the log line and the checkpoints' args
     args.image_numbers = int(recipe.image_numbers)
     args.image_changes, args.context = recipe.image_changes, recipe.context

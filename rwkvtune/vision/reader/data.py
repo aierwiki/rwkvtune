@@ -44,6 +44,10 @@ samples a turn or two as text, then the question. Both answers are trained, so a
 --later SHARE: a share of the samples gets the image a message after its question (``Later``), as an agent does that is asked
 something, takes a screenshot and is given it: the message with the image says nothing about what to look for.
 With the recipe's ``context`` the reader is given the conversation before the message in both.
+--unrelated SHARE[:MOST]: a share of the samples comes later in a conversation about other things, one to MOST turns of other rows
+as text (``Unrelated``). With --followup and --later alone every conversation the reader is given is about its image, and it
+learns to look for what was said before: in a conversation that went on to another image, questions with an image of their own
+were answered 7 points worse than without the conversation.
 """
 import collections
 import contextlib
@@ -339,6 +343,32 @@ class Later:
             item['fmt'] = 'image_first'
 
 
+class Unrelated:
+    """--unrelated: puts one to `most` turns of other rows, text only, before a sample's message: a conversation that was about other
+    things until now. The turns are first questions with their answers from the latest `keep` rows (the stream is shuffled, so
+    they are a sample of the mix), short ones (`longest` characters together); never the sample's own question. A follow-up question
+    has them after the images' own message, when its questions are independent ones (kind 'multi'); a row of kind 'talk' refers to
+    the turns it has and is left alone."""
+
+    def __init__(self, share, most=3, keep=256, longest=600):
+        self.share, self.most, self.longest = share, most, longest
+        self.latest, self.lock = collections.deque(maxlen=keep), threading.Lock()   # (question, answer)
+
+    def __call__(self, item, r, rng=random):
+        """item: the sample of row r, changed in place when the draw falls on it; whatever else is done to a sample is done before."""
+        follow, own = item.get('fmt') == FOLLOWUP, clean_question(r['question'])
+        with self.lock:
+            others = [t for t in dict(self.latest).items() if t[0] != own]   # no question twice
+            if own and r['answer'].strip() and len(own) + len(r['answer']) <= self.longest:
+                self.latest.append((own, r['answer']))
+        if rng.random() >= self.share or follow and r.get('kind') != 'multi':
+            return
+        some = rng.sample(others, min(rng.randint(1, self.most), len(others)))
+        history = item.get('history') or []
+        if some:
+            item['history'] = history[:follow] + some + history[follow:]
+
+
 class SampleFormat:
     """Per-sample format choices made at load time (see the trainer's --mc-shuffle / --blind-frac / --reread-frac).
     reread_frac: the share of the image-first samples laid out in the re-read format instead (one more draw per
@@ -354,11 +384,12 @@ class SampleFormat:
     among: an ``Among`` (--among), the last thing but one that happens to a one-image sample; None: no draw is made for it.
     followup: [(share, compiled pattern)] (--followup): of the rows with several questions (kinds 'multi' and 'talk') whose shard
     name a pattern finds (the first one that does counts), that share asks a later one, the image read again with it
-    (``follow_up``). later: a ``Later`` (--later), the last thing that happens to a sample; None: no draw is made for it."""
+    (``follow_up``). later: a ``Later`` (--later), the last thing but one that happens to a sample; None: no draw is made for it.
+    unrelated: an ``Unrelated`` (--unrelated), the last thing that happens to a sample; None: no draw is made for it."""
 
     def __init__(self, mc_shuffle=0.5, blind_frac=0.0, max_answer_chars=2000, reread_frac=0.0, think_open=(), multi_single=(),
-                 among=None, followup=(), later=None):
-        self.among, self.followup, self.later = among, tuple(followup or ()), later
+                 among=None, followup=(), later=None, unrelated=None):
+        self.among, self.followup, self.later, self.unrelated = among, tuple(followup or ()), later, unrelated
         self.multi_single = tuple(multi_single or ())
         self.mc_shuffle, self.blind_frac, self.max_answer_chars = mc_shuffle, blind_frac, max_answer_chars
         self.reread_frac, self.think_open = reread_frac, tuple(think_open or ())
@@ -430,6 +461,8 @@ class SampleFormat:
             self.among(item, r, rng)
         if self.later:
             self.later(item, rng)
+        if self.unrelated:
+            self.unrelated(item, r, rng)
         return item
 
 
@@ -447,6 +480,20 @@ def parse_multi_single(specs):
             raise ValueError(f'{spec!r}: "SHARE" or "SHARE:REGEX" is expected, the share between 0 and 1')
         out.append((share, re.compile(pattern)))
     return out
+
+
+def parse_unrelated(spec):
+    """'SHARE[:MOST]' (--unrelated) -> an ``Unrelated``, or None without one."""
+    if not spec:
+        return None
+    share, _, most = str(spec).partition(':')
+    try:
+        share, most = float(share), int(most or 3)
+    except ValueError:
+        raise ValueError(f'{spec!r} is not SHARE[:MOST]') from None
+    if not 0 <= share <= 1 or most < 1:
+        raise ValueError(f'{spec!r}: a share from 0 to 1, and at least one turn')
+    return Unrelated(share, most) if share else None
 
 
 def parse_among(specs, unnamed=0.0):
