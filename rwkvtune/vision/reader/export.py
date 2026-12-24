@@ -8,6 +8,9 @@ Layout (config.json "model_type": "rwkv7_vision_reader"):
   vision_tower/          tower.safetensors (Qwen3.5 visual weights) + config.json + preprocessor_config.json
 
 python -m rwkvtune.vision.reader.export --ckpt runs/reader/last.pt --rwkv g1m-1.5b.pth --qwen Qwen3.5-0.8B/ --out out/
+
+--rwkv and --qwen also take the text_model/model.pth and the vision_tower/ of such a directory, and the trainer starts from
+the whole directory with --init (``as_checkpoint``).
 """
 import argparse
 import glob
@@ -64,8 +67,23 @@ def build_reader(cfg, state_layers):
     return reader
 
 
+def tower_weights(qwen_dir):
+    """The vision tower's weights of a Qwen3.5 directory, or of an exported directory's vision_tower/ (names already cut)."""
+    from safetensors.torch import load_file
+    tower = {}
+    for f in sorted(glob.glob(os.path.join(qwen_dir, '*.safetensors'))):
+        for k, v in load_file(f).items():
+            if k.startswith('model.visual.'):
+                tower[k[len('model.visual.'):]] = v
+            elif os.path.basename(f) == 'tower.safetensors':
+                tower[k] = v
+    if not tower:
+        raise ValueError(f'{qwen_dir} holds no weights of a Qwen3.5 vision tower')
+    return tower
+
+
 def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2, 5, 8, 11, 14, 17, 20, 23)):
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
     from transformers import AutoConfig
 
     ck = torch.load(ckpt, map_location='cpu', weights_only=False)
@@ -83,6 +101,7 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
     cfg = reader_config(sd, n_layer, d_rwkv, vcfg.out_hidden_size)
     reader = build_reader(cfg, state_layers)   # strict shape check before writing anything
     reader.load_state_dict(sd, strict=True)
+    tower = tower_weights(qwen_dir)
 
     os.makedirs(os.path.join(out, 'text_model'), exist_ok=True)
     os.makedirs(os.path.join(out, 'vision_tower'), exist_ok=True)
@@ -92,11 +111,6 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
     else:
         text_model = 'text_model/model.pth'
         shutil.copyfile(rwkv_path, os.path.join(out, text_model))
-    tower = {}
-    for f in sorted(glob.glob(os.path.join(qwen_dir, '*.safetensors'))):
-        for k, v in load_file(f).items():
-            if k.startswith('model.visual.'):
-                tower[k[len('model.visual.'):]] = v
     save_file(tower, os.path.join(out, 'vision_tower', 'tower.safetensors'))
     for name in ('config.json', 'preprocessor_config.json'):
         shutil.copyfile(os.path.join(qwen_dir, name), os.path.join(out, 'vision_tower', name))
@@ -127,6 +141,13 @@ def read_config(path):
 
 def resolve(path, rel):
     return rel if os.path.isabs(rel) else os.path.join(path, rel)
+
+
+def as_checkpoint(path):
+    """An exported directory in the form of a training checkpoint, for ``model.load_reader``: its reader weights and its recipe."""
+    from safetensors.torch import load_file
+    cfg = read_config(path)
+    return {'reader': load_file(resolve(path, cfg['reader'])), 'recipe': cfg['recipe'], 'step': (cfg.get('source') or {}).get('step')}
 
 
 def load_reader_parts(path, device='cpu'):

@@ -76,6 +76,7 @@ Passes per batch:
      to the residual stream there, image-position LoRA on the first look. Gradients reach the reader.
 """
 import math
+import os
 import random
 import re
 from dataclasses import asdict, dataclass
@@ -276,10 +277,13 @@ def reader_state_dict(ck, ema=True):
 
 
 def load_reader(model, path_or_ck, rank=0, ema=True):
-    """Load reader weights from a training checkpoint (path or dict). Enables the prefix, the image boundary vectors, the
-    comparison of images, the conversation before the message and the image-position LoRA when the checkpoint has them (or the
-    LoRA from zero when rank > 0 and it has none).
+    """Load reader weights from a training checkpoint (path or dict) or an exported directory. Enables the prefix, the image
+    boundary vectors, the comparison of images, the conversation before the message and the image-position LoRA when the
+    checkpoint has them (or the LoRA from zero when rank > 0 and it has none).
     Returns the dict."""
+    if not isinstance(path_or_ck, dict) and os.path.isdir(path_or_ck):
+        from .export import as_checkpoint
+        path_or_ck = as_checkpoint(path_or_ck)
     ck = path_or_ck if isinstance(path_or_ck, dict) else torch.load(
         path_or_ck, map_location=model.device, weights_only=False)
     sd = reader_state_dict(ck, ema)

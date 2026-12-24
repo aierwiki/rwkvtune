@@ -216,6 +216,37 @@ trainer = SFTTrainer(
 trainer.train()
 ```
 
+### Vision reader: training from scratch, or going on from a complete model
+
+`rwkvtune.vision.reader` trains a reader for a frozen RWKV-7 that reads the question before it looks at the image: the weights of the RWKV and of the Qwen3.5 vision tower stay as they are, and without an image the output is bit-identical to the original model's. Install with `pip install -e '.[vision]'`.
+
+The data are Parquet files with at least three columns: `image` (the bytes of an image file), `question` and `answer`. Optional: `images` (several images of one message, a list of bytes), `turns` (later questions about the same image, JSON of `[[question, answer], ...]`), `think` (the reasoning before the answer), `kind` (`mc` for multiple choice: the options are shuffled in training).
+
+```bash
+# go on from the directory of a complete model: its RWKV weights, vision tower, reader weights and input format; options given here win
+python -m rwkvtune.vision.reader.train --init ./reader-model --data 'my_data/*.parquet' --out runs/mine \
+    --steps 2000 --batch 16 --lr 2e-5 --ema 0.99 --grad-ckpt
+
+# from scratch
+python -m rwkvtune.vision.reader.train --rwkv rwkv7-g1m-1.5b.pth --qwen Qwen3.5-0.8B/ --data 'data/*.parquet@2,more/*.parquet' \
+    --out runs/r1 --steps 40000 --lora-rank 128 --prefix 16 --boundary --ema 0.999 --grad-ckpt
+
+# export a complete directory, which rwkvserve loads; --rwkv and --qwen may also be another directory's text_model/model.pth and vision_tower/
+python -m rwkvtune.vision.reader.export --ckpt runs/mine/last.pt --rwkv ./reader-model/text_model/model.pth \
+    --qwen ./reader-model/vision_tower --out ./my-model
+```
+
+`glob@N` is a sampling weight, `--resume` goes on from `<out>/last.pt`, and several GPUs run the same command under `torchrun`. Asking about an image in Python:
+
+```python
+from PIL import Image
+from rwkvtune.vision.reader.export import load_model
+
+model = load_model('./reader-model')
+sample = {'image': Image.open('photo.jpg').convert('RGB'), 'question': 'How many people are there?'}
+print(model.generate([sample], max_new=64)[0])                 # think=True: the reasoning first, the answer is returned
+```
+
 ### GRPO Training
 
 ```python

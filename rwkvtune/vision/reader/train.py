@@ -3,6 +3,12 @@
 python -m rwkvtune.vision.reader.train --rwkv rwkv7-g1m-1.5b.pth --qwen Qwen3.5-0.8B/ \\
     --data '/data/mix/*.parquet,/data/teacher/*.parquet@4' --out runs/r1 --steps 40000 --resume
 
+Going on from a complete model (a directory ``export`` wrote, e.g. a released one) with data of one's own: ``--init DIR``.
+The RWKV weights, the vision tower and the input format (resolution, second look, ...) are then the directory's, --rwkv and
+--qwen can be left out, and an option given on the command line wins over the directory's:
+
+python -m rwkvtune.vision.reader.train --init reader-model/ --data 'my_data/*.parquet' --out runs/mine --steps 2000 --batch 16 --lr 2e-5
+
 The checkpoint is ``<out>/last.pt``: reader, reader_ema, opt, step, args, recipe. Stops cleanly at --stop-at /
 --max-minutes and saves.
 
@@ -372,12 +378,31 @@ def order_groups(opt, reader):
                                   key=lambda g: next(i for i, p in enumerate(heads) if g['params'][0] is p))
 
 
+def init_options(argv):
+    """What --init stands for when it names an exported directory: {option: value} of its RWKV weights, its tower and the input
+    format its reader was trained on ({} for a training checkpoint or without --init). What follows the reader's weights
+    (LoRA, prefix, boundary vectors, comparison of images) is not an option here: ``load_reader`` brings it."""
+    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ap.add_argument('--init')
+    path = ap.parse_known_args(argv)[0].init
+    if not path or not os.path.isdir(path):
+        return {}
+    from .export import read_config, resolve
+    cfg = read_config(path)
+    r = ReaderRecipe(**cfg['recipe'])
+    return dict(rwkv=resolve(path, cfg['text_model']), qwen=resolve(path, cfg['vision_tower']), two_look=r.two_look_k,
+                question_after=int(r.question_after), lora_skip_second=int(r.lora_skip_second), look2_pass=int(r.look2_pass),
+                image_numbers=int(r.image_numbers), reread_strip=r.reread_strip or None, context=r.context,
+                min_pixels=r.min_pixels, max_pixels=r.max_pixels)
+
+
 def parse_args(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--data', required=True, help='comma-separated parquet globs, "glob@N" = sampling weight N')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--rwkv', required=True, help='official RWKV-7 .pth (or an rwkvtune model directory)')
-    ap.add_argument('--qwen', required=True, help='Qwen3.5-0.8B directory (the vision tower is taken from it)')
+    ap.add_argument('--rwkv', help='official RWKV-7 .pth (or an rwkvtune model directory); required without --init DIR')
+    ap.add_argument('--qwen', help='Qwen3.5-0.8B directory (the vision tower is taken from it); required without --init DIR')
     ap.add_argument('--steps', type=int, default=2000, help='length of the learning-rate schedule')
     ap.add_argument('--stop-at', type=int, default=0, help='stop at this step (the schedule still uses --steps)')
     ap.add_argument('--batch', type=int, default=64, help='samples per optimizer step')
@@ -502,7 +527,8 @@ def parse_args(argv=None):
     ap.add_argument('--log-every', type=int, default=10)
     ap.add_argument('--max-minutes', type=float, default=1e9)
     ap.add_argument('--resume', action='store_true', help='continue from <out>/last.pt when it exists')
-    ap.add_argument('--init', default=None, help='reader weights to start from (a training checkpoint)')
+    ap.add_argument('--init', default=None, help='reader weights to start from: a training checkpoint, or the directory of a '
+                    'complete model, whose RWKV weights, tower and input format are then the defaults')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--workers', type=int, default=8, help='image decoding / preprocessing threads')
     ap.add_argument('--pp', type=int, default=1,
@@ -514,14 +540,21 @@ def parse_args(argv=None):
     ap.add_argument('--pp-inflight', type=int, default=0,
                     help='micro-batches in flight in the pipeline (0 = 2 x --pp; 1 = one at a time); with more than '
                          'one, use --grad-ckpt: the stages before the last then recompute every micro-batch')
+    try:
+        own = init_options(argv)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        ap.error(f'--init: {e}')
+    ap.set_defaults(**own)
     args = ap.parse_args(argv)
+    if not args.rwkv or not args.qwen:
+        ap.error('--rwkv and --qwen are required, or --init with the directory of a complete model')
     if not 0 <= args.reread_frac <= 1:
         ap.error('--reread-frac is a share, between 0 and 1')
     if args.reread_frac and not args.blind_frac:
         ap.error('--reread-frac re-reads image-first samples: it needs --blind-frac')
     if args.reread_strip is not None and args.reread_strip < 0:
         ap.error('--reread-strip is a number of columns, 0 (off) or more')
-    if args.reread_strip and not args.reread_frac:
+    if args.reread_strip and not args.reread_frac and not own.get('reread_strip'):
         ap.error('--reread-strip orders the second reading of the re-read samples: it needs --reread-frac')
     try:
         parse_think_open(args.think_open)

@@ -197,6 +197,37 @@ adapter = trainer.save_model()  # output_vision/final/adapter.pt
 
 导出目录同时保存 `adapter.pt` 和 `adapter.json`。开启 `save_optimizer_state=True` 后，可用 `resume_from_checkpoint` 指向阶段目录或其中的 `trainer_state.ckpt`，在原数据和配方上续训优化器。仅需沿用权重时使用 `init_adapter`。训练设备可选 `cpu`、`mps` 或 `gpu`。视觉配方使用标准上下文训练。
 
+### 视觉读图器：从零训练，或从现成模型接着训练
+
+`rwkvtune.vision.reader` 为冻结的 RWKV-7 训练一个“先读问题再看图”的读图器：RWKV 和 Qwen3.5 视觉塔的参数都不动，不带图时输出与原模型逐位相同。安装 `pip install -e '.[vision]'`。
+
+数据是 Parquet，每行至少三列：`image`（图片文件的字节）、`question`、`answer`。可选列：`images`（一条消息里的多张图，字节列表）、`turns`（同一张图的后续问答，`[[问, 答], ...]` 的 JSON）、`think`（答案之前的思考）、`kind`（选择题写 `mc`，训练时会打乱选项）。
+
+```bash
+# 从一个完整的模型目录接着训练：基座、视觉塔、读图器权重和输入格式都从目录里取，命令行写了的选项优先
+python -m rwkvtune.vision.reader.train --init ./reader-model --data 'my_data/*.parquet' --out runs/mine \
+    --steps 2000 --batch 16 --lr 2e-5 --ema 0.99 --grad-ckpt
+
+# 从零训练
+python -m rwkvtune.vision.reader.train --rwkv rwkv7-g1m-1.5b.pth --qwen Qwen3.5-0.8B/ --data 'data/*.parquet@2,more/*.parquet' \
+    --out runs/r1 --steps 40000 --lora-rank 128 --prefix 16 --boundary --ema 0.999 --grad-ckpt
+
+# 导出成完整目录，rwkvserve 直接加载；--rwkv 和 --qwen 也可以指向另一个完整目录里的 text_model/model.pth 和 vision_tower/
+python -m rwkvtune.vision.reader.export --ckpt runs/mine/last.pt --rwkv ./reader-model/text_model/model.pth \
+    --qwen ./reader-model/vision_tower --out ./my-model
+```
+
+`glob@N` 是抽样倍数；`--resume` 从 `<out>/last.pt` 接着训；多卡用 `torchrun` 启动同一条命令。在 Python 里读图作答：
+
+```python
+from PIL import Image
+from rwkvtune.vision.reader.export import load_model
+
+model = load_model('./reader-model')
+sample = {'image': Image.open('photo.jpg').convert('RGB'), 'question': '图里有几个人？'}
+print(model.generate([sample], max_new=64)[0])                 # think=True：先思考，返回最后的答案
+```
+
 ### GRPO 训练
 
 ```python
