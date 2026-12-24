@@ -75,6 +75,8 @@ The GPU kernels are compiled when a machine uses them for the first time, a minu
 pip install "cuda-toolkit[nvcc]"
 ```
 
+On AMD cards the same kernels are built with ROCm's `hipcc`: install a ROCm build of PyTorch first; `cuda-toolkit` is not needed. The recurrence has its own code for them (models with head size 64), tested on a Radeon PRO W7900D (RDNA 3) with ROCm 10.0.
+
 ### Development Installation
 
 ```bash

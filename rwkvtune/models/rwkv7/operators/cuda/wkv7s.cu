@@ -7,10 +7,10 @@
 //   sa_i = sum_j a_j S_ij;   S_ij = S_ij w_j + v_i k_j + sa_i b_j;   y_i = sum_j S_ij r_j
 //   r w k v a b y: (B, T, H * N), the decay is exp(-exp(w));  state: fp32 (B, H, N, N), S before the first step, S after the last
 //
-// Two implementations with the same operations in the same order, so with the same bits (tests/test_wkv7s_kernel.py):
-//   plain      fp16, fp32, AMD, unusual head sizes, and the tests' reference (-DWKV7S_PLAIN)
-//   arranged   bf16 on NVIDIA, 1.1 to 2 times faster
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(WKV7S_PLAIN) && _N_ <= 64 && _N_ % 8 == 0
+// Two implementations with the same operations in the same order, on NVIDIA with the same bits (tests/test_wkv7s_kernel.py):
+//   plain      fp16, fp32, unusual head sizes, and the tests' reference (-DWKV7S_PLAIN)
+//   arranged   bf16, for NVIDIA 1.1 to 2 times faster, for AMD up to 1.6 times
+#if !defined(WKV7S_PLAIN) && _N_ <= 64 && _N_ % 8 == 0
 #define WKV7S_ARRANGED
 #include <cuda_bf16.h>
 #endif
@@ -68,20 +68,17 @@ __global__ void kernel_forward(const int B, const int T, const int C, const int 
 
 #ifdef WKV7S_ARRANGED
 
-// What costs time on these cards, and what is done about it:
-//   - A barrier and the loads behind it cost some 100 cycles: threads meet once per GROUP steps, not twice per step, and fetch
-//     from global memory one group ahead.
-//   - An SM serves one shared-memory load of a warp every two cycles, whatever its width up to 16 bytes: vectors are read four
-//     channels at a time.
-//   - The sums run over j one after the other (their order is part of the result), four cycles an addition: y and the next
-//     step's sa are summed side by side, right behind the update of S.
 #define EACH(i, n) _Pragma("unroll") for (int i = 0; i < (n); i++)
 using bf = __nv_bfloat16;
 typedef const bf * __restrict__ In;
 constexpr int GROUP = 4;
 
 __device__ __forceinline__ float up(bf u) { return __bfloat162float(u); }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ bf down(float u) { return __float2bfloat16(u); }   // to nearest even as well
+#else
 __device__ __forceinline__ bf down(float u) { return __float2bfloat16_rn(u); }
+#endif
 __device__ __forceinline__ float pack(bf x, bf y) { return __uint_as_float(__bfloat16_as_ushort(x) | __bfloat16_as_ushort(y) << 16); }
 __device__ __forceinline__ float low(float p) { return __uint_as_float(__float_as_uint(p) << 16); }
 __device__ __forceinline__ float high(float p) { return __uint_as_float(__float_as_uint(p) & 0xffff0000u); }
@@ -92,6 +89,94 @@ struct Vec {   // a head's channels
     __device__ __forceinline__ void get(int j, float* to) const { const float4 z = x[j / 4]; to[0] = z.x; to[1] = z.y; to[2] = z.z; to[3] = z.w; }
 };
 
+#if defined(__HIP_PLATFORM_AMD__)
+
+// What costs time on RDNA, and what is done about it (see wkv7_cuda.cu, where the same is done):
+//   - __syncthreads also waits for the stores to global memory and empties the cache of the compute unit: meet() orders shared
+//     memory alone, which is all these threads share, and once per GROUP steps.
+//   - Global memory answers after about as long as a step or two take: loads are made a group ahead.
+//   - The compiler would make all the shared-memory loads of a step at once and put the sums off to its end, and spill what no
+//     longer fits in the registers: a step goes through its channels a block at a time, one block of loads ahead of the sums.
+__device__ __forceinline__ void meet() { __barrier(__CLK_LOCAL_MEM_FENCE); }
+// x is ready here, and no load or store is moved across.
+__device__ __forceinline__ void stay(float& x) { __asm__ volatile("" : "+v"(x) :: "memory"); }
+
+// p, the same for all threads of a block, in scalar registers: or the compiler adds the thread's part to it first, once and for all,
+// and every pointer takes two vector registers.
+template <class F> __device__ __forceinline__ F* fixed(F* p) {
+    auto q = (__attribute__((address_space(1))) F*)p;   // still known to be global memory: other loads take the slower way
+    __asm__("" : "+s"(q)); return (F*)q;
+}
+
+// A thread holds a row of S. (Two rows, which take half as many shared-memory loads per head, gain little and only in large batches.)
+__global__ void __launch_bounds__(_N_) arranged_kernel(const int T, const int H, float* __restrict__ state, In r_, In w_, In k_, In v_, In a_, In b_, bf* __restrict__ y_) {
+    constexpr int C = _N_, BLOCK = 8;
+    __shared__ Vec W[2][GROUP], BK[2][GROUP], RA[2][GROUP], V[2][GROUP];   // two bf16 in a word: b and k, r and the next step's a
+    const int step = H * C; const unsigned i = threadIdx.x;
+    const long base = ((long)blockIdx.y * T * H + blockIdx.x) * C;
+    bf r[GROUP], w[GROUP], k[GROUP], v[GROUP], a[GROUP], b[GROUP];
+    auto fetch = [&](int t0) {
+        EACH(g, GROUP) {
+            const int t = min(t0 + g, T - 1); const long o = base + (long)t * step, next = base + (long)min(t + 1, T - 1) * step;
+            r[g] = fixed(r_ + o)[i]; w[g] = fixed(w_ + o)[i]; k[g] = fixed(k_ + o)[i]; v[g] = fixed(v_ + o)[i]; b[g] = fixed(b_ + o)[i]; a[g] = fixed(a_ + next)[i];
+        }
+    };
+    auto publish = [&](int slot) {
+        EACH(g, GROUP) { W[slot][g][i] = __expf(-__expf(up(w[g]))); V[slot][g][i] = up(v[g]); BK[slot][g][i] = pack(b[g], k[g]); RA[slot][g][i] = pack(r[g], a[g]); }
+    };
+    float s[C], sa = 0;
+    float4* const S = (float4*)(state + ((long)blockIdx.y * H + blockIdx.x) * C * C);
+    EACH(f, C / 4) { const float4 z = (S + f)[i * (C / 4)]; s[4 * f] = z.x; s[4 * f + 1] = z.y; s[4 * f + 2] = z.z; s[4 * f + 3] = z.w; }
+    {   // the first step's sa, through the vectors of the second slot
+        V[1][0][i] = up((a_ + base)[i]);
+        fetch(0);
+        meet();
+        EACH(c, C / BLOCK) {
+            float a0[BLOCK];
+            EACH(f, BLOCK / 4) V[1][0].get(c * BLOCK + 4 * f, a0 + 4 * f);
+            stay(sa);
+            EACH(f, BLOCK) sa = __fmaf_rn(a0[f], s[c * BLOCK + f], sa);
+        }
+        publish(0);
+        meet();
+    }
+    stay(sa);
+    if (T > GROUP) fetch(GROUP);
+    for (int t0 = 0, slot = 0; t0 < T; t0 += GROUP, slot ^= 1) {
+        if (t0) meet();
+        if (t0 + GROUP < T) { publish(slot ^ 1); stay(sa); fetch(t0 + 2 * GROUP); }   // not both groups in registers at once
+#pragma unroll 1
+        for (int g = 0; g < GROUP; g++) {
+            if (t0 + g == T) break;
+            float wj[2][BLOCK], bk[2][BLOCK], ra[2][BLOCK], y = 0, sn = 0;   // sn: the next step's sa
+            const float vi = V[slot][g][i];
+            auto read = [&](int c) { EACH(f, BLOCK / 4) { const int j = 4 * f, at = c * BLOCK + j; W[slot][g].get(at, wj[c & 1] + j); BK[slot][g].get(at, bk[c & 1] + j); RA[slot][g].get(at, ra[c & 1] + j); } };
+            read(0);
+            EACH(c, C / BLOCK) {
+                if (c + 1 < C / BLOCK) read(c + 1);
+                stay(y); stay(sn);
+                EACH(f, BLOCK) {
+                    const int j = c * BLOCK + f;
+                    const float ww = wj[c & 1][f], bb = low(bk[c & 1][f]), kk = high(bk[c & 1][f]), rr = low(ra[c & 1][f]), aa = high(ra[c & 1][f]);
+                    s[j] = __fmaf_rn(sa, bb, __fmaf_rn(s[j], ww, vi * kk));
+                    y = __fmaf_rn(s[j], rr, y); sn = __fmaf_rn(aa, s[j], sn);
+                }
+            }
+            fixed(y_ + base + (long)(t0 + g) * step)[i] = down(y); sa = sn;
+        }
+    }
+    EACH(f, C / 4) (S + f)[i * (C / 4)] = make_float4(s[4 * f], s[4 * f + 1], s[4 * f + 2], s[4 * f + 3]);
+}
+
+#else   // for NVIDIA
+
+// What costs time on these cards, and what is done about it:
+//   - A barrier and the loads behind it cost some 100 cycles: threads meet once per GROUP steps, not twice per step, and fetch
+//     from global memory one group ahead.
+//   - An SM serves one shared-memory load of a warp every two cycles, whatever its width up to 16 bytes: vectors are read four
+//     channels at a time.
+//   - The sums run over j one after the other (their order is part of the result), four cycles an addition: y and the next
+//     step's sa are summed side by side, right behind the update of S.
 // A thread holds ROWS rows of S, or one of SEG segments of a row; then a row's sums pass from thread to thread by shuffles.
 //   1 row, 2 segments   fewest cycles for a head that has an SM to itself
 //   1 row, 1 segment    two heads per SM
@@ -185,6 +270,8 @@ int multiprocessors() {   // of the current device
     return count;
 }
 
+#endif   // which card
+
 #endif
 
 template <typename scalar_t>
@@ -207,10 +294,14 @@ void cuda_forward_bf16(int B, int T, int C, int H, float *state, at::BFloat16 *r
         const auto launch = [&](auto kernel, int threads) {
             kernel<<<dim3(H, B), dim3(threads)>>>(T, H, state, (In)r, (In)w, (In)k, (In)v, (In)a, (In)b, (bf*)y);
         };
+#if defined(__HIP_PLATFORM_AMD__)
+        launch(arranged_kernel, _N_);
+#else
         const int heads = B * H, sms = multiprocessors();
         if (heads > 2 * sms) launch(arranged_kernel<2, 1>, _N_ / 2);
         else if (heads > sms) launch(arranged_kernel<1, 1>, _N_);
         else launch(arranged_kernel<1, 2>, 2 * _N_);
+#endif
         return;
     }
 #endif

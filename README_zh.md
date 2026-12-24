@@ -64,6 +64,8 @@ GPU 算子在一台机器上第一次用到时现场编译，一共一两分钟�
 pip install "cuda-toolkit[nvcc]"
 ```
 
+AMD 显卡上，同样的算子用 ROCm 的 `hipcc` 编译：先装好 ROCm 版 PyTorch 即可，不需要 `cuda-toolkit`。循环核为 AMD 单独写了一份（头大小为 64 的模型），在 Radeon PRO W7900D（RDNA 3）、ROCm 10.0 上测过。
+
 ## 模型准备
 
 训练前将 RWKV 权重转换为标准 hub 目录。

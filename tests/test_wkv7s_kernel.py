@@ -1,7 +1,7 @@
-"""The stateful kernel as arranged for NVIDIA (operators/cuda/wkv7s.cu) against the plain one of the same file: the outputs and
+"""The stateful kernel as arranged for NVIDIA and for AMD (operators/cuda/wkv7s.cu) against the plain one of the same file: the outputs and
 the state left behind, bit for bit, for each of the shapes a kernel is chosen by.
 
-GPU tests (skipped without CUDA/ROCm; on ROCm both builds are the plain kernel)."""
+GPU tests (skipped without CUDA/ROCm). On ROCm the arranged and the plain kernel agree up to rounding (``same``)."""
 import os
 
 import pytest
@@ -12,6 +12,14 @@ from rwkvtune.models.rwkv7.operators import wkv_loader
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a CUDA/ROCm GPU')
 BF = torch.bfloat16
+
+
+def same(a, b):
+    """The same bits. On ROCm, whose compiler may take a step's sums in another order in another program, the same but for rounding."""
+    if torch.version.hip is None:
+        return torch.equal(a, b)
+    a, b, allowed = a.float(), b.float(), 1e-3 if b.dtype == BF else 5e-5
+    return ((a - b).pow(2).mean().sqrt() <= allowed * b.pow(2).mean().sqrt()).item()
 
 
 def plain_kernel(head_size):
@@ -57,7 +65,7 @@ def test_same_bits_as_the_plain_kernel(head_size):
             x, state = inputs(B, T, H, head_size, seed=T)
             for name, a, b in zip(('y', 'state'), run(new, x, state.clone()), run(plain, x, state.clone())):
                 assert torch.isfinite(b).all(), (name, B, H, T)
-                assert torch.equal(a, b), (name, B, H, T, (a != b).sum().item())
+                assert same(a, b), (name, B, H, T, (a != b).sum().item())
 
 
 def test_a_chunk_after_another_is_one_pass():
@@ -75,6 +83,6 @@ def test_a_state_anywhere_in_memory():
     new = kernel(64)
     x, state = inputs(1, 6, 32, 64)
     expected = run(new, x, state.clone())
-    shifted = torch.zeros(state.numel() + 1, device='cuda')[1:].view_as(state).copy_(state)   # not on a 16-byte boundary
+    shifted = torch.zeros(state.numel() + 1, device='cuda')[1:].view_as(state).copy_(state)   # not on a 16-byte boundary: the plain kernel
     for a, b in zip(run(new, x, shifted), expected):
-        assert torch.equal(a, b)
+        assert same(a, b)

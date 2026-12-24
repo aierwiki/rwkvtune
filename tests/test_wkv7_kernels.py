@@ -1,8 +1,8 @@
-"""The training kernels as arranged for NVIDIA (operators/cuda/wkv7_cuda.cu) against the plain ones of the same file, and the
+"""The training kernels as arranged for NVIDIA and for AMD (operators/cuda/wkv7_cuda.cu) against the plain ones of the same file, and the
 kernels for sequences given as lists of rows against those for padded sequences: the outputs, the kept states and every
 gradient, bit for bit, for each of the shapes a kernel is chosen by.
 
-GPU tests (skipped without CUDA/ROCm; on ROCm both builds are the plain kernels)."""
+GPU tests (skipped without CUDA/ROCm). On ROCm the arranged and the plain kernels agree up to rounding (``same``)."""
 import os
 
 import pytest
@@ -13,6 +13,14 @@ from rwkvtune.models.rwkv7.operators import wkv_loader
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a CUDA/ROCm GPU')
 BF, CHUNK = torch.bfloat16, 16
+
+
+def same(a, b):
+    """The same bits. On ROCm, whose compiler may take a step's sums in another order in another program, the same but for rounding."""
+    if torch.version.hip is None:
+        return torch.equal(a, b)
+    a, b, allowed = a.float(), b.float(), 1e-3 if b.dtype == BF else 5e-5
+    return ((a - b).pow(2).mean().sqrt() <= allowed * b.pow(2).mean().sqrt()).item()
 
 
 def plain_kernels(head_size):
@@ -60,7 +68,7 @@ def test_same_bits_as_the_plain_kernels(head_size):
         for keep in (True, False):
             for name, a, b in zip(names, run(new, x, keep), run(plain, x, keep)):
                 assert torch.isfinite(b).all(), (name, B, H, T)
-                assert torch.equal(a, b), (name, B, H, T, keep, (a != b).sum().item())
+                assert same(a, b), (name, B, H, T, keep, (a != b).sum().item())
 
 
 def run_rows(ops, x, lengths, keep=True):
