@@ -560,11 +560,12 @@ def test_tower_ahead_looks_one_micro_batch_ahead_and_ends_cleanly(rwkv, tok):
 
 
 def test_grad_ckpt_tokens_auto_follows_gpu_memory():
-    from rwkvtune.vision.reader.train import auto_grad_ckpt_tokens, parse_args, resolve_grad_ckpt_tokens
+    from rwkvtune.vision.reader.train import auto_grad_ckpt_tokens, resolve_grad_ckpt_tokens
 
-    assert auto_grad_ckpt_tokens(24) == auto_grad_ckpt_tokens(47.98) == 9000   # the measured 40-48 GB setting
     assert auto_grad_ckpt_tokens(95.59) == 13000                               # RTX PRO 6000 (96 GB)
-    sizes = [32, 48, 64, 80, 96, 141, 192]
+    # smaller GPUs keep what fits by the measurement of 2026-12-24 (9000 as well before: a 24 GB card ran out of memory)
+    assert [auto_grad_ckpt_tokens(g) for g in (12, 15.99, 23.99, 31.36, 39.6, 47.98)] == [0, 0, 1000, 2500, 4500, 6000]
+    sizes = [64, 80, 96, 141, 192]
     values = [auto_grad_ckpt_tokens(g) for g in sizes]
     assert values == sorted(values) and all(v % 500 == 0 for v in values)
     # the rule's own bound: at most 75% of the card at <= 6.1 MiB per token above the measured 47.7 GiB at 9000
@@ -573,6 +574,26 @@ def test_grad_ckpt_tokens_auto_follows_gpu_memory():
     assert resolve_grad_ckpt_tokens('12000') == (12000, 'set')
     if not torch.cuda.is_available():
         assert resolve_grad_ckpt_tokens('auto')[0] == 9000
+
+
+def test_grad_ckpt_tokens_auto_leaves_other_processes_their_memory(monkeypatch):
+    from rwkvtune.vision.reader.train import resolve_grad_ckpt_tokens
+    free = [31.0]
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda dev: SimpleNamespace(total_memory=32 * 2**30))
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda dev: (int(free[0] * 2**30), 32 * 2**30))
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda dev: 0)
+    assert resolve_grad_ckpt_tokens('auto') == (2500, 'auto for a 32.0 GiB GPU')
+    free[0] = 24.0                                     # a server of 7 GiB runs on it
+    assert resolve_grad_ckpt_tokens('auto') == (1000, 'auto for a 32.0 GiB GPU with 24.0 GiB left by others')
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda dev: 7 * 2**30)   # no, this process's own
+    assert resolve_grad_ckpt_tokens('auto') == (2500, 'auto for a 32.0 GiB GPU')
+    assert resolve_grad_ckpt_tokens(1234) == (1234, 'set')
+
+
+def test_trainer_defaults_for_memory():
+    from rwkvtune.vision.reader.train import parse_args
     args = parse_args(['--data', 'x', '--out', 'y', '--rwkv', 'r', '--qwen', 'q'])
     assert args.grad_ckpt_tokens == 'auto' and args.no_tower_overlap is False
 

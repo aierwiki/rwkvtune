@@ -191,6 +191,11 @@ def build(rwkv_path, qwen_dir, recipe=None, device='cuda', stage=None):
 # tokens and, at that budget, about 8000 or more).
 CKPT_REF_TOKENS, CKPT_REF_PEAK_GIB, CKPT_REF_BUDGET = 9000, 47.7, 8000
 CKPT_MEMORY_SHARE = 0.75
+# GPUs on which 9000 tokens do not fit: from a second measurement (RTX 5090, 2026-12-24; screens of up to 1764 features, LoRA,
+# moving average; peaks in GiB): budget 4000 keeping 1500 / 2500 tokens 16.7 / 20.2, budget 6000 keeping 2500 21.4, i.e. 9.0 + 0.6 per
+# 1000 tokens of the budget + 3.5 per 1000 tokens kept. The first number is that with nothing kept at the default budget, 8000.
+# Keeping less costs little time: 9.55 and 9.64 samples/s with 1500 and 2500.
+CKPT_NOTHING_KEPT_GIB, CKPT_KEPT_TOKEN_GIB = 13.9, 0.0035
 # --overlap-backward: the forward pass waits for the backward pass while more than this share of the GPU's memory is
 # allocated. 24 GB card, token budget 6000 without recompute: 18.3-18.9 GiB is the usual peak, one step in 400 met two
 # heavy micro-batches in a row and ran out at 22.3 (12-22).
@@ -213,23 +218,32 @@ def auto_grad_ckpt_tokens(total_gib):
     smallest size that could have reached it gives a per-token cost of at most 47.7 GiB / 8000 = 6.1 MiB. Every
     token above 9000 then costs at most that much, and the peak is kept under 75% of the card (headroom for
     fragmentation, the tower stream's own allocator cache, the driver context and logit-heavy micro-batches).
-    Never below 9000, the measured setting (40-48 GB GPUs run at token budget 4000, where 9000 rarely binds):
-    48 GB -> 9000, 80 GB -> 10500-11000, 96 GB -> 13000, 141 GB -> 18500, 192 GB -> 25000."""
+    A GPU that cannot keep the measured 9000 keeps what fits under the same share by the second measurement, 0 = every
+    block of every micro-batch is recomputed (until 2026-12-24: 9000 there too, and a 24 GB card ran out of memory):
+    16 GB -> 0, 24 GB -> 1000, 32 GB -> 2500-3000, 48 GB -> 6000, 64 GB -> 9000, 80 GB -> 10500-11000, 96 GB -> 13000,
+    141 GB -> 18500, 192 GB -> 25000."""
+    fits = int((CKPT_MEMORY_SHARE * total_gib - CKPT_NOTHING_KEPT_GIB) / CKPT_KEPT_TOKEN_GIB)
+    if fits < CKPT_REF_TOKENS:
+        return max(0, fits) // 500 * 500
     per_token = CKPT_REF_PEAK_GIB / CKPT_REF_BUDGET
     extra = int((CKPT_MEMORY_SHARE * total_gib - CKPT_REF_PEAK_GIB) / per_token)
     return CKPT_REF_TOKENS + max(0, extra) // 500 * 500
 
 
 def resolve_grad_ckpt_tokens(value, device=None):
-    """--grad-ckpt-tokens: an integer, or 'auto' = auto_grad_ckpt_tokens(this GPU) (9000 without a GPU).
-    Returns (tokens, note)."""
+    """--grad-ckpt-tokens: an integer, or 'auto' = auto_grad_ckpt_tokens(the memory of this GPU that other processes leave)
+    (9000 without a GPU). Returns (tokens, note)."""
     if str(value).strip().lower() != 'auto':
         return int(value), 'set'
     if not torch.cuda.is_available():
         return CKPT_REF_TOKENS, 'auto, no GPU'
     dev = device if device is not None and torch.device(device).type == 'cuda' else torch.cuda.current_device()
-    gib = torch.cuda.get_device_properties(dev).total_memory / 2**30
-    return auto_grad_ckpt_tokens(gib), f'auto for a {gib:.1f} GiB GPU'
+    total = torch.cuda.get_device_properties(dev).total_memory
+    ours = min(total, torch.cuda.mem_get_info(dev)[0] + torch.cuda.memory_reserved(dev))
+    if ours > 0.9 * total:   # what is missing is the driver's and this process's own context
+        ours = total
+    note = f'auto for a {total / 2**30:.1f} GiB GPU' + (f' with {ours / 2**30:.1f} GiB left by others' if ours < total else '')
+    return auto_grad_ckpt_tokens(ours / 2**30), note
 
 
 def accumulate(model, feed, args, samples=None, back=None):
@@ -430,7 +444,7 @@ def parse_args(argv=None):
     ap.add_argument('--grad-ckpt-tokens', default='auto',
                     help='with --grad-ckpt: keep the RWKV activations of up to this many padded tokens per block; a '
                          'larger micro-batch recomputes only the (first) blocks that do not fit; "auto" picks it from '
-                         'the GPU memory (9000 up to 48 GB, 13000 at 96 GB)')
+                         'the GPU memory (1000 at 24 GB, 6000 at 48 GB, 13000 at 96 GB)')
     ap.add_argument('--no-tower-overlap', action='store_true',
                     help='run the vision tower in line (default with CUDA: one micro-batch ahead on a side stream)')
     ap.add_argument('--no-state', action='store_true', help='turn the state channel off')
