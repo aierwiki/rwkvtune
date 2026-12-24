@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rwkvtune"
-version = "0.2.1"
+version = "0.2.2"
 description = "RWKV Model Training Toolkit - Pretrain, SFT, and GRPO Training for RWKV Models"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -42,6 +42,7 @@ classifiers = [
 
 dependencies = [
     "torch>=2.0.0",
+    "ninja",
     "lightning>=2.0.0",
     "transformers>=4.30.0",
     "datasets>=2.12.0",
@@ -86,10 +87,10 @@ rwkvtune-merge-lora = "rwkvtune.cli.merge_lora:main"
 rwkvtune-create-hub = "rwkvtune.cli.create_model_hub:main"
 
 [project.urls]
-Homepage = "https://github.com/rwkv-community/rwkvtune"
-Repository = "https://github.com/rwkv-community/rwkvtune"
-Documentation = "https://github.com/rwkv-community/rwkvtune#readme"
-"Bug Tracker" = "https://github.com/rwkv-community/rwkvtune/issues"
+Homepage = "https://github.com/aierwiki/rwkvtune"
+Repository = "https://github.com/aierwiki/rwkvtune"
+Documentation = "https://github.com/aierwiki/rwkvtune#readme"
+"Bug Tracker" = "https://github.com/aierwiki/rwkvtune/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

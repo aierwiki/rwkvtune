@@ -63,6 +63,18 @@ def test_a_model_on_the_cpu_in_a_process_set_up_for_a_gpu(monkeypatch):
         assert torch.equal(tiny()(ids), want)
 
 
+@pytest.mark.parametrize('stateful', [False, True])
+def test_the_portable_recurrence_runs_a_model_in_bf16(stateful):
+    """What a GPU falls back to without a compiler. It gave fp32 back, and the layer after it took only bf16."""
+    ids = torch.arange(20).view(1, 20)
+
+    def run(model):
+        with torch.no_grad():
+            return model.forward_with_state(ids)[0] if stateful else model(ids)
+    want, got = run(tiny()), run(tiny().to(torch.bfloat16))
+    assert (got.float() - want).abs().max() < 0.05 * want.abs().max()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU')
 def test_a_model_on_a_gpu_after_training_on_the_cpu(monkeypatch):
     def portable(head_size=64):

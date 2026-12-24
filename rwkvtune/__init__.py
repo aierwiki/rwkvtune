@@ -16,7 +16,7 @@ Key Features:
 Philosophy: Simple, Clean, and Powerful Training for RWKV Models
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 __author__ = "RWKV-Tune Contributors"
 __license__ = "Apache-2.0"
 

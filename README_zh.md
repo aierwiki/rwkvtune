@@ -51,11 +51,17 @@ RWKV 模型训练工具库 -- 借鉴 HuggingFace [trl](https://github.com/huggin
 pip install rwkvtune
 
 # 源码安装
-git clone https://github.com/rwkv-community/rwkvtune.git
+git clone https://github.com/aierwiki/rwkvtune.git
 cd rwkvtune && pip install -e .
 
 # DeepSpeed 支持
 pip install rwkvtune[deepspeed]
+```
+
+GPU 算子在一台机器上第一次用到时现场编译，一共一两分钟，需要 `g++` 和 CUDA 的 `nvcc`。机器上没有 CUDA 工具包时，可以用 pip 装编译器，它和 PyTorch 自带的 CUDA 库放在一起，rwkvtune 会自己找到：
+
+```bash
+pip install "cuda-toolkit[nvcc]"
 ```
 
 ## 模型准备

@@ -259,10 +259,11 @@ def _load_extension(module_name: str, sources: list, *, extra_cflags=None, extra
     5090, rwkvtune benchmarks/pp_check.py; also any rank-0-only path, e.g. an evaluation on rank 0).
     Returns (what ``load`` returns, seconds this process spent)."""
     from torch.utils.cpp_extension import load
+    from .cuda_compiler import cuda_compiler
 
     def build():
         flags = list(extra_cflags or []), list(extra_cuda_cflags or [])
-        with _interprocess_build_lock(module_name):
+        with _interprocess_build_lock(module_name), cuda_compiler(_get_cache_dir()):
             directory, copies = _shared_build(module_name, sources, flags)
             return load(name=module_name, sources=copies, extra_cflags=flags[0], extra_cuda_cflags=flags[1],
                         is_python_module=is_python_module, build_directory=directory, verbose=False)
@@ -309,6 +310,7 @@ def load_cpu_operator(head_size: int = 64) -> Callable:
     
     def _cpu_operator_wrapper(r, w, k, v, a, b, state=None, return_state=False):
         output, final_state = RUN_CPU_RWKV7(r, w, k, v, a, b, head_size, state=state)
+        output = output.to(r.dtype)      # computed in fp32, given back as the kernels do: the next layer has r's dtype
         if return_state:
             return output, final_state
         else:

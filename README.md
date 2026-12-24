@@ -56,7 +56,7 @@ pip install rwkvtune
 ### From Source
 
 ```bash
-git clone https://github.com/rwkv-community/rwkvtune.git
+git clone https://github.com/aierwiki/rwkvtune.git
 cd rwkvtune
 pip install -e .
 ```
@@ -65,6 +65,14 @@ pip install -e .
 
 ```bash
 pip install rwkvtune[deepspeed]
+```
+
+### A Compiler for the GPU Kernels
+
+The GPU kernels are compiled when a machine uses them for the first time, a minute or two in all; this takes `g++` and CUDA's `nvcc`. On a machine without a CUDA toolkit pip can install the compiler, beside the CUDA libraries that PyTorch brought along, and rwkvtune finds it there:
+
+```bash
+pip install "cuda-toolkit[nvcc]"
 ```
 
 ### Development Installation
@@ -698,7 +706,7 @@ Apache License 2.0 -- see the [LICENSE](LICENSE) file for details.
 @software{rwkvtune,
   title = {RWKVTune: RWKV Model Training Toolkit},
   year = {2024},
-  url = {https://github.com/rwkv-community/rwkvtune}
+  url = {https://github.com/aierwiki/rwkvtune}
 }
 ```
 
