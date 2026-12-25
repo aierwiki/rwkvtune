@@ -440,8 +440,8 @@ def _convert_weight_format(source_file: str, target_file: str):
     
     if target_is_safetensors:
         try:
-            from safetensors.torch import save_file
-            save_file(state_dict, str(target_file))
+            from rwkvtune.utils.safetensors_io import save_safetensors
+            save_safetensors(state_dict, target_file)
         except ImportError:
             raise ImportError(
                 "safetensors is required to save weights:\n"

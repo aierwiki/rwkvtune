@@ -141,9 +141,9 @@ Examples:
         print("\n[INFO] Saving merged model...")
         if args.save_format == "safetensors":
             try:
-                from safetensors.torch import save_file
+                from rwkvtune.utils.safetensors_io import save_safetensors
                 weights_file = output_path / "model.safetensors"
-                save_file(merged_state_dict, str(weights_file))
+                save_safetensors(merged_state_dict, weights_file)
             except ImportError:
                 print("[WARN] safetensors not installed, falling back to pth format")
                 weights_file = output_path / "model.pth"

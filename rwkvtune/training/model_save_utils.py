@@ -93,9 +93,9 @@ def save_model_with_config(
     try:
         if save_format == "safetensors":
             try:
-                from safetensors.torch import save_file
+                from rwkvtune.utils.safetensors_io import save_safetensors
                 weight_file = save_path / f"{model_name}.safetensors"
-                save_file(state_dict, str(weight_file))
+                save_safetensors(state_dict, weight_file)
             except ImportError:
                 weight_file = save_path / f"{model_name}.pth"
                 torch.save(state_dict, str(weight_file))
@@ -191,9 +191,9 @@ def save_lora_checkpoint(
     # Save weights
     if safe_serialization:
         try:
-            from safetensors.torch import save_file
+            from rwkvtune.utils.safetensors_io import save_safetensors
             weight_file = save_path / ADAPTER_SAFE_WEIGHTS_NAME
-            save_file(lora_state_dict, str(weight_file))
+            save_safetensors(lora_state_dict, weight_file)
         except ImportError:
             weight_file = save_path / ADAPTER_WEIGHTS_NAME
             torch.save(lora_state_dict, str(weight_file))

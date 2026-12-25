@@ -83,7 +83,7 @@ def tower_weights(qwen_dir):
 
 
 def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2, 5, 8, 11, 14, 17, 20, 23)):
-    from safetensors.torch import save_file
+    from rwkvtune.utils.safetensors_io import save_safetensors
     from transformers import AutoConfig
 
     ck = torch.load(ckpt, map_location='cpu', weights_only=False)
@@ -105,13 +105,13 @@ def export(ckpt, rwkv_path, qwen_dir, out, ema=True, link=False, state_layers=(2
 
     os.makedirs(os.path.join(out, 'text_model'), exist_ok=True)
     os.makedirs(os.path.join(out, 'vision_tower'), exist_ok=True)
-    save_file(sd, os.path.join(out, 'reader.safetensors'))
+    save_safetensors(sd, os.path.join(out, 'reader.safetensors'))
     if link:
         text_model = os.path.abspath(rwkv_path)
     else:
         text_model = 'text_model/model.pth'
         shutil.copyfile(rwkv_path, os.path.join(out, text_model))
-    save_file(tower, os.path.join(out, 'vision_tower', 'tower.safetensors'))
+    save_safetensors(tower, os.path.join(out, 'vision_tower', 'tower.safetensors'))
     for name in ('config.json', 'preprocessor_config.json'):
         shutil.copyfile(os.path.join(qwen_dir, name), os.path.join(out, 'vision_tower', name))
     config = {'model_type': MODEL_TYPE, 'format_version': FORMAT_VERSION, 'text_model': text_model,

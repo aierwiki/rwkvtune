@@ -403,9 +403,9 @@ class AutoModel:
         
         if save_format == "safetensors":
             try:
-                from safetensors.torch import save_file
+                from rwkvtune.utils.safetensors_io import save_safetensors
                 weight_file = os.path.join(save_directory, "model.safetensors")
-                save_file(model.state_dict(), weight_file)
+                save_safetensors(model.state_dict(), weight_file)
             except ImportError:
                 raise ImportError(
                     "safetensors is required to save .safetensors format:\n"

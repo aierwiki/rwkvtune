@@ -101,7 +101,7 @@ def vision_checkpoint(directory):
 
 def save_vision_checkpoint(model, directory, recipe):
     """Export the frozen components and the current trainable weights together."""
-    from safetensors.torch import save_file
+    from rwkvtune.utils.safetensors_io import save_safetensors
     from rwkvtune.vision.adapter import is_vision_adapter_parameter
 
     directory = Path(directory)
@@ -149,7 +149,7 @@ def save_vision_checkpoint(model, directory, recipe):
             copy2(vocab, text_out / "vocab.txt")
         weights = {name: parameter.detach().cpu().contiguous() for name, parameter in model.named_parameters()
                    if is_vision_adapter_parameter(name)}
-        save_file(weights, adapter_out / "adapter.safetensors")
+        save_safetensors(weights, adapter_out / "adapter.safetensors")
         metadata = {key: value for key, value in recipe.items() if key not in ("base", "tower", "init_adapter")}
         (adapter_out / "adapter.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         config = {"model_type": MODEL_TYPE, "format_version": 1, "text_model": "text_model",
